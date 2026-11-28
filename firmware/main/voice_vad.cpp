@@ -1,0 +1,382 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Tap-to-Talk + Auto-VAD (150ms noise floor, 3.5s speech timeout, configurable silence stop). */
+#include "voice_vad.h"
+
+#include <atomic>
+#include <math.h>
+#include <stdio.h>
+#include <string.h>
+#include "app_state.h"
+#include "audio_hw.h"
+#include "audio_player.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/task.h"
+#include "net_client.h"
+
+static const char *TAG = "voice_vad";
+
+namespace {
+
+constexpr uint32_t kSampleRate = 16000;
+constexpr uint32_t kMaxSec = 12;
+constexpr size_t kWavHdrBytes = 44;
+constexpr size_t kChunkSamples = 320; /* 20 ms @ 16 kHz */
+constexpr size_t kMaxSamples = kSampleRate * kMaxSec;
+constexpr size_t kWavBufCap = kWavHdrBytes + kMaxSamples * sizeof(int16_t);
+
+constexpr uint32_t kNoiseFloorMs = 160;    /* ~150 ms ambient noise floor */
+constexpr uint32_t kWaitSpeechMs = 3500;   /* max wait if child hasn't started talking */
+constexpr uint32_t kMinSpeechMs = 360;     /* minimum capture duration */
+
+uint8_t *s_wav_buf = nullptr;
+TaskHandle_t s_vad_task = nullptr;
+std::atomic<bool> s_manual_stop{false};
+std::atomic<bool> s_busy{false};
+std::atomic<bool> s_next_story_req{false};
+
+char s_last_story_id[48] = {};
+char s_last_story_title[160] = {};
+char s_last_story_url[128] = {};
+
+inline void put_le16(uint8_t *p, uint16_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+}
+
+inline void put_le32(uint8_t *p, uint32_t v)
+{
+    p[0] = (uint8_t)(v & 0xFF);
+    p[1] = (uint8_t)((v >> 8) & 0xFF);
+    p[2] = (uint8_t)((v >> 16) & 0xFF);
+    p[3] = (uint8_t)((v >> 24) & 0xFF);
+}
+
+void write_wav_header(uint8_t *hdr, uint32_t data_bytes)
+{
+    memcpy(hdr + 0, "RIFF", 4);
+    put_le32(hdr + 4, 36 + data_bytes);
+    memcpy(hdr + 8, "WAVE", 4);
+    memcpy(hdr + 12, "fmt ", 4);
+    put_le32(hdr + 16, 16);
+    put_le16(hdr + 20, 1);
+    put_le16(hdr + 22, 1);
+    put_le32(hdr + 24, kSampleRate);
+    put_le32(hdr + 28, kSampleRate * 2);
+    put_le16(hdr + 32, 2);
+    put_le16(hdr + 34, 16);
+    memcpy(hdr + 36, "data", 4);
+    put_le32(hdr + 40, data_bytes);
+}
+
+float compute_rms(const int16_t *pcm, size_t count)
+{
+    if (count == 0) return 0.0f;
+    double sum_sq = 0.0;
+    for (size_t i = 0; i < count; i++) {
+        double v = (double)pcm[i];
+        sum_sq += v * v;
+    }
+    return sqrtf((float)(sum_sq / (double)count));
+}
+
+uint8_t rms_to_ui_level(float rms)
+{
+    float norm = rms / 9000.0f;
+    if (norm < 0.0f) norm = 0.0f;
+    if (norm > 1.0f) norm = 1.0f;
+    int lvl = (int)(sqrtf(norm) * 100.0f + 0.5f);
+    if (lvl > 100) lvl = 100;
+    return (uint8_t)lvl;
+}
+
+void remember_story(const char *id, const char *title, const char *url)
+{
+    if (url && url[0]) {
+        utf8_copy(s_last_story_id, sizeof(s_last_story_id), id ? id : "");
+        utf8_copy(s_last_story_title, sizeof(s_last_story_title), title ? title : "");
+        utf8_copy(s_last_story_url, sizeof(s_last_story_url), url);
+    }
+}
+
+void handle_next_story_action(const char *tts_url)
+{
+    char next_id[48] = {};
+    char next_title[160] = {};
+    char next_url[128] = {};
+    if (net_client_fetch_next_cached_story(
+            s_last_story_id, next_id, sizeof(next_id),
+            next_title, sizeof(next_title), next_url, sizeof(next_url))) {
+        remember_story(next_id, next_title, next_url);
+        audio_player_play_sequence(tts_url ? tts_url : "", next_id, next_url, next_title, false);
+    } else if (tts_url && tts_url[0]) {
+        audio_player_play_sequence(tts_url, "", "", "", false);
+    } else {
+        app_state_set_notice("Bé hãy nói tên chuyện mới nha!", 2500);
+        app_state_set_mode(APP_MODE_IDLE);
+    }
+}
+
+void dispatch_voice_result(const voice_turn_result_t &res)
+{
+    app_state_set_reply(res.transcript, res.reply_text);
+    ESP_LOGI(TAG, "Turn result: safe=%d action=%s transcript='%s' reply='%s'",
+             res.safe ? 1 : 0, res.action, res.transcript, res.reply_text);
+
+    if (!res.safe || strcmp(res.action, "reject") == 0) {
+        audio_player_play_sequence(res.tts_url, "", "", "", true);
+        return;
+    }
+
+    if (strcmp(res.action, "play_story") == 0 && res.has_story) {
+        remember_story(res.story_id, res.story_title, res.story_audio_url);
+        audio_player_play_sequence(
+            res.tts_url, res.story_id, res.story_audio_url, res.story_title, false);
+        return;
+    }
+
+    if (strcmp(res.action, "volume_up") == 0 || strcmp(res.action, "volume_down") == 0) {
+        int delta = res.volume_delta != 0
+                        ? res.volume_delta
+                        : (strcmp(res.action, "volume_up") == 0 ? 10 : -10);
+        audio_player_adjust_volume(delta);
+        audio_player_play_sequence(
+            res.tts_url, s_last_story_id, s_last_story_url, s_last_story_title, false);
+        return;
+    }
+
+    if (strcmp(res.action, "sleep_timer") == 0) {
+        device_config_t cfg;
+        app_state_get_config(&cfg);
+        int mins = res.sleep_minutes > 0 ? res.sleep_minutes
+                                         : (cfg.sleep_timer_minutes > 0 ? cfg.sleep_timer_minutes : 20);
+        app_state_set_sleep_timer_minutes(mins);
+        char msg[64];
+        snprintf(msg, sizeof(msg), "Hẹn giờ ngủ: %d phút", mins);
+        app_state_set_notice(msg, 3000);
+        audio_player_play_sequence(
+            res.tts_url, s_last_story_id, s_last_story_url, s_last_story_title, false);
+        return;
+    }
+
+    if (strcmp(res.action, "next") == 0) {
+        handle_next_story_action(res.tts_url);
+        return;
+    }
+
+    if (strcmp(res.action, "resume") == 0 && s_last_story_url[0]) {
+        audio_player_play_sequence(
+            res.tts_url, s_last_story_id, s_last_story_url, s_last_story_title, false);
+        return;
+    }
+
+    if (strcmp(res.action, "pause") == 0) {
+        audio_player_play_sequence(res.tts_url, "", "", "", false);
+        return;
+    }
+
+    /* suggest or any other valid non-story reply */
+    audio_player_play_sequence(res.tts_url, "", "", "", false);
+}
+
+void vad_task(void *)
+{
+    int16_t discard[kChunkSamples];
+
+    while (true) {
+        ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
+        s_busy.store(true);
+        s_manual_stop.store(false);
+
+        if (s_next_story_req.exchange(false)) {
+            audio_player_stop_sync();
+            app_state_set_mode(APP_MODE_THINKING);
+            handle_next_story_action("");
+            s_busy.store(false);
+            continue;
+        }
+
+        if (!net_client_is_wifi_ready()) {
+            app_state_set_notice("Đang kết nối Wi-Fi...", 2500);
+            s_busy.store(false);
+            continue;
+        }
+
+        if (!s_wav_buf) {
+            app_state_set_notice("Thiếu bộ nhớ PSRAM", 2500);
+            s_busy.store(false);
+            continue;
+        }
+
+        /* 1. Stop any running MP3 playback cleanly before touching I2S1 */
+        audio_player_stop_sync();
+
+        /* 2. Cute beep feedback on speaker, then release speaker */
+        audio_hw_play_beep(app_state_get_volume());
+
+        /* 3. Switch to LISTENING mode and open ES7210 mic with PA off */
+        app_state_set_mic_level(0);
+        app_state_set_mode(APP_MODE_LISTENING);
+
+        if (!audio_hw_acquire_mic(kSampleRate, 1500)) {
+            app_state_set_notice("Micro đang bận, thử lại nhé!", 2500);
+            app_state_set_mode(APP_MODE_IDLE);
+            s_busy.store(false);
+            continue;
+        }
+
+        /* Flush 40 ms ADC startup transient */
+        for (int i = 0; i < 2; i++) {
+            size_t got = 0;
+            audio_hw_read_pcm(discard, kChunkSamples, &got, 150);
+        }
+
+        device_config_t cfg;
+        app_state_get_config(&cfg);
+        uint32_t vad_silence_ms = (uint32_t)(cfg.vad_silence_ms >= 500 ? cfg.vad_silence_ms : 1500);
+        float cfg_pcm_thr = cfg.vad_threshold * 32768.0f;
+        if (cfg_pcm_thr < 380.0f) cfg_pcm_thr = 380.0f;
+        if (cfg_pcm_thr > 4500.0f) cfg_pcm_thr = 4500.0f;
+
+        auto *pcm = (int16_t *)(s_wav_buf + kWavHdrBytes);
+        size_t samples = 0;
+        float noise_accum = 0.0f;
+        int noise_frames = 0;
+        float speech_thr = cfg_pcm_thr;
+        bool speech_started = false;
+        uint32_t elapsed_ms = 0;
+        uint32_t speech_ms = 0;
+        uint32_t silence_ms = 0;
+        float smooth_lvl = 0.0f;
+        int read_errors = 0;
+
+        while (!s_manual_stop.load() && samples + kChunkSamples <= kMaxSamples) {
+            size_t got = 0;
+            esp_err_t r = audio_hw_read_pcm(pcm + samples, kChunkSamples, &got, 250);
+            if (r != ESP_OK || got == 0) {
+                read_errors++;
+                if (read_errors >= 5) break;
+                continue;
+            }
+            read_errors = 0;
+            float rms = compute_rms(pcm + samples, got);
+            uint32_t frame_ms = (uint32_t)((got * 1000U) / kSampleRate);
+            samples += got;
+            elapsed_ms += frame_ms;
+
+            uint8_t raw_lvl = rms_to_ui_level(rms);
+            smooth_lvl = raw_lvl > smooth_lvl
+                             ? (smooth_lvl * 0.35f + raw_lvl * 0.65f)
+                             : (smooth_lvl * 0.72f + raw_lvl * 0.28f);
+            app_state_set_mic_level((uint8_t)smooth_lvl);
+
+            /* Measure ambient noise floor during first ~150 ms */
+            if (elapsed_ms <= kNoiseFloorMs) {
+                noise_accum += rms;
+                noise_frames++;
+                float floor_rms = noise_accum / (float)noise_frames;
+                speech_thr = fmaxf(floor_rms * 2.4f, cfg_pcm_thr);
+                continue;
+            }
+
+            if (rms >= speech_thr) {
+                if (!speech_started) {
+                    speech_started = true;
+                    ESP_LOGI(TAG, "VAD speech start at %lums (rms=%.0f thr=%.0f)",
+                             (unsigned long)elapsed_ms, rms, speech_thr);
+                }
+                speech_ms += frame_ms;
+                silence_ms = 0;
+            } else {
+                if (speech_started) {
+                    silence_ms += frame_ms;
+                    if (silence_ms >= vad_silence_ms && speech_ms >= kMinSpeechMs) {
+                        ESP_LOGI(TAG, "VAD silence stop at %lums (silence=%lums)",
+                                 (unsigned long)elapsed_ms, (unsigned long)silence_ms);
+                        break;
+                    }
+                } else if (elapsed_ms >= kWaitSpeechMs) {
+                    ESP_LOGI(TAG, "VAD no speech detected within %lums", (unsigned long)kWaitSpeechMs);
+                    break;
+                }
+            }
+        }
+
+        /* 4. Always release ES7210 mic immediately before network I/O */
+        audio_hw_release_mic();
+        app_state_set_mic_level(0);
+
+        if (!speech_started && !s_manual_stop.load()) {
+            app_state_set_notice("Thỏ chưa nghe thấy tiếng bé nói!", 2500);
+            app_state_set_mode(APP_MODE_IDLE);
+            s_busy.store(false);
+            continue;
+        }
+        if (elapsed_ms < kMinSpeechMs) {
+            app_state_set_notice("Bé nói dài hơn một chút nha!", 2200);
+            app_state_set_mode(APP_MODE_IDLE);
+            s_busy.store(false);
+            continue;
+        }
+
+        /* 5. Package WAV & POST to Story Backend while LVGL Core 0 animates THINKING */
+        uint32_t data_bytes = (uint32_t)(samples * sizeof(int16_t));
+        write_wav_header(s_wav_buf, data_bytes);
+        size_t wav_len = kWavHdrBytes + data_bytes;
+
+        app_state_set_mode(APP_MODE_THINKING);
+        voice_turn_result_t res = {};
+        bool posted = net_client_post_voice_turn(s_wav_buf, wav_len, &res);
+        if (!posted) {
+            app_state_set_notice("Chưa kết nối được máy chủ truyện!", 3000);
+            app_state_set_mode(APP_MODE_IDLE);
+        } else {
+            dispatch_voice_result(res);
+        }
+
+        s_busy.store(false);
+    }
+}
+
+} // namespace
+
+bool voice_vad_init(void)
+{
+    s_wav_buf = (uint8_t *)heap_caps_malloc(kWavBufCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!s_wav_buf) {
+        ESP_LOGE(TAG, "failed to allocate %u KB PSRAM for WAV capture", (unsigned)(kWavBufCap / 1024));
+        return false;
+    }
+    ESP_LOGI(TAG, "Auto-VAD ready (%u KB PSRAM WAV buffer, max %lus @ 16kHz)",
+             (unsigned)(kWavBufCap / 1024), (unsigned long)kMaxSec);
+    xTaskCreatePinnedToCore(vad_task, "voice_vad", 8192, nullptr, 5, &s_vad_task, 1);
+    return true;
+}
+
+void voice_vad_trigger(void)
+{
+    app_state_touch_activity();
+    app_mode_t mode = app_state_get_mode();
+    if (mode == APP_MODE_LISTENING) {
+        s_manual_stop.store(true);
+        return;
+    }
+    if (mode == APP_MODE_THINKING || mode == APP_MODE_OTA || s_busy.load()) {
+        return;
+    }
+    s_next_story_req.store(false);
+    if (s_vad_task) xTaskNotifyGive(s_vad_task);
+}
+
+void voice_vad_trigger_next_story(void)
+{
+    app_state_touch_activity();
+    app_mode_t mode = app_state_get_mode();
+    if (mode == APP_MODE_THINKING || mode == APP_MODE_OTA || mode == APP_MODE_LISTENING || s_busy.load()) {
+        return;
+    }
+    s_next_story_req.store(true);
+    if (s_vad_task) xTaskNotifyGive(s_vad_task);
+}

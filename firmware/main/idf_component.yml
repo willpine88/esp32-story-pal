@@ -1,0 +1,8 @@
+dependencies:
+  idf: ">=5.5.4"
+  lvgl/lvgl: "9.5.0"
+  espressif/esp_codec_dev: "1.5.5"
+  espressif/esp_lvgl_adapter: "0.3.2"
+  espressif/button: "4.1.6"
+  espressif/esp_lcd_touch_cst816s: "1.1.1"
+  espressif/mdns: "^1.8.0"

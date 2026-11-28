@@ -1,0 +1,62 @@
+/* SPDX-License-Identifier: Apache-2.0 */
+#pragma once
+
+#include <stdbool.h>
+#include <stddef.h>
+#include <stdint.h>
+#include "esp_err.h"
+
+#ifdef __cplusplus
+extern "C" {
+#endif
+
+typedef struct {
+    bool ok;
+    bool safe;
+    char mood[24];
+    char transcript[160];
+    char action[24];
+    char reply_text[200];
+    char tts_url[128];
+    bool has_story;
+    char story_id[48];
+    char story_title[160];
+    char story_audio_url[128];
+    int story_duration_sec;
+    int sleep_minutes;
+    int volume_delta;
+} voice_turn_result_t;
+
+typedef struct {
+    bool available;
+    char version[48];
+    char notes[160];
+    char sha256[72];
+    int size;
+    char download_url[128];
+} ota_latest_info_t;
+
+void net_client_start(void);
+bool net_client_is_wifi_ready(void);
+
+/* Build full http://<resolved-host>:<port><path> URL into out_buf. */
+void net_client_build_url(const char *path, char *out_buf, size_t cap);
+
+/* Fetch GET /api/device/config; on first success cancels OTA rollback! */
+bool net_client_fetch_config(void);
+
+/* POST /api/voice/turn with raw audio/wav (40s timeout for cold YouTube fetch). */
+bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, voice_turn_result_t *out);
+
+/* Pick another cached story from GET /api/parent/stories (for [Chuyen khac] button). */
+bool net_client_fetch_next_cached_story(const char *current_story_id,
+                                        char *out_id, size_t id_cap,
+                                        char *out_title, size_t title_cap,
+                                        char *out_url, size_t url_cap);
+
+/* Fetch GET /api/ota/latest metadata. */
+bool net_client_fetch_ota_latest(ota_latest_info_t *out);
+
+#ifdef __cplusplus
+}
+#endif

@@ -1,0 +1,480 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Wi-Fi STA + mDNS (story-pal.local) + Backend HTTP Client with dev.local -> fallback IP. */
+#include "net_client.h"
+
+#include <stdio.h>
+#include <string.h>
+#include "app_state.h"
+#include "cJSON.h"
+#include "esp_event.h"
+#include "esp_heap_caps.h"
+#include "esp_http_client.h"
+#include "esp_log.h"
+#include "esp_netif.h"
+#include "esp_ota_ops.h"
+#include "esp_wifi.h"
+#include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
+#include "freertos/task.h"
+#include "lwip/inet.h"
+#include "mdns.h"
+#include "sdkconfig.h"
+
+static const char *TAG = "net_client";
+
+namespace {
+
+SemaphoreHandle_t s_host_lock = nullptr;
+char s_resolved_host[64] = CONFIG_STORY_PAL_SERVER_FALLBACK_IP;
+char s_resolved_label[64] = CONFIG_STORY_PAL_SERVER_HOST;
+volatile bool s_wifi_up = false;
+bool s_ota_marked_valid = false;
+esp_netif_t *s_netif = nullptr;
+
+struct HttpBuf {
+    char *data;
+    size_t len;
+    size_t cap;
+};
+
+esp_err_t http_buf_event_handler(esp_http_client_event_t *evt)
+{
+    auto *hb = (HttpBuf *)evt->user_data;
+    if (!hb) return ESP_OK;
+    if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data && evt->data_len > 0) {
+        size_t avail = hb->cap > hb->len + 1 ? hb->cap - hb->len - 1 : 0;
+        size_t take = (size_t)evt->data_len < avail ? (size_t)evt->data_len : avail;
+        if (take > 0) {
+            memcpy(hb->data + hb->len, evt->data, take);
+            hb->len += take;
+            hb->data[hb->len] = '\0';
+        }
+    }
+    return ESP_OK;
+}
+
+void set_active_host(const char *ip_or_host, const char *display_label, bool ok)
+{
+    if (s_host_lock) {
+        xSemaphoreTake(s_host_lock, portMAX_DELAY);
+        utf8_copy(s_resolved_host, sizeof(s_resolved_host), ip_or_host);
+        utf8_copy(s_resolved_label, sizeof(s_resolved_label), display_label);
+        xSemaphoreGive(s_host_lock);
+    }
+    app_state_set_backend(display_label, ok);
+}
+
+/* Resolve dev.local via mDNS; fall back to CONFIG_STORY_PAL_SERVER_FALLBACK_IP if mDNS misses. */
+void resolve_backend_host(void)
+{
+    const char *cfg_host = CONFIG_STORY_PAL_SERVER_HOST;
+    size_t hlen = strlen(cfg_host);
+    if (hlen > 6 && strcmp(cfg_host + hlen - 6, ".local") == 0) {
+        char mdns_name[48];
+        size_t base_len = hlen - 6;
+        if (base_len >= sizeof(mdns_name)) base_len = sizeof(mdns_name) - 1;
+        memcpy(mdns_name, cfg_host, base_len);
+        mdns_name[base_len] = '\0';
+
+        esp_ip4_addr_t addr = {};
+        esp_err_t err = mdns_query_a(mdns_name, 1800, &addr);
+        if (err == ESP_OK && addr.addr != 0) {
+            char ip_buf[20];
+            snprintf(ip_buf, sizeof(ip_buf), IPSTR, IP2STR(&addr));
+            ESP_LOGI(TAG, "mDNS resolved %s -> %s", cfg_host, ip_buf);
+            char label[64];
+            snprintf(label, sizeof(label), "%s (%s)", cfg_host, ip_buf);
+            set_active_host(ip_buf, label, false);
+            return;
+        }
+        ESP_LOGW(TAG, "mDNS query %s missed (%s), using fallback %s",
+                 cfg_host, esp_err_to_name(err), CONFIG_STORY_PAL_SERVER_FALLBACK_IP);
+        set_active_host(CONFIG_STORY_PAL_SERVER_FALLBACK_IP,
+                        CONFIG_STORY_PAL_SERVER_FALLBACK_IP, false);
+    } else {
+        set_active_host(cfg_host, cfg_host, false);
+    }
+}
+
+void maybe_mark_ota_valid(void)
+{
+    if (s_ota_marked_valid) return;
+    const esp_partition_t *running = esp_ota_get_running_partition();
+    esp_ota_img_states_t ota_state = ESP_OTA_IMG_UNDEFINED;
+    if (running && esp_ota_get_state_partition(running, &ota_state) == ESP_OK) {
+        ESP_LOGI(TAG, "running partition=%s ota_state=%d", running->label, (int)ota_state);
+    }
+    esp_err_t err = esp_ota_mark_app_valid_cancel_rollback();
+    if (err == ESP_OK) {
+        s_ota_marked_valid = true;
+        app_state_mark_ota_valid_flag(true);
+        ESP_LOGI(TAG, "esp_ota_mark_app_valid_cancel_rollback() succeeded!");
+    } else {
+        ESP_LOGW(TAG, "esp_ota_mark_app_valid_cancel_rollback returned %s", esp_err_to_name(err));
+    }
+}
+
+void on_wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
+{
+    if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
+        esp_wifi_connect();
+    } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
+        auto *ev = (wifi_event_sta_disconnected_t *)data;
+        ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%d), retrying", ev->reason);
+        s_wifi_up = false;
+        app_state_set_wifi(false, "", 0);
+        app_state_set_backend(CONFIG_STORY_PAL_SERVER_HOST, false);
+        esp_wifi_connect();
+    } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
+        auto *ev = (ip_event_got_ip_t *)data;
+        char ip_buf[20];
+        snprintf(ip_buf, sizeof(ip_buf), IPSTR, IP2STR(&ev->ip_info.ip));
+        wifi_ap_record_t ap = {};
+        int rssi = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? ap.rssi : 0;
+        s_wifi_up = true;
+        app_state_set_wifi(true, ip_buf, rssi);
+        ESP_LOGI(TAG, "Wi-Fi connected! IP=%s RSSI=%d dBm", ip_buf, rssi);
+    }
+}
+
+void net_bootstrap_task(void *)
+{
+    bool resolved_once = false;
+    while (true) {
+        if (s_wifi_up) {
+            wifi_ap_record_t ap = {};
+            if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+                app_state_snapshot_t snap;
+                app_state_get(&snap);
+                app_state_set_wifi(true, snap.ip_str, ap.rssi);
+            }
+            if (!resolved_once) {
+                resolve_backend_host();
+                resolved_once = true;
+            }
+            if (!net_client_fetch_config()) {
+                /* Retry mDNS / fallback resolution if backend unreachable */
+                resolve_backend_host();
+                net_client_fetch_config();
+            }
+            vTaskDelay(pdMS_TO_TICKS(s_ota_marked_valid ? 60000 : 4000));
+        } else {
+            resolved_once = false;
+            vTaskDelay(pdMS_TO_TICKS(500));
+        }
+    }
+}
+
+bool http_get_json(const char *path, bool send_token, int timeout_ms, char *buf, size_t cap, int *status_out)
+{
+    char url[256];
+    net_client_build_url(path, url, sizeof(url));
+
+    HttpBuf hb = {buf, 0, cap};
+    buf[0] = '\0';
+
+    esp_http_client_config_t cfg = {};
+    cfg.url = url;
+    cfg.method = HTTP_METHOD_GET;
+    cfg.timeout_ms = timeout_ms;
+    cfg.event_handler = http_buf_event_handler;
+    cfg.user_data = &hb;
+    cfg.buffer_size = 2048;
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return false;
+    if (send_token && CONFIG_STORY_PAL_DEVICE_TOKEN[0]) {
+        esp_http_client_set_header(client, "X-Device-Token", CONFIG_STORY_PAL_DEVICE_TOKEN);
+    }
+
+    esp_err_t err = esp_http_client_perform(client);
+    int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+    if (status_out) *status_out = status;
+    return err == ESP_OK && status == 200;
+}
+
+} // namespace
+
+void net_client_start(void)
+{
+    s_host_lock = xSemaphoreCreateMutex();
+    ESP_ERROR_CHECK(esp_netif_init());
+    esp_err_t err = esp_event_loop_create_default();
+    if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) ESP_ERROR_CHECK(err);
+
+    s_netif = esp_netif_create_default_wifi_sta();
+    esp_netif_set_hostname(s_netif, CONFIG_STORY_PAL_HOSTNAME);
+
+    wifi_init_config_t wcfg = WIFI_INIT_CONFIG_DEFAULT();
+    ESP_ERROR_CHECK(esp_wifi_init(&wcfg));
+    ESP_ERROR_CHECK(esp_event_handler_register(WIFI_EVENT, ESP_EVENT_ANY_ID, on_wifi_event, nullptr));
+    ESP_ERROR_CHECK(esp_event_handler_register(IP_EVENT, IP_EVENT_STA_GOT_IP, on_wifi_event, nullptr));
+
+    if (mdns_init() == ESP_OK) {
+        mdns_hostname_set(CONFIG_STORY_PAL_HOSTNAME);
+        mdns_instance_name_set("ESP32 Story Pal");
+        ESP_LOGI(TAG, "mDNS started: %s.local", CONFIG_STORY_PAL_HOSTNAME);
+    }
+
+    if (!CONFIG_STORY_PAL_WIFI_SSID[0]) {
+        ESP_LOGW(TAG, "No Wi-Fi SSID configured (set firmware/sdkconfig.secrets)");
+        return;
+    }
+
+    wifi_config_t sta = {};
+    strlcpy((char *)sta.sta.ssid, CONFIG_STORY_PAL_WIFI_SSID, sizeof(sta.sta.ssid));
+    strlcpy((char *)sta.sta.password, CONFIG_STORY_PAL_WIFI_PASSWORD, sizeof(sta.sta.password));
+    sta.sta.threshold.authmode = CONFIG_STORY_PAL_WIFI_PASSWORD[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
+    sta.sta.pmf_cfg.capable = true;
+
+    ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
+    ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
+    esp_wifi_set_ps(WIFI_PS_NONE); /* Low latency for voice POST & audio streaming */
+    ESP_ERROR_CHECK(esp_wifi_start());
+
+    xTaskCreatePinnedToCore(net_bootstrap_task, "net_sync", 6144, nullptr, 4, nullptr, 1);
+}
+
+bool net_client_is_wifi_ready(void)
+{
+    return s_wifi_up;
+}
+
+void net_client_build_url(const char *path, char *out_buf, size_t cap)
+{
+    if (!out_buf || cap == 0) return;
+    if (path && (strncmp(path, "http://", 7) == 0 || strncmp(path, "https://", 8) == 0)) {
+        utf8_copy(out_buf, cap, path);
+        return;
+    }
+    char host[64];
+    if (s_host_lock) {
+        xSemaphoreTake(s_host_lock, portMAX_DELAY);
+        utf8_copy(host, sizeof(host), s_resolved_host);
+        xSemaphoreGive(s_host_lock);
+    } else {
+        utf8_copy(host, sizeof(host), CONFIG_STORY_PAL_SERVER_FALLBACK_IP);
+    }
+    const char *slash = (path && path[0] == '/') ? "" : "/";
+    snprintf(out_buf, cap, "http://%s:%d%s%s",
+             host, CONFIG_STORY_PAL_SERVER_PORT, slash, path ? path : "");
+}
+
+bool net_client_fetch_config(void)
+{
+    if (!s_wifi_up) return false;
+    char body[1024];
+    int status = 0;
+    if (!http_get_json("/api/device/config", true, 5000, body, sizeof(body), &status)) {
+        ESP_LOGW(TAG, "GET /api/device/config failed (HTTP %d)", status);
+        app_state_set_backend(s_resolved_label, false);
+        return false;
+    }
+
+    cJSON *root = cJSON_Parse(body);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return false;
+    }
+
+    device_config_t cfg;
+    app_state_get_config(&cfg);
+    const cJSON *j_vol = cJSON_GetObjectItemCaseSensitive(root, "max_volume");
+    const cJSON *j_sleep = cJSON_GetObjectItemCaseSensitive(root, "sleep_timer_minutes");
+    const cJSON *j_sil = cJSON_GetObjectItemCaseSensitive(root, "vad_silence_ms");
+    const cJSON *j_thr = cJSON_GetObjectItemCaseSensitive(root, "vad_threshold");
+    const cJSON *j_skill = cJSON_GetObjectItemCaseSensitive(root, "active_skill");
+    const cJSON *j_ota = cJSON_GetObjectItemCaseSensitive(root, "ota_version");
+
+    if (cJSON_IsNumber(j_vol)) cfg.max_volume = j_vol->valueint;
+    if (cJSON_IsNumber(j_sleep)) cfg.sleep_timer_minutes = j_sleep->valueint;
+    if (cJSON_IsNumber(j_sil)) cfg.vad_silence_ms = j_sil->valueint;
+    if (cJSON_IsNumber(j_thr)) cfg.vad_threshold = (float)j_thr->valuedouble;
+    if (cJSON_IsString(j_skill)) utf8_copy(cfg.active_skill, sizeof(cfg.active_skill), j_skill->valuestring);
+    if (cJSON_IsString(j_ota)) utf8_copy(cfg.ota_version, sizeof(cfg.ota_version), j_ota->valuestring);
+    cJSON_Delete(root);
+
+    app_state_set_config(&cfg);
+    app_state_set_backend(s_resolved_label, true);
+    ESP_LOGI(TAG, "GET /api/device/config OK (200): host=%s max_vol=%d vad_sil=%dms skill=%s",
+             s_resolved_label, cfg.max_volume, cfg.vad_silence_ms, cfg.active_skill);
+
+    maybe_mark_ota_valid();
+    return true;
+}
+
+bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, voice_turn_result_t *out)
+{
+    if (!wav_buf || wav_len < 44 || !out || !s_wifi_up) return false;
+    memset(out, 0, sizeof(*out));
+
+    char url[256];
+    net_client_build_url("/api/voice/turn", url, sizeof(url));
+
+    constexpr size_t kRespCap = 4096;
+    auto *resp_buf = (char *)heap_caps_malloc(kRespCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!resp_buf) return false;
+    resp_buf[0] = '\0';
+
+    HttpBuf hb = {resp_buf, 0, kRespCap};
+    esp_http_client_config_t cfg = {};
+    cfg.url = url;
+    cfg.method = HTTP_METHOD_POST;
+    cfg.timeout_ms = 42000; /* Room for cold YouTube search + ffmpeg transcode */
+    cfg.event_handler = http_buf_event_handler;
+    cfg.user_data = &hb;
+    cfg.buffer_size = 2048;
+    cfg.buffer_size_tx = 4096;
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        heap_caps_free(resp_buf);
+        return false;
+    }
+
+    esp_http_client_set_header(client, "Content-Type", "audio/wav");
+    if (CONFIG_STORY_PAL_DEVICE_TOKEN[0]) {
+        esp_http_client_set_header(client, "X-Device-Token", CONFIG_STORY_PAL_DEVICE_TOKEN);
+    }
+    esp_http_client_set_post_field(client, (const char *)wav_buf, (int)wav_len);
+
+    ESP_LOGI(TAG, "POST %s (%u bytes WAV)", url, (unsigned)wav_len);
+    esp_err_t err = esp_http_client_perform(client);
+    int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+
+    if (err != ESP_OK || status != 200) {
+        ESP_LOGW(TAG, "POST /api/voice/turn failed: err=%s status=%d", esp_err_to_name(err), status);
+        heap_caps_free(resp_buf);
+        return false;
+    }
+
+    cJSON *root = cJSON_Parse(resp_buf);
+    heap_caps_free(resp_buf);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return false;
+    }
+
+    out->ok = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "ok"));
+    out->safe = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "safe"));
+    const cJSON *jmood = cJSON_GetObjectItemCaseSensitive(root, "mood");
+    const cJSON *jtr = cJSON_GetObjectItemCaseSensitive(root, "transcript");
+    const cJSON *jact = cJSON_GetObjectItemCaseSensitive(root, "action");
+    const cJSON *jrep = cJSON_GetObjectItemCaseSensitive(root, "reply_text");
+    const cJSON *jtts = cJSON_GetObjectItemCaseSensitive(root, "tts_url");
+    const cJSON *jsleep = cJSON_GetObjectItemCaseSensitive(root, "sleep_minutes");
+    const cJSON *jvol = cJSON_GetObjectItemCaseSensitive(root, "volume_delta");
+    const cJSON *jstory = cJSON_GetObjectItemCaseSensitive(root, "story");
+
+    if (cJSON_IsString(jmood)) utf8_copy(out->mood, sizeof(out->mood), jmood->valuestring);
+    if (cJSON_IsString(jtr)) utf8_copy(out->transcript, sizeof(out->transcript), jtr->valuestring);
+    if (cJSON_IsString(jact)) utf8_copy(out->action, sizeof(out->action), jact->valuestring);
+    if (cJSON_IsString(jrep)) utf8_copy(out->reply_text, sizeof(out->reply_text), jrep->valuestring);
+    if (cJSON_IsString(jtts)) utf8_copy(out->tts_url, sizeof(out->tts_url), jtts->valuestring);
+    if (cJSON_IsNumber(jsleep)) out->sleep_minutes = jsleep->valueint;
+    if (cJSON_IsNumber(jvol)) out->volume_delta = jvol->valueint;
+
+    if (cJSON_IsObject(jstory)) {
+        const cJSON *sid = cJSON_GetObjectItemCaseSensitive(jstory, "id");
+        const cJSON *stitle = cJSON_GetObjectItemCaseSensitive(jstory, "title");
+        const cJSON *surl = cJSON_GetObjectItemCaseSensitive(jstory, "audio_url");
+        const cJSON *sdur = cJSON_GetObjectItemCaseSensitive(jstory, "duration_sec");
+        if (cJSON_IsString(surl) && surl->valuestring[0]) {
+            out->has_story = true;
+            if (cJSON_IsString(sid)) utf8_copy(out->story_id, sizeof(out->story_id), sid->valuestring);
+            if (cJSON_IsString(stitle)) utf8_copy(out->story_title, sizeof(out->story_title), stitle->valuestring);
+            utf8_copy(out->story_audio_url, sizeof(out->story_audio_url), surl->valuestring);
+            if (cJSON_IsNumber(sdur)) out->story_duration_sec = sdur->valueint;
+        }
+    }
+
+    cJSON_Delete(root);
+    return out->ok;
+}
+
+bool net_client_fetch_next_cached_story(const char *current_story_id,
+                                        char *out_id, size_t id_cap,
+                                        char *out_title, size_t title_cap,
+                                        char *out_url, size_t url_cap)
+{
+    if (!s_wifi_up) return false;
+    constexpr size_t kCap = 16384;
+    auto *buf = (char *)heap_caps_malloc(kCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return false;
+
+    int status = 0;
+    bool ok = http_get_json("/api/parent/stories", false, 5000, buf, kCap, &status);
+    if (!ok) {
+        heap_caps_free(buf);
+        return false;
+    }
+
+    cJSON *arr = cJSON_Parse(buf);
+    heap_caps_free(buf);
+    if (!arr || !cJSON_IsArray(arr)) {
+        cJSON_Delete(arr);
+        return false;
+    }
+
+    int count = cJSON_GetArraySize(arr);
+    if (count == 0) {
+        cJSON_Delete(arr);
+        return false;
+    }
+
+    int pick = 0;
+    if (current_story_id && current_story_id[0] && count > 1) {
+        for (int i = 0; i < count; i++) {
+            cJSON *item = cJSON_GetArrayItem(arr, i);
+            const cJSON *jid = cJSON_GetObjectItemCaseSensitive(item, "id");
+            if (cJSON_IsString(jid) && strcmp(jid->valuestring, current_story_id) == 0) {
+                pick = (i + 1) % count;
+                break;
+            }
+        }
+    }
+
+    cJSON *chosen = cJSON_GetArrayItem(arr, pick);
+    const cJSON *jid = cJSON_GetObjectItemCaseSensitive(chosen, "id");
+    const cJSON *jtitle = cJSON_GetObjectItemCaseSensitive(chosen, "title");
+    const cJSON *jurl = cJSON_GetObjectItemCaseSensitive(chosen, "audio_url");
+    bool found = cJSON_IsString(jid) && cJSON_IsString(jurl) && jurl->valuestring[0];
+    if (found) {
+        utf8_copy(out_id, id_cap, jid->valuestring);
+        utf8_copy(out_title, title_cap, cJSON_IsString(jtitle) ? jtitle->valuestring : "Truyện cổ tích");
+        utf8_copy(out_url, url_cap, jurl->valuestring);
+    }
+    cJSON_Delete(arr);
+    return found;
+}
+
+bool net_client_fetch_ota_latest(ota_latest_info_t *out)
+{
+    if (!out || !s_wifi_up) return false;
+    memset(out, 0, sizeof(*out));
+    char body[1024];
+    int status = 0;
+    if (!http_get_json("/api/ota/latest", false, 5000, body, sizeof(body), &status)) {
+        return false;
+    }
+    cJSON *root = cJSON_Parse(body);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
+        return false;
+    }
+    out->available = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "available"));
+    const cJSON *jver = cJSON_GetObjectItemCaseSensitive(root, "version");
+    const cJSON *jnotes = cJSON_GetObjectItemCaseSensitive(root, "notes");
+    const cJSON *jsha = cJSON_GetObjectItemCaseSensitive(root, "sha256");
+    const cJSON *jsize = cJSON_GetObjectItemCaseSensitive(root, "size");
+    const cJSON *jurl = cJSON_GetObjectItemCaseSensitive(root, "download_url");
+    if (cJSON_IsString(jver)) utf8_copy(out->version, sizeof(out->version), jver->valuestring);
+    if (cJSON_IsString(jnotes)) utf8_copy(out->notes, sizeof(out->notes), jnotes->valuestring);
+    if (cJSON_IsString(jsha)) utf8_copy(out->sha256, sizeof(out->sha256), jsha->valuestring);
+    if (cJSON_IsNumber(jsize)) out->size = jsize->valueint;
+    if (cJSON_IsString(jurl)) utf8_copy(out->download_url, sizeof(out->download_url), jurl->valuestring);
+    cJSON_Delete(root);
+    return true;
+}
