@@ -38,6 +38,7 @@ extern "C" void app_main(void)
 
     app_state_init();
     audio_hw_init();
+    audio_hw_mic_selftest();
     audio_player_init();
     voice_vad_init();
 

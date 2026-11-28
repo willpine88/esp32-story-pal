@@ -9,7 +9,7 @@
 extern "C" {
 #endif
 
-#define STORY_PAL_APP_VERSION "0.1.0"
+#define STORY_PAL_APP_VERSION "0.1.1"
 
 typedef enum {
     APP_MODE_IDLE = 0,

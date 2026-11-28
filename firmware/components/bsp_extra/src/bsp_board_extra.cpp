@@ -60,7 +60,7 @@ esp_err_t open_codecs(uint32_t rate, bool capture)
     }
     if (result == ESP_OK) result = codec_result(esp_codec_dev_set_out_vol(speaker, volume.load()));
     if (result == ESP_OK && capture) result = codec_result(esp_codec_dev_set_in_gain(active_microphone,
-        owner.load()==BSP_EXTRA_AUDIO_OWNER_RECORDER ? 24.0f : 30.0f));
+        owner.load()==BSP_EXTRA_AUDIO_OWNER_RECORDER ? 33.0f : 30.0f));
     if (result == ESP_OK && aec) {
         result = codec_result(esp_codec_dev_set_in_channel_gain(
             active_microphone, ESP_CODEC_DEV_MAKE_CHANNEL_MASK(2), 0.0f));

@@ -1,5 +1,6 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Tap-to-Talk + Auto-VAD (150ms noise floor, 3.5s speech timeout, configurable silence stop). */
+ * Tap-to-Talk + Auto-VAD (beep settle delay, DC-removed AC RMS, capped noise floor,
+ * manual 2nd-tap send, and gentle PCM makeup gain). */
 #include "voice_vad.h"
 
 #include <atomic>
@@ -26,9 +27,12 @@ constexpr size_t kChunkSamples = 320; /* 20 ms @ 16 kHz */
 constexpr size_t kMaxSamples = kSampleRate * kMaxSec;
 constexpr size_t kWavBufCap = kWavHdrBytes + kMaxSamples * sizeof(int16_t);
 
-constexpr uint32_t kNoiseFloorMs = 160;    /* ~150 ms ambient noise floor */
-constexpr uint32_t kWaitSpeechMs = 3500;   /* max wait if child hasn't started talking */
-constexpr uint32_t kMinSpeechMs = 360;     /* minimum capture duration */
+constexpr uint32_t kPostBeepDelayMs = 140; /* let speaker beep reverberation decay */
+constexpr int kAdcFlushFrames = 6;         /* 120 ms ES7210 ADC DC-settling flush */
+constexpr uint32_t kNoiseFloorMs = 160;    /* 8 frames ambient noise floor calibration */
+constexpr uint32_t kWaitSpeechMs = 4500;   /* max wait before child starts speaking */
+constexpr uint32_t kMinManualSendMs = 400; /* 2nd tap always sends if >= 0.4s captured */
+constexpr uint32_t kMinSpeechMs = 300;     /* min detected speech before auto silence stop */
 
 uint8_t *s_wav_buf = nullptr;
 TaskHandle_t s_vad_task = nullptr;
@@ -71,25 +75,69 @@ void write_wav_header(uint8_t *hdr, uint32_t data_bytes)
     put_le32(hdr + 40, data_bytes);
 }
 
-float compute_rms(const int16_t *pcm, size_t count)
+/* Compute DC-removed AC RMS and peak amplitude for a 20 ms frame. */
+float compute_ac_rms_and_peak(const int16_t *pcm, size_t count, int32_t *peak_out)
 {
-    if (count == 0) return 0.0f;
-    double sum_sq = 0.0;
-    for (size_t i = 0; i < count; i++) {
-        double v = (double)pcm[i];
-        sum_sq += v * v;
+    if (count == 0) {
+        if (peak_out) *peak_out = 0;
+        return 0.0f;
     }
+    double sum = 0.0;
+    for (size_t i = 0; i < count; i++) {
+        sum += (double)pcm[i];
+    }
+    double mean = sum / (double)count;
+
+    double sum_sq = 0.0;
+    int32_t peak = 0;
+    for (size_t i = 0; i < count; i++) {
+        double ac = (double)pcm[i] - mean;
+        sum_sq += ac * ac;
+        int32_t av = (int32_t)fabs(ac);
+        if (av > peak) peak = av;
+    }
+    if (peak_out) *peak_out = peak;
     return sqrtf((float)(sum_sq / (double)count));
 }
 
 uint8_t rms_to_ui_level(float rms)
 {
-    float norm = rms / 9000.0f;
+    float norm = rms / 3600.0f;
     if (norm < 0.0f) norm = 0.0f;
     if (norm > 1.0f) norm = 1.0f;
     int lvl = (int)(sqrtf(norm) * 100.0f + 0.5f);
     if (lvl > 100) lvl = 100;
     return (uint8_t)lvl;
+}
+
+/* Remove DC bias and apply gentle digital makeup gain (up to 4x) for soft child voices. */
+void normalize_pcm_for_asr(int16_t *pcm, size_t samples)
+{
+    if (!pcm || samples == 0) return;
+    double sum = 0.0;
+    for (size_t i = 0; i < samples; i++) sum += (double)pcm[i];
+    int32_t dc = (int32_t)(sum / (double)samples);
+
+    int32_t max_abs = 0;
+    for (size_t i = 0; i < samples; i++) {
+        int32_t v = (int32_t)pcm[i] - dc;
+        if (v > 32767) v = 32767;
+        if (v < -32768) v = -32768;
+        pcm[i] = (int16_t)v;
+        int32_t av = v < 0 ? -v : v;
+        if (av > max_abs) max_abs = av;
+    }
+
+    if (max_abs > 150 && max_abs < 12000) {
+        float gain = 16000.0f / (float)max_abs;
+        if (gain > 4.0f) gain = 4.0f;
+        for (size_t i = 0; i < samples; i++) {
+            float scaled = (float)pcm[i] * gain;
+            if (scaled > 32767.0f) scaled = 32767.0f;
+            if (scaled < -32768.0f) scaled = -32768.0f;
+            pcm[i] = (int16_t)scaled;
+        }
+    }
 }
 
 void remember_story(const char *id, const char *title, const char *url)
@@ -177,7 +225,6 @@ void dispatch_voice_result(const voice_turn_result_t &res)
         return;
     }
 
-    /* suggest or any other valid non-story reply */
     audio_player_play_sequence(res.tts_url, "", "", "", false);
 }
 
@@ -213,8 +260,9 @@ void vad_task(void *)
         /* 1. Stop any running MP3 playback cleanly before touching I2S1 */
         audio_player_stop_sync();
 
-        /* 2. Cute beep feedback on speaker, then release speaker */
+        /* 2. Cute beep feedback on speaker, release speaker + PA, then wait for room echo decay */
         audio_hw_play_beep(app_state_get_volume());
+        vTaskDelay(pdMS_TO_TICKS(kPostBeepDelayMs));
 
         /* 3. Switch to LISTENING mode and open ES7210 mic with PA off */
         app_state_set_mic_level(0);
@@ -227,8 +275,8 @@ void vad_task(void *)
             continue;
         }
 
-        /* Flush 40 ms ADC startup transient */
-        for (int i = 0; i < 2; i++) {
+        /* Flush 120 ms ES7210 ADC power-up / DC settling transient */
+        for (int i = 0; i < kAdcFlushFrames && !s_manual_stop.load(); i++) {
             size_t got = 0;
             audio_hw_read_pcm(discard, kChunkSamples, &got, 150);
         }
@@ -236,16 +284,27 @@ void vad_task(void *)
         device_config_t cfg;
         app_state_get_config(&cfg);
         uint32_t vad_silence_ms = (uint32_t)(cfg.vad_silence_ms >= 500 ? cfg.vad_silence_ms : 1500);
-        float cfg_pcm_thr = cfg.vad_threshold * 32768.0f;
-        if (cfg_pcm_thr < 380.0f) cfg_pcm_thr = 380.0f;
-        if (cfg_pcm_thr > 4500.0f) cfg_pcm_thr = 4500.0f;
+
+        /* Map cfg.vad_threshold (default 0.025 -> ~150 AC RMS) cleanly to realistic ES7210 speech levels */
+        float min_speech_thr = cfg.vad_threshold * 6000.0f;
+        if (min_speech_thr < 90.0f) min_speech_thr = 90.0f;
+        if (min_speech_thr > 420.0f) min_speech_thr = 420.0f;
 
         auto *pcm = (int16_t *)(s_wav_buf + kWavHdrBytes);
         size_t samples = 0;
         float noise_accum = 0.0f;
         int noise_frames = 0;
-        float speech_thr = cfg_pcm_thr;
+        float floor_rms = 60.0f;
+        float speech_thr = min_speech_thr;
+
         bool speech_started = false;
+        int consec_speech_frames = 0;
+        int total_speech_frames = 0;
+        int total_frames = 0;
+        double sum_rms_all = 0.0;
+        float max_rms_all = 0.0f;
+        int32_t max_peak_all = 0;
+
         uint32_t elapsed_ms = 0;
         uint32_t speech_ms = 0;
         uint32_t silence_ms = 0;
@@ -261,10 +320,17 @@ void vad_task(void *)
                 continue;
             }
             read_errors = 0;
-            float rms = compute_rms(pcm + samples, got);
+
+            int32_t frame_peak = 0;
+            float rms = compute_ac_rms_and_peak(pcm + samples, got, &frame_peak);
             uint32_t frame_ms = (uint32_t)((got * 1000U) / kSampleRate);
             samples += got;
             elapsed_ms += frame_ms;
+
+            total_frames++;
+            sum_rms_all += (double)rms;
+            if (rms > max_rms_all) max_rms_all = rms;
+            if (frame_peak > max_peak_all) max_peak_all = frame_peak;
 
             uint8_t raw_lvl = rms_to_ui_level(rms);
             smooth_lvl = raw_lvl > smooth_lvl
@@ -272,33 +338,44 @@ void vad_task(void *)
                              : (smooth_lvl * 0.72f + raw_lvl * 0.28f);
             app_state_set_mic_level((uint8_t)smooth_lvl);
 
-            /* Measure ambient noise floor during first ~150 ms */
+            /* Ambient noise floor calibration over first 160 ms (capped so transient never locks VAD) */
             if (elapsed_ms <= kNoiseFloorMs) {
                 noise_accum += rms;
                 noise_frames++;
-                float floor_rms = noise_accum / (float)noise_frames;
-                speech_thr = fmaxf(floor_rms * 2.4f, cfg_pcm_thr);
+                float raw_floor = noise_accum / (float)noise_frames;
+                floor_rms = raw_floor;
+                if (floor_rms < 25.0f) floor_rms = 25.0f;
+                if (floor_rms > 320.0f) floor_rms = 320.0f;
+
+                speech_thr = fmaxf(floor_rms * 2.1f + 45.0f, min_speech_thr);
+                if (speech_thr > 550.0f) speech_thr = 550.0f;
                 continue;
             }
 
             if (rms >= speech_thr) {
-                if (!speech_started) {
-                    speech_started = true;
-                    ESP_LOGI(TAG, "VAD speech start at %lums (rms=%.0f thr=%.0f)",
-                             (unsigned long)elapsed_ms, rms, speech_thr);
-                }
-                speech_ms += frame_ms;
+                consec_speech_frames++;
+                total_speech_frames++;
                 silence_ms = 0;
+                if (!speech_started && (consec_speech_frames >= 2 || rms >= speech_thr * 1.45f)) {
+                    speech_started = true;
+                    ESP_LOGI(TAG, "VAD speech start at %lums (rms=%.1f floor=%.1f thr=%.1f)",
+                             (unsigned long)elapsed_ms, rms, floor_rms, speech_thr);
+                }
+                if (speech_started) {
+                    speech_ms += frame_ms;
+                }
             } else {
+                consec_speech_frames = 0;
                 if (speech_started) {
                     silence_ms += frame_ms;
                     if (silence_ms >= vad_silence_ms && speech_ms >= kMinSpeechMs) {
-                        ESP_LOGI(TAG, "VAD silence stop at %lums (silence=%lums)",
-                                 (unsigned long)elapsed_ms, (unsigned long)silence_ms);
+                        ESP_LOGI(TAG, "VAD silence stop at %lums (speech=%lums silence=%lums)",
+                                 (unsigned long)elapsed_ms, (unsigned long)speech_ms, (unsigned long)silence_ms);
                         break;
                     }
                 } else if (elapsed_ms >= kWaitSpeechMs) {
-                    ESP_LOGI(TAG, "VAD no speech detected within %lums", (unsigned long)kWaitSpeechMs);
+                    ESP_LOGI(TAG, "VAD wait timeout at %lums (floor=%.1f thr=%.1f max_rms=%.1f)",
+                             (unsigned long)elapsed_ms, floor_rms, speech_thr, max_rms_all);
                     break;
                 }
             }
@@ -308,20 +385,30 @@ void vad_task(void *)
         audio_hw_release_mic();
         app_state_set_mic_level(0);
 
-        if (!speech_started && !s_manual_stop.load()) {
-            app_state_set_notice("Thỏ chưa nghe thấy tiếng bé nói!", 2500);
-            app_state_set_mode(APP_MODE_IDLE);
-            s_busy.store(false);
-            continue;
-        }
-        if (elapsed_ms < kMinSpeechMs) {
-            app_state_set_notice("Bé nói dài hơn một chút nha!", 2200);
+        bool manual_stopped = s_manual_stop.load();
+        float avg_rms_all = total_frames > 0 ? (float)(sum_rms_all / (double)total_frames) : 0.0f;
+        ESP_LOGI(TAG,
+                 "Capture summary: dur=%lums floor_rms=%.1f thr=%.1f avg_rms=%.1f max_rms=%.1f peak=%ld speech_frames=%d manual=%d",
+                 (unsigned long)elapsed_ms, floor_rms, speech_thr, avg_rms_all, max_rms_all,
+                 (long)max_peak_all, total_speech_frames, manual_stopped ? 1 : 0);
+
+        /* Second tap manually stops and ALWAYS sends if >= 0.4s recorded! */
+        bool allow_send = (speech_started && elapsed_ms >= kMinSpeechMs) ||
+                          (manual_stopped && elapsed_ms >= kMinManualSendMs);
+
+        if (!allow_send) {
+            if (manual_stopped && elapsed_ms < kMinManualSendMs) {
+                app_state_set_notice("Bé nói dài hơn một chút nha!", 2200);
+            } else {
+                app_state_set_notice("Thỏ chưa nghe thấy tiếng bé nói!", 2500);
+            }
             app_state_set_mode(APP_MODE_IDLE);
             s_busy.store(false);
             continue;
         }
 
-        /* 5. Package WAV & POST to Story Backend while LVGL Core 0 animates THINKING */
+        /* 5. Remove DC, normalize gentle voice gain, package WAV & POST to Story Backend */
+        normalize_pcm_for_asr(pcm, samples);
         uint32_t data_bytes = (uint32_t)(samples * sizeof(int16_t));
         write_wav_header(s_wav_buf, data_bytes);
         size_t wav_len = kWavHdrBytes + data_bytes;

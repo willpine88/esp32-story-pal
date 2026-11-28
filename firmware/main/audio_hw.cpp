@@ -174,3 +174,63 @@ void audio_hw_play_beep(int volume_pct)
     }
     heap_caps_free(pcm);
 }
+
+bool audio_hw_mic_selftest(void)
+{
+    constexpr uint32_t kRate = 16000;
+    constexpr size_t kChunk = 320; /* 20 ms */
+    int16_t buf[kChunk];
+
+    if (!audio_hw_acquire_mic(kRate, 1500)) {
+        ESP_LOGW(TAG, "Mic self-test skipped: failed to acquire mic");
+        return false;
+    }
+
+    /* Discard 120 ms (6 frames) for ES7210 ADC settling */
+    for (int i = 0; i < 6; i++) {
+        size_t got = 0;
+        audio_hw_read_pcm(buf, kChunk, &got, 200);
+    }
+
+    int frames_ok = 0;
+    double mean_accum = 0.0;
+    double rms_accum = 0.0;
+    int32_t max_peak = 0;
+    int non_zero_samples = 0;
+
+    for (int f = 0; f < 10; f++) {
+        size_t got = 0;
+        if (audio_hw_read_pcm(buf, kChunk, &got, 250) != ESP_OK || got == 0) continue;
+        double sum = 0.0;
+        for (size_t i = 0; i < got; i++) {
+            if (buf[i] != 0) non_zero_samples++;
+            sum += (double)buf[i];
+        }
+        double mean = sum / (double)got;
+        double sq = 0.0;
+        for (size_t i = 0; i < got; i++) {
+            double d = (double)buf[i] - mean;
+            sq += d * d;
+            int32_t av = (int32_t)fabs(d);
+            if (av > max_peak) max_peak = av;
+        }
+        mean_accum += mean;
+        rms_accum += sqrt(sq / (double)got);
+        frames_ok++;
+    }
+
+    audio_hw_release_mic();
+
+    if (frames_ok == 0) {
+        ESP_LOGE(TAG, "Mic self-test FAILED: 0 frames read from ES7210");
+        return false;
+    }
+
+    double avg_dc = mean_accum / (double)frames_ok;
+    double avg_rms = rms_accum / (double)frames_ok;
+    bool live = (non_zero_samples > 0 && avg_rms > 0.5);
+    ESP_LOGI(TAG, "Mic self-test (16kHz, 33dB): frames=%d dc=%.1f ac_rms=%.1f peak=%ld non_zero=%d -> %s",
+             frames_ok, avg_dc, avg_rms, (long)max_peak, non_zero_samples,
+             live ? "LIVE_OK" : "SILENT_WARN");
+    return live;
+}
