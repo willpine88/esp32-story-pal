@@ -141,16 +141,29 @@ class Storage:
         query_hint: str,
         file_path: str,
         size_bytes: int,
+        mark_played: bool = True,
     ) -> CachedStoryItem:
         now = utc_now_iso()
+        initial_last_played = now if mark_played else None
+        initial_play_count = 1 if mark_played else 0
         with self._lock:
-            self._conn.execute(
+            if mark_played:
+                conflict_play_sql = """
+                    last_played_at = excluded.last_played_at,
+                    play_count = stories.play_count + 1
                 """
+            else:
+                conflict_play_sql = """
+                    last_played_at = stories.last_played_at,
+                    play_count = stories.play_count
+                """
+            self._conn.execute(
+                f"""
                 INSERT INTO stories (
                     id, youtube_id, title, channel, duration_sec, query_hint,
                     file_path, size_bytes, created_at, last_played_at, play_count
                 )
-                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     title = excluded.title,
                     channel = excluded.channel,
@@ -164,8 +177,7 @@ class Storage:
                     END,
                     file_path = excluded.file_path,
                     size_bytes = excluded.size_bytes,
-                    last_played_at = excluded.last_played_at,
-                    play_count = stories.play_count + 1
+                    {conflict_play_sql}
                 """,
                 (
                     story_id,
@@ -177,7 +189,8 @@ class Storage:
                     file_path,
                     int(size_bytes),
                     now,
-                    now,
+                    initial_last_played,
+                    initial_play_count,
                 ),
             )
             self._conn.commit()

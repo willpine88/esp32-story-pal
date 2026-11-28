@@ -108,6 +108,37 @@ def test_blocklist_blocks_horror_remix_without_false_positive_on_ma_luong() -> N
     )
     assert ok_ma_luong is True, f"Unexpectedly rejected: {reason_ml}"
 
+    # 'Truyện Cổ Tích Kinh Điển' must NOT be falsely blocked by folded 'kinh di'
+    ok_classic, reason_classic, _ = is_safe_candidate(
+        _base_entry(
+            title="Chó sói và bảy chú dê con",
+            description="Truyện Cổ Tích Kinh Điển Đẹp Nhất dành cho trẻ em.",
+        ),
+        blocked_keywords=settings.blocked_keywords,
+        allowed_channels=settings.allowed_channels,
+        strict_allowlist_only=False,
+    )
+    assert ok_classic is True, f"Unexpectedly rejected: {reason_classic}"
+
+    # 'chú dê con - Máy bắn cỏ khô' must NOT be falsely blocked by folded 'con ma'
+    ok_goat_machine, reason_gm, _ = is_safe_candidate(
+        _base_entry(title="Sói và bảy chú dê con - Máy bắn cỏ khô của Dê thiên tài"),
+        blocked_keywords=settings.blocked_keywords,
+        allowed_channels=settings.allowed_channels,
+        strict_allowlist_only=False,
+    )
+    assert ok_goat_machine is True, f"Unexpectedly rejected: {reason_gm}"
+
+    # Unaccented 'truyen kinh di' MUST still be blocked
+    ok_unaccented_horror, reason_uh, _ = is_safe_candidate(
+        _base_entry(title="Ke truyen kinh di nua dem"),
+        blocked_keywords=settings.blocked_keywords,
+        allowed_channels=settings.allowed_channels,
+        strict_allowlist_only=False,
+    )
+    assert ok_unaccented_horror is False
+    assert reason_uh.startswith("blocked_keyword")
+
 
 def test_strict_allowlist_and_ranking() -> None:
     settings = ParentSettings()
@@ -165,4 +196,53 @@ def test_tier1_cache_fuzzy_match(tmp_path: Path) -> None:
 
     miss = resolver.find_in_cache("Sơn Tinh Thủy Tinh", ParentSettings())
     assert miss is None
+    storage.close()
+
+
+def test_import_channel_helpers_and_precached_upsert(tmp_path: Path) -> None:
+    from scripts.import_channel import (
+        extract_channel_handle,
+        extract_query_hint,
+        merge_allowed_channels,
+        normalize_channel_url,
+    )
+
+    assert normalize_channel_url("https://www.youtube.com/@kondosanvietnamese") == (
+        "https://www.youtube.com/@kondosanvietnamese/videos"
+    )
+    assert normalize_channel_url("@kondosanvietnamese") == (
+        "https://www.youtube.com/@kondosanvietnamese/videos"
+    )
+    assert extract_channel_handle(
+        "https://www.youtube.com/@kondosanvietnamese/videos",
+        {"uploader_id": "@kondosanvietnamese"},
+    ) == "@kondosanvietnamese"
+    assert extract_query_hint(
+        "Cô bé Lọ Lem (MỚI) | KONDOSAN Vietnamese - Truyện cổ tích việt nam"
+    ) == "Cô bé Lọ Lem"
+    assert merge_allowed_channels(
+        ["Quà Tặng Cuộc Sống"],
+        ["@kondosanvietnamese", "KONDOSAN Vietnamese - Truyện cổ tích", "quà tặng cuộc sống"],
+    ) == [
+        "Quà Tặng Cuộc Sống",
+        "@kondosanvietnamese",
+        "KONDOSAN Vietnamese - Truyện cổ tích",
+    ]
+
+    storage = Storage(tmp_path / "precache.db")
+    mp3 = tmp_path / "yt_abc12345.mp3"
+    mp3.write_bytes(b"ID3" + b"\x00" * 128)
+    saved = storage.upsert_story(
+        story_id="yt_abc12345",
+        youtube_id="abc12345",
+        title="Cô bé Lọ Lem | KONDOSAN",
+        channel="KONDOSAN Vietnamese - Truyện cổ tích",
+        duration_sec=666,
+        query_hint="Cô bé Lọ Lem",
+        file_path=str(mp3),
+        size_bytes=mp3.stat().st_size,
+        mark_played=False,
+    )
+    assert saved.play_count == 0
+    assert saved.last_played_at is None
     storage.close()

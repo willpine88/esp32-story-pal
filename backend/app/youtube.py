@@ -146,9 +146,13 @@ def _contains_blocked_keyword(
         else:
             if p_lower in text_lower:
                 return phrase
-            # Also match folded form for multi-word or long keywords
-            if len(p_folded) >= 5 and p_folded in text_folded:
-                return phrase
+            # Also match folded form for multi-word or long keywords using word
+            # boundaries so 'kinh di' does not match 'kinh dien' (kinh điển)
+            # and 'con ma' does not match 'con may' (dê con - máy...).
+            if len(p_folded) >= 5:
+                pattern = rf"(?<!\w){re.escape(p_folded)}(?!\w)"
+                if re.search(pattern, text_folded):
+                    return phrase
     return None
 
 
