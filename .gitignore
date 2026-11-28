@@ -1,0 +1,9 @@
+﻿.env
+*.secrets
+firmware/sdkconfig.secrets
+firmware/build/
+backend/data/
+__pycache__/
+*.pyc
+.venv/
+
