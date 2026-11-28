@@ -48,11 +48,8 @@ bool net_client_fetch_config(void);
 /* POST /api/voice/turn with raw audio/wav (40s timeout for cold YouTube fetch). */
 bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, voice_turn_result_t *out);
 
-/* Pick another cached story from GET /api/parent/stories (for [Chuyen khac] button). */
-bool net_client_fetch_next_cached_story(const char *current_story_id,
-                                        char *out_id, size_t id_cap,
-                                        char *out_title, size_t title_cap,
-                                        char *out_url, size_t url_cap);
+/* Request next different fairy tale via POST /api/story/next (never repeats exclude_id). */
+bool net_client_post_next_story(const char *exclude_id, voice_turn_result_t *out);
 
 /* Fetch GET /api/ota/latest metadata. */
 bool net_client_fetch_ota_latest(ota_latest_info_t *out);

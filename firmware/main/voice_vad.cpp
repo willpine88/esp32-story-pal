@@ -151,14 +151,12 @@ void remember_story(const char *id, const char *title, const char *url)
 
 void handle_next_story_action(const char *tts_url)
 {
-    char next_id[48] = {};
-    char next_title[160] = {};
-    char next_url[128] = {};
-    if (net_client_fetch_next_cached_story(
-            s_last_story_id, next_id, sizeof(next_id),
-            next_title, sizeof(next_title), next_url, sizeof(next_url))) {
-        remember_story(next_id, next_title, next_url);
-        audio_player_play_sequence(tts_url ? tts_url : "", next_id, next_url, next_title, false);
+    voice_turn_result_t next_res = {};
+    if (net_client_post_next_story(s_last_story_id, &next_res) && next_res.has_story) {
+        remember_story(next_res.story_id, next_res.story_title, next_res.story_audio_url);
+        const char *intro_tts = (tts_url && tts_url[0]) ? tts_url : next_res.tts_url;
+        audio_player_play_sequence(
+            intro_tts, next_res.story_id, next_res.story_audio_url, next_res.story_title, false);
     } else if (tts_url && tts_url[0]) {
         audio_player_play_sequence(tts_url, "", "", "", false);
     } else {
@@ -188,7 +186,7 @@ void dispatch_voice_result(const voice_turn_result_t &res)
     if (strcmp(res.action, "volume_up") == 0 || strcmp(res.action, "volume_down") == 0) {
         int delta = res.volume_delta != 0
                         ? res.volume_delta
-                        : (strcmp(res.action, "volume_up") == 0 ? 10 : -10);
+                        : (strcmp(res.action, "volume_up") == 0 ? 15 : -15);
         audio_player_adjust_volume(delta);
         audio_player_play_sequence(
             res.tts_url, s_last_story_id, s_last_story_url, s_last_story_title, false);

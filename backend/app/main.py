@@ -20,9 +20,12 @@ from .models import (
     DeviceConfigResponse,
     HealthResponse,
     HistoryEntry,
+    NextStoryRequest,
+    NextStoryResponse,
     OtaMetadata,
     ParentSettings,
     ParentSettingsUpdate,
+    StoryInfo,
     VoiceTurnResponse,
 )
 from .ota import OTAManager
@@ -30,7 +33,21 @@ from .skills import FairyTaleSkill, SkillDependencies, SkillRegistry
 from .storage import Storage
 from .streaming import SAFE_ID_RE, build_range_response, resolve_safe_media_path
 from .tts import TTSService
-from .youtube import YouTubeSafeResolver
+from .youtube import YouTubeSafeResolver, fold_vietnamese, matches_allowlist
+
+CURATED_FAIRY_TALES: tuple[str, ...] = (
+    "Thạch Sanh",
+    "Sơn Tinh Thủy Tinh",
+    "Cây Tre Trăm Đốt",
+    "Ăn Khế Trả Vàng",
+    "Cô Bé Quàng Khăn Đỏ",
+    "Sọ Dừa",
+    "Thánh Gióng",
+    "Sự Tích Dưa Hấu",
+    "Bạch Tuyết Và Bảy Chú Lùn",
+    "Cô Bé Lọ Lem",
+    "Tấm Cám",
+)
 
 logging.basicConfig(
     level=logging.INFO,
@@ -250,6 +267,88 @@ def create_app(
             latency_ms=latency_ms,
         )
         return result
+
+    @app.post(
+        "/api/story/next",
+        response_model=NextStoryResponse,
+        dependencies=[Depends(verify_device_token)],
+    )
+    async def next_story(
+        payload: Optional[NextStoryRequest] = None,
+        exclude_id: Optional[str] = Query(default=None),
+    ) -> NextStoryResponse:
+        started = time.perf_counter()
+        excl = (payload.exclude_id if payload and payload.exclude_id else exclude_id or "").strip()
+        settings = storage.get_settings()
+
+        # 1. Fast path: pick a different already-cached story (least played / oldest played first)
+        cached_candidates = []
+        excluded_title_folded = ""
+        for item in storage.list_stories():
+            if excl and item.id == excl:
+                excluded_title_folded = fold_vietnamese(f"{item.title} {item.query_hint}")
+                continue
+            mp3_path = cfg.audio_cache_dir / f"{item.id}.mp3"
+            if not mp3_path.is_file() or mp3_path.stat().st_size == 0:
+                continue
+            if settings.strict_allowlist_only and not matches_allowlist(
+                item.channel, "", settings.allowed_channels
+            ):
+                continue
+            cached_candidates.append(item)
+
+        chosen_story: Optional[StoryInfo] = None
+        if cached_candidates:
+            cached_candidates.sort(key=lambda s: (s.play_count, s.last_played_at or ""))
+            picked = storage.mark_story_played(cached_candidates[0].id) or cached_candidates[0]
+            chosen_story = StoryInfo(
+                id=picked.id,
+                title=picked.title,
+                channel=picked.channel,
+                duration_sec=picked.duration_sec,
+                audio_url=picked.audio_url,
+                cached=True,
+                size_bytes=picked.size_bytes,
+            )
+        else:
+            # 2. Auto-discover a fresh classic fairy tale not matching excluded story
+            for tale in CURATED_FAIRY_TALES:
+                if excluded_title_folded and fold_vietnamese(tale) in excluded_title_folded:
+                    continue
+                resolved = await yt.resolve_story(query=tale, settings=settings)
+                if resolved and resolved.id != excl:
+                    chosen_story = resolved
+                    break
+
+        if chosen_story is None:
+            raise HTTPException(status_code=404, detail="Không tìm thấy truyện cổ tích khác")
+
+        short_title = chosen_story.title.split("|")[0].split("-")[0].strip()[:48] or "cổ tích mới"
+        reply_text = f"Thỏ đổi sang truyện {short_title} cho bé nghe nha!"
+        tts_url = ""
+        try:
+            tts_id, _ = await tts.synthesize(reply_text)
+            tts_url = f"/api/tts/{tts_id}.mp3"
+        except Exception as exc:
+            logger.warning("TTS unavailable on /api/story/next, continuing directly to story: %s", exc)
+        latency_ms = int((time.perf_counter() - started) * 1000)
+
+        storage.add_history(
+            transcript="[Nút chuyển truyện khác]",
+            action="next",
+            safe=True,
+            reply_text=reply_text,
+            story_id=chosen_story.id,
+            story_title=chosen_story.title,
+            skill_id=settings.active_skill,
+            latency_ms=latency_ms,
+        )
+        return NextStoryResponse(
+            ok=True,
+            reply_text=reply_text,
+            tts_url=tts_url,
+            story=chosen_story,
+        )
 
     # ---- Audio & TTS Range Streaming ----
     # TODO(security): Audio/TTS/OTA GET routes and Parent Web UI are intentionally

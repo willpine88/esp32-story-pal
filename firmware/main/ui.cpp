@@ -1,13 +1,16 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Round 360x360 LVGL 9 MVP UI for ESP32 Story Pal v0.1.0.
- * Pastel night-sky theme (#1A1D3A), 6 states + OTA + hidden 3s top-edge Parent Menu. */
+ * Round 360x360 LVGL 9 UI with animated Bé Thỏ Pixel Art sprites (v0.2.0).
+ * Pastel night-sky theme (#1A1D3A), 6 animated states + OTA + volume controls + Parent Menu. */
 #include "ui.h"
 
 #include <stdio.h>
 #include <string.h>
 #include "app_state.h"
+#include "assets/bunny_sprites.h"
 #include "audio_player.h"
 #include "bsp/esp-bsp.h"
+#include "esp_heap_caps.h"
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "lvgl.h"
 #include "ota_updater.h"
@@ -17,14 +20,19 @@
 LV_FONT_DECLARE(font_vn_16);
 LV_FONT_DECLARE(font_vn_20);
 
+static const char *TAG = "ui";
+
 namespace {
 
 constexpr int kScreen = 360;
-constexpr int kBrightNormal = 85;
+constexpr int kBrightNormal = 88;
 constexpr int kBrightDimPlay = 20;
 constexpr int kBrightSleep = 12;
 constexpr int64_t kAutoDimAfterUs = 25LL * 1000000LL;
 constexpr int64_t kParentHoldUs = 3LL * 1000000LL;
+
+constexpr int kBunnyScaleLarge = 4;  /* 36 * 4 = 144x144 */
+constexpr int kBunnyScalePlay = 3;   /* 36 * 3 = 108x108 */
 
 /* Pastel night-sky palette */
 const lv_color_t C_BG = lv_color_hex(0x1A1D3A);
@@ -42,6 +50,11 @@ const lv_color_t C_MUTED = lv_color_hex(0xA5B4FC);
 lv_font_t f16;
 lv_font_t f20;
 
+/* PSRAM-backed animated Bé Thỏ pixel sprites */
+lv_image_dsc_t s_bunny_large[BUNNY_STATE_COUNT][BUNNY_FRAMES_PER_STATE];
+lv_image_dsc_t s_bunny_play[BUNNY_FRAMES_PER_STATE];
+bool s_sprites_ready = false;
+
 /* Shared outer 360-degree ring + status notice */
 lv_obj_t *s_ring_arc = nullptr;
 lv_obj_t *s_status_dot = nullptr;
@@ -58,12 +71,20 @@ lv_obj_t *s_view_sleep = nullptr;
 lv_obj_t *s_view_ota = nullptr;
 
 /* Dynamic widgets */
+lv_obj_t *s_img_idle = nullptr;
+lv_obj_t *s_img_listen = nullptr;
+lv_obj_t *s_img_think = nullptr;
+lv_obj_t *s_img_play = nullptr;
+lv_obj_t *s_img_reject = nullptr;
+lv_obj_t *s_img_sleep = nullptr;
+
 lv_obj_t *s_idle_sub = nullptr;
 lv_obj_t *s_listen_pulse = nullptr;
 lv_obj_t *s_think_lbl = nullptr;
 lv_obj_t *s_play_title = nullptr;
 lv_obj_t *s_play_status = nullptr;
 lv_obj_t *s_play_pause_ico = nullptr;
+lv_obj_t *s_play_pause_cap = nullptr;
 lv_obj_t *s_reject_lbl = nullptr;
 lv_obj_t *s_ota_pct_lbl = nullptr;
 lv_obj_t *s_ota_ver_lbl = nullptr;
@@ -78,6 +99,64 @@ int64_t s_parent_press_us = 0;
 app_mode_t s_last_mode = (app_mode_t)-1;
 int s_last_brightness = -1;
 int s_anim_tick = 0;
+int s_last_sprite_frame = -1;
+
+bool expand_sprite_frame(const uint8_t *src_px, int scale, lv_image_dsc_t *dst)
+{
+    int w = BUNNY_SRC_SIZE * scale;
+    size_t n = (size_t)w * (size_t)w;
+    size_t bytes = n * 3; /* RGB565A8: w*h*2 RGB565 + w*h alpha */
+    auto *buf = (uint8_t *)heap_caps_malloc(bytes, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) return false;
+
+    auto *rgb = (uint16_t *)buf;
+    uint8_t *alpha = buf + n * 2;
+    for (int y = 0; y < w; y++) {
+        const uint8_t *row = src_px + (y / scale) * BUNNY_SRC_SIZE;
+        for (int x = 0; x < w; x++) {
+            uint8_t idx = row[x / scale];
+            if (idx >= BUNNY_PALETTE_SIZE) idx = 0;
+            rgb[y * w + x] = kBunnyPal565[idx];
+            alpha[y * w + x] = kBunnyAlpha[idx];
+        }
+    }
+
+    memset(dst, 0, sizeof(*dst));
+    dst->header.magic = LV_IMAGE_HEADER_MAGIC;
+    dst->header.cf = LV_COLOR_FORMAT_RGB565A8;
+    dst->header.w = (uint32_t)w;
+    dst->header.h = (uint32_t)w;
+    dst->header.stride = (uint32_t)(w * 2);
+    dst->data_size = (uint32_t)bytes;
+    dst->data = buf;
+    return true;
+}
+
+void init_bunny_sprites(void)
+{
+    if (s_sprites_ready) return;
+    size_t total_bytes = 0;
+    for (int st = 0; st < BUNNY_STATE_COUNT; st++) {
+        for (int f = 0; f < BUNNY_FRAMES_PER_STATE; f++) {
+            if (!expand_sprite_frame(kBunnyFrames[st][f], kBunnyScaleLarge, &s_bunny_large[st][f])) {
+                ESP_LOGE(TAG, "PSRAM OOM expanding bunny state=%d frame=%d", st, f);
+                return;
+            }
+            total_bytes += s_bunny_large[st][f].data_size;
+        }
+    }
+    for (int f = 0; f < BUNNY_FRAMES_PER_STATE; f++) {
+        if (!expand_sprite_frame(kBunnyFrames[BUNNY_STATE_PLAYING][f], kBunnyScalePlay, &s_bunny_play[f])) {
+            ESP_LOGE(TAG, "PSRAM OOM expanding compact playing bunny frame=%d", f);
+            return;
+        }
+        total_bytes += s_bunny_play[f].data_size;
+    }
+    s_sprites_ready = true;
+    ESP_LOGI(TAG, "Bé Thỏ pixel sprites ready in PSRAM (%u KB, free PSRAM=%u KB)",
+             (unsigned)(total_bytes / 1024),
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
+}
 
 void apply_brightness(int pct)
 {
@@ -102,75 +181,19 @@ lv_obj_t *make_fullscreen_layer(lv_obj_t *parent)
     return cont;
 }
 
-/* Draw a cute minimalist vector Bé Thỏ emblem (placeholder for M3 pixel sprites). */
-lv_obj_t *create_bunny_badge(lv_obj_t *parent, int y_offset, lv_color_t accent)
+lv_obj_t *create_bunny_image(lv_obj_t *parent, const lv_image_dsc_t *src, int y_offset)
 {
-    lv_obj_t *box = lv_obj_create(parent);
-    lv_obj_remove_style_all(box);
-    lv_obj_set_size(box, 120, 118);
-    lv_obj_align(box, LV_ALIGN_CENTER, 0, y_offset);
-    lv_obj_clear_flag(box, LV_OBJ_FLAG_CLICKABLE);
-
-    /* Left & right ears */
-    for (int side = -1; side <= 1; side += 2) {
-        lv_obj_t *ear = lv_obj_create(box);
-        lv_obj_remove_style_all(ear);
-        lv_obj_set_size(ear, 24, 52);
-        lv_obj_set_style_radius(ear, 12, 0);
-        lv_obj_set_style_bg_color(ear, C_CREAM, 0);
-        lv_obj_set_style_bg_opa(ear, LV_OPA_COVER, 0);
-        lv_obj_align(ear, LV_ALIGN_TOP_MID, side * 19, 2);
-
-        lv_obj_t *inner = lv_obj_create(ear);
-        lv_obj_remove_style_all(inner);
-        lv_obj_set_size(inner, 12, 34);
-        lv_obj_set_style_radius(inner, 6, 0);
-        lv_obj_set_style_bg_color(inner, accent, 0);
-        lv_obj_set_style_bg_opa(inner, LV_OPA_COVER, 0);
-        lv_obj_align(inner, LV_ALIGN_CENTER, 0, 2);
+    lv_obj_t *img = lv_image_create(parent);
+    if (s_sprites_ready && src && src->data) {
+        lv_image_set_src(img, src);
     }
-
-    /* Round bunny face */
-    lv_obj_t *head = lv_obj_create(box);
-    lv_obj_remove_style_all(head);
-    lv_obj_set_size(head, 82, 72);
-    lv_obj_set_style_radius(head, 38, 0);
-    lv_obj_set_style_bg_color(head, C_CREAM, 0);
-    lv_obj_set_style_bg_opa(head, LV_OPA_COVER, 0);
-    lv_obj_align(head, LV_ALIGN_BOTTOM_MID, 0, -4);
-
-    /* Eyes */
-    for (int side = -1; side <= 1; side += 2) {
-        lv_obj_t *eye = lv_obj_create(head);
-        lv_obj_remove_style_all(eye);
-        lv_obj_set_size(eye, 10, 12);
-        lv_obj_set_style_radius(eye, 5, 0);
-        lv_obj_set_style_bg_color(eye, C_BG, 0);
-        lv_obj_set_style_bg_opa(eye, LV_OPA_COVER, 0);
-        lv_obj_align(eye, LV_ALIGN_CENTER, side * 16, -4);
-
-        lv_obj_t *cheek = lv_obj_create(head);
-        lv_obj_remove_style_all(cheek);
-        lv_obj_set_size(cheek, 14, 8);
-        lv_obj_set_style_radius(cheek, 4, 0);
-        lv_obj_set_style_bg_color(cheek, C_PINK, 0);
-        lv_obj_set_style_bg_opa(cheek, LV_OPA_70, 0);
-        lv_obj_align(cheek, LV_ALIGN_CENTER, side * 24, 9);
-    }
-
-    /* Cute nose */
-    lv_obj_t *nose = lv_obj_create(head);
-    lv_obj_remove_style_all(nose);
-    lv_obj_set_size(nose, 10, 7);
-    lv_obj_set_style_radius(nose, 4, 0);
-    lv_obj_set_style_bg_color(nose, C_PEACH, 0);
-    lv_obj_set_style_bg_opa(nose, LV_OPA_COVER, 0);
-    lv_obj_align(nose, LV_ALIGN_CENTER, 0, 5);
-
-    return box;
+    lv_obj_align(img, LV_ALIGN_CENTER, 0, y_offset);
+    lv_obj_clear_flag(img, LV_OBJ_FLAG_CLICKABLE);
+    return img;
 }
 
-lv_obj_t *create_circle_btn(lv_obj_t *parent, int size, lv_color_t bg, const char *symbol, lv_color_t fg)
+lv_obj_t *create_circle_btn(lv_obj_t *parent, int size, lv_color_t bg, const char *symbol,
+                            lv_color_t fg, const lv_font_t *font)
 {
     lv_obj_t *btn = lv_button_create(parent);
     lv_obj_set_size(btn, size, size);
@@ -178,13 +201,13 @@ lv_obj_t *create_circle_btn(lv_obj_t *parent, int size, lv_color_t bg, const cha
     lv_obj_set_style_bg_color(btn, bg, 0);
     lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
     lv_obj_set_style_border_width(btn, 0, 0);
-    lv_obj_set_style_shadow_width(btn, 18, 0);
+    lv_obj_set_style_shadow_width(btn, 16, 0);
     lv_obj_set_style_shadow_color(btn, bg, 0);
     lv_obj_set_style_shadow_opa(btn, LV_OPA_30, 0);
 
     lv_obj_t *lbl = lv_label_create(btn);
     lv_label_set_text(lbl, symbol);
-    lv_obj_set_style_text_font(lbl, &lv_font_montserrat_28, 0);
+    lv_obj_set_style_text_font(lbl, font, 0);
     lv_obj_set_style_text_color(lbl, fg, 0);
     lv_obj_center(lbl);
     return btn;
@@ -206,6 +229,18 @@ void on_next_story(lv_event_t *)
 {
     wake_brightness();
     voice_vad_trigger_next_story();
+}
+
+void on_vol_down(lv_event_t *)
+{
+    wake_brightness();
+    audio_player_adjust_volume(-12);
+}
+
+void on_vol_up(lv_event_t *)
+{
+    wake_brightness();
+    audio_player_adjust_volume(12);
 }
 
 void on_wake_from_sleep(lv_event_t *)
@@ -242,11 +277,12 @@ void on_parent_close(lv_event_t *)
 
 void open_parent_modal(const app_state_snapshot_t &snap)
 {
-    char buf[320];
+    char buf[340];
     snprintf(buf, sizeof(buf),
              "Phiên bản: v%s (%s)\n"
              "IP thiết bị: %s\n"
              "Wi-Fi: %s (%d dBm)\n"
+             "Âm lượng: %d%% (tối đa %d%%)\n"
              "Máy chủ: %s:%d\n"
              "Trạng thái: %s",
              STORY_PAL_APP_VERSION,
@@ -254,6 +290,8 @@ void open_parent_modal(const app_state_snapshot_t &snap)
              snap.wifi_connected ? snap.ip_str : "Chưa có IP",
              snap.wifi_connected ? "Đã kết nối" : "Đang kết nối",
              snap.rssi,
+             snap.current_volume,
+             snap.cfg.max_volume,
              snap.backend_host[0] ? snap.backend_host : CONFIG_STORY_PAL_SERVER_HOST,
              CONFIG_STORY_PAL_SERVER_PORT,
              snap.backend_ok ? "Sẵn sàng" : "Chưa kết nối");
@@ -280,22 +318,23 @@ void build_idle_view(lv_obj_t *scr)
     lv_obj_add_flag(s_view_idle, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_view_idle, on_tap_to_talk, LV_EVENT_CLICKED, nullptr);
 
-    create_bunny_badge(s_view_idle, -80, C_PINK);
+    s_img_idle = create_bunny_image(s_view_idle, &s_bunny_large[BUNNY_STATE_IDLE][0], -76);
 
     lv_obj_t *title = lv_label_create(s_view_idle);
     lv_label_set_text(title, "Bé Thỏ Kể Chuyện");
     lv_obj_set_style_text_font(title, &f20, 0);
     lv_obj_set_style_text_color(title, C_CREAM, 0);
-    lv_obj_align(title, LV_ALIGN_CENTER, 0, -4);
+    lv_obj_align(title, LV_ALIGN_CENTER, 0, 4);
 
     s_idle_sub = lv_label_create(s_view_idle);
     lv_label_set_text(s_idle_sub, "Chạm để nghe cổ tích");
     lv_obj_set_style_text_font(s_idle_sub, &f16, 0);
     lv_obj_set_style_text_color(s_idle_sub, C_MUTED, 0);
-    lv_obj_align(s_idle_sub, LV_ALIGN_CENTER, 0, 24);
+    lv_obj_align(s_idle_sub, LV_ALIGN_CENTER, 0, 30);
 
-    lv_obj_t *mic_btn = create_circle_btn(s_view_idle, 84, C_PEACH, LV_SYMBOL_AUDIO, C_BG);
-    lv_obj_align(mic_btn, LV_ALIGN_BOTTOM_MID, 0, -42);
+    lv_obj_t *mic_btn = create_circle_btn(
+        s_view_idle, 82, C_PEACH, LV_SYMBOL_AUDIO, C_BG, &lv_font_montserrat_28);
+    lv_obj_align(mic_btn, LV_ALIGN_BOTTOM_MID, 0, -34);
     lv_obj_add_event_cb(mic_btn, on_tap_to_talk, LV_EVENT_CLICKED, nullptr);
 }
 
@@ -307,16 +346,14 @@ void build_listen_view(lv_obj_t *scr)
 
     s_listen_pulse = lv_obj_create(s_view_listen);
     lv_obj_remove_style_all(s_listen_pulse);
-    lv_obj_set_size(s_listen_pulse, 130, 130);
+    lv_obj_set_size(s_listen_pulse, 156, 156);
     lv_obj_set_style_radius(s_listen_pulse, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(s_listen_pulse, C_MINT, 0);
     lv_obj_set_style_bg_opa(s_listen_pulse, LV_OPA_20, 0);
-    lv_obj_align(s_listen_pulse, LV_ALIGN_CENTER, 0, -28);
+    lv_obj_align(s_listen_pulse, LV_ALIGN_CENTER, 0, -38);
     lv_obj_clear_flag(s_listen_pulse, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t *mic_core = create_circle_btn(s_view_listen, 92, C_MINT, LV_SYMBOL_AUDIO, C_BG);
-    lv_obj_align(mic_core, LV_ALIGN_CENTER, 0, -28);
-    lv_obj_add_event_cb(mic_core, on_tap_to_talk, LV_EVENT_CLICKED, nullptr);
+    s_img_listen = create_bunny_image(s_view_listen, &s_bunny_large[BUNNY_STATE_LISTENING][0], -38);
 
     lv_obj_t *lbl = lv_label_create(s_view_listen);
     lv_label_set_text(lbl, "Thỏ đang nghe...");
@@ -325,7 +362,7 @@ void build_listen_view(lv_obj_t *scr)
     lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 56);
 
     lv_obj_t *hint = lv_label_create(s_view_listen);
-    lv_label_set_text(hint, "Bé nói tên chuyện đi nhé");
+    lv_label_set_text(hint, "Nói xong hoặc chạm để gửi");
     lv_obj_set_style_text_font(hint, &f16, 0);
     lv_obj_set_style_text_color(hint, C_MUTED, 0);
     lv_obj_align(hint, LV_ALIGN_CENTER, 0, 86);
@@ -334,19 +371,19 @@ void build_listen_view(lv_obj_t *scr)
 void build_think_view(lv_obj_t *scr)
 {
     s_view_think = make_fullscreen_layer(scr);
-    create_bunny_badge(s_view_think, -50, C_LAVENDER);
+    s_img_think = create_bunny_image(s_view_think, &s_bunny_large[BUNNY_STATE_THINKING][0], -42);
 
     s_think_lbl = lv_label_create(s_view_think);
     lv_label_set_text(s_think_lbl, "Thỏ đang tìm chuyện...");
     lv_obj_set_style_text_font(s_think_lbl, &f20, 0);
     lv_obj_set_style_text_color(s_think_lbl, C_CREAM, 0);
-    lv_obj_align(s_think_lbl, LV_ALIGN_CENTER, 0, 48);
+    lv_obj_align(s_think_lbl, LV_ALIGN_CENTER, 0, 52);
 
     lv_obj_t *sub = lv_label_create(s_view_think);
     lv_label_set_text(sub, "Bé đợi Thỏ một xíu nha");
     lv_obj_set_style_text_font(sub, &f16, 0);
     lv_obj_set_style_text_color(sub, C_MUTED, 0);
-    lv_obj_align(sub, LV_ALIGN_CENTER, 0, 80);
+    lv_obj_align(sub, LV_ALIGN_CENTER, 0, 82);
 }
 
 void build_play_view(lv_obj_t *scr)
@@ -359,40 +396,64 @@ void build_play_view(lv_obj_t *scr)
     lv_label_set_text(s_play_status, "Đang kể chuyện");
     lv_obj_set_style_text_font(s_play_status, &f16, 0);
     lv_obj_set_style_text_color(s_play_status, C_PEACH, 0);
-    lv_obj_align(s_play_status, LV_ALIGN_TOP_MID, 0, 56);
+    lv_obj_align(s_play_status, LV_ALIGN_TOP_MID, 0, 32);
 
     s_play_title = lv_label_create(s_view_play);
     lv_label_set_text(s_play_title, "Truyện cổ tích");
-    lv_obj_set_width(s_play_title, 260);
-    lv_label_set_long_mode(s_play_title, LV_LABEL_LONG_WRAP);
+    lv_obj_set_width(s_play_title, 232);
+    lv_label_set_long_mode(s_play_title, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_style_text_align(s_play_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_play_title, &f20, 0);
     lv_obj_set_style_text_color(s_play_title, C_CREAM, 0);
-    lv_obj_align(s_play_title, LV_ALIGN_CENTER, 0, -40);
+    lv_obj_align(s_play_title, LV_ALIGN_TOP_MID, 0, 56);
 
-    /* Three large kid-friendly controls: [Tạm dừng/Phát], [Nói], [Chuyện khác] */
-    lv_obj_t *btn_pause = create_circle_btn(s_view_play, 70, C_CARD_SOFT, LV_SYMBOL_PAUSE, C_CREAM);
-    lv_obj_align(btn_pause, LV_ALIGN_CENTER, -88, 66);
+    /* Animated compact Bé Thỏ reading storybook + flanking - / + volume buttons */
+    s_img_play = create_bunny_image(s_view_play, &s_bunny_play[0], -22);
+
+    lv_obj_t *btn_vdown = create_circle_btn(
+        s_view_play, 44, C_CARD_SOFT, LV_SYMBOL_MINUS, C_CREAM, &lv_font_montserrat_20);
+    lv_obj_align(btn_vdown, LV_ALIGN_CENTER, -110, -22);
+    lv_obj_add_event_cb(btn_vdown, on_vol_down, LV_EVENT_CLICKED, nullptr);
+
+    lv_obj_t *btn_vup = create_circle_btn(
+        s_view_play, 44, C_CARD_SOFT, LV_SYMBOL_PLUS, C_CREAM, &lv_font_montserrat_20);
+    lv_obj_align(btn_vup, LV_ALIGN_CENTER, 110, -22);
+    lv_obj_add_event_cb(btn_vup, on_vol_up, LV_EVENT_CLICKED, nullptr);
+
+    /* Three large kid-friendly controls at bottom: [Tạm dừng/Phát], [Nói], [Khác] */
+    lv_obj_t *btn_pause = create_circle_btn(
+        s_view_play, 64, C_CARD_SOFT, LV_SYMBOL_PAUSE, C_CREAM, &lv_font_montserrat_28);
+    lv_obj_align(btn_pause, LV_ALIGN_CENTER, -84, 72);
     lv_obj_add_event_cb(btn_pause, on_toggle_pause, LV_EVENT_CLICKED, nullptr);
     s_play_pause_ico = lv_obj_get_child(btn_pause, 0);
 
-    lv_obj_t *btn_talk = create_circle_btn(s_view_play, 84, C_PEACH, LV_SYMBOL_AUDIO, C_BG);
-    lv_obj_align(btn_talk, LV_ALIGN_CENTER, 0, 66);
+    lv_obj_t *btn_talk = create_circle_btn(
+        s_view_play, 76, C_PEACH, LV_SYMBOL_AUDIO, C_BG, &lv_font_montserrat_28);
+    lv_obj_align(btn_talk, LV_ALIGN_CENTER, 0, 72);
     lv_obj_add_event_cb(btn_talk, on_tap_to_talk, LV_EVENT_CLICKED, nullptr);
 
-    lv_obj_t *btn_next = create_circle_btn(s_view_play, 70, C_CARD_SOFT, LV_SYMBOL_NEXT, C_CREAM);
-    lv_obj_align(btn_next, LV_ALIGN_CENTER, 88, 66);
+    lv_obj_t *btn_next = create_circle_btn(
+        s_view_play, 64, C_CARD_SOFT, LV_SYMBOL_NEXT, C_CREAM, &lv_font_montserrat_28);
+    lv_obj_align(btn_next, LV_ALIGN_CENTER, 84, 72);
     lv_obj_add_event_cb(btn_next, on_next_story, LV_EVENT_CLICKED, nullptr);
 
-    const char *captions[3] = {"Tạm dừng", "Nói", "Chuyện khác"};
-    int xs[3] = {-88, 0, 88};
-    for (int i = 0; i < 3; i++) {
-        lv_obj_t *cap = lv_label_create(s_view_play);
-        lv_label_set_text(cap, captions[i]);
-        lv_obj_set_style_text_font(cap, &f16, 0);
-        lv_obj_set_style_text_color(cap, C_MUTED, 0);
-        lv_obj_align(cap, LV_ALIGN_CENTER, xs[i], 122);
-    }
+    s_play_pause_cap = lv_label_create(s_view_play);
+    lv_label_set_text(s_play_pause_cap, "Dừng");
+    lv_obj_set_style_text_font(s_play_pause_cap, &f16, 0);
+    lv_obj_set_style_text_color(s_play_pause_cap, C_MUTED, 0);
+    lv_obj_align(s_play_pause_cap, LV_ALIGN_CENTER, -84, 118);
+
+    lv_obj_t *cap_talk = lv_label_create(s_view_play);
+    lv_label_set_text(cap_talk, "Nói");
+    lv_obj_set_style_text_font(cap_talk, &f16, 0);
+    lv_obj_set_style_text_color(cap_talk, C_PEACH, 0);
+    lv_obj_align(cap_talk, LV_ALIGN_CENTER, 0, 122);
+
+    lv_obj_t *cap_next = lv_label_create(s_view_play);
+    lv_label_set_text(cap_next, "Khác");
+    lv_obj_set_style_text_font(cap_next, &f16, 0);
+    lv_obj_set_style_text_color(cap_next, C_MUTED, 0);
+    lv_obj_align(cap_next, LV_ALIGN_CENTER, 84, 118);
 }
 
 void build_reject_view(lv_obj_t *scr)
@@ -401,7 +462,7 @@ void build_reject_view(lv_obj_t *scr)
     lv_obj_add_flag(s_view_reject, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_view_reject, on_tap_to_talk, LV_EVENT_CLICKED, nullptr);
 
-    create_bunny_badge(s_view_reject, -80, C_CORAL);
+    s_img_reject = create_bunny_image(s_view_reject, &s_bunny_large[BUNNY_STATE_REJECT][0], -76);
 
     s_reject_lbl = lv_label_create(s_view_reject);
     lv_label_set_text(s_reject_lbl, "Thỏ chỉ kể chuyện cổ tích thôi nè!");
@@ -410,13 +471,13 @@ void build_reject_view(lv_obj_t *scr)
     lv_obj_set_style_text_align(s_reject_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_reject_lbl, &f20, 0);
     lv_obj_set_style_text_color(s_reject_lbl, C_CREAM, 0);
-    lv_obj_align(s_reject_lbl, LV_ALIGN_CENTER, 0, 26);
+    lv_obj_align(s_reject_lbl, LV_ALIGN_CENTER, 0, 32);
 
     lv_obj_t *hint = lv_label_create(s_view_reject);
     lv_label_set_text(hint, "Chạm để chọn chuyện cổ tích");
     lv_obj_set_style_text_font(hint, &f16, 0);
     lv_obj_set_style_text_color(hint, C_PEACH, 0);
-    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -48);
+    lv_obj_align(hint, LV_ALIGN_BOTTOM_MID, 0, -40);
 }
 
 void build_sleep_view(lv_obj_t *scr)
@@ -425,34 +486,19 @@ void build_sleep_view(lv_obj_t *scr)
     lv_obj_add_flag(s_view_sleep, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_view_sleep, on_wake_from_sleep, LV_EVENT_CLICKED, nullptr);
 
-    /* Minimal crescent moon */
-    lv_obj_t *moon = lv_obj_create(s_view_sleep);
-    lv_obj_remove_style_all(moon);
-    lv_obj_set_size(moon, 78, 78);
-    lv_obj_set_style_radius(moon, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(moon, C_PEACH, 0);
-    lv_obj_set_style_bg_opa(moon, LV_OPA_80, 0);
-    lv_obj_align(moon, LV_ALIGN_CENTER, -6, -54);
-
-    lv_obj_t *cut = lv_obj_create(moon);
-    lv_obj_remove_style_all(cut);
-    lv_obj_set_size(cut, 64, 64);
-    lv_obj_set_style_radius(cut, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(cut, C_BG, 0);
-    lv_obj_set_style_bg_opa(cut, LV_OPA_COVER, 0);
-    lv_obj_align(cut, LV_ALIGN_TOP_RIGHT, 12, -8);
+    s_img_sleep = create_bunny_image(s_view_sleep, &s_bunny_large[BUNNY_STATE_SLEEP][0], -46);
 
     lv_obj_t *lbl = lv_label_create(s_view_sleep);
     lv_label_set_text(lbl, "Chúc bé ngủ ngon...");
     lv_obj_set_style_text_font(lbl, &f20, 0);
     lv_obj_set_style_text_color(lbl, C_CREAM, 0);
-    lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 26);
+    lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 48);
 
     lv_obj_t *hint = lv_label_create(s_view_sleep);
     lv_label_set_text(hint, "Chạm để đánh thức Thỏ");
     lv_obj_set_style_text_font(hint, &f16, 0);
     lv_obj_set_style_text_color(hint, C_MUTED, 0);
-    lv_obj_align(hint, LV_ALIGN_CENTER, 0, 62);
+    lv_obj_align(hint, LV_ALIGN_CENTER, 0, 78);
 }
 
 void build_ota_view(lv_obj_t *scr)
@@ -483,13 +529,13 @@ void build_parent_overlay(lv_obj_t *scr)
     /* Invisible 3-second hold zone along top edge */
     s_parent_zone = lv_obj_create(scr);
     lv_obj_remove_style_all(s_parent_zone);
-    lv_obj_set_size(s_parent_zone, 180, 56);
+    lv_obj_set_size(s_parent_zone, 180, 48);
     lv_obj_align(s_parent_zone, LV_ALIGN_TOP_MID, 0, 0);
     lv_obj_add_flag(s_parent_zone, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_parent_zone, on_parent_zone_event, LV_EVENT_ALL, nullptr);
 
     s_parent_modal = lv_obj_create(scr);
-    lv_obj_set_size(s_parent_modal, 286, 256);
+    lv_obj_set_size(s_parent_modal, 286, 266);
     lv_obj_center(s_parent_modal);
     lv_obj_set_style_radius(s_parent_modal, 24, 0);
     lv_obj_set_style_bg_color(s_parent_modal, C_CARD, 0);
@@ -512,7 +558,7 @@ void build_parent_overlay(lv_obj_t *scr)
     lv_label_set_long_mode(s_parent_info, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_font(s_parent_info, &f16, 0);
     lv_obj_set_style_text_color(s_parent_info, C_CREAM, 0);
-    lv_obj_align(s_parent_info, LV_ALIGN_TOP_LEFT, 0, 34);
+    lv_obj_align(s_parent_info, LV_ALIGN_TOP_LEFT, 0, 32);
 
     lv_obj_t *btn_ota = lv_button_create(s_parent_modal);
     lv_obj_set_size(btn_ota, 134, 42);
@@ -537,6 +583,38 @@ void build_parent_overlay(lv_obj_t *scr)
     lv_obj_set_style_text_font(cls_lbl, &f16, 0);
     lv_obj_set_style_text_color(cls_lbl, C_CREAM, 0);
     lv_obj_center(cls_lbl);
+}
+
+void update_bunny_animation(app_mode_t mode, bool paused)
+{
+    if (!s_sprites_ready) return;
+    int speed_div = (mode == APP_MODE_SLEEP) ? 6 : 4;
+    int frame = paused ? 0 : ((s_anim_tick / speed_div) % BUNNY_FRAMES_PER_STATE);
+    if (frame == s_last_sprite_frame && mode == s_last_mode) return;
+    s_last_sprite_frame = frame;
+
+    switch (mode) {
+    case APP_MODE_IDLE:
+        lv_image_set_src(s_img_idle, &s_bunny_large[BUNNY_STATE_IDLE][frame]);
+        break;
+    case APP_MODE_LISTENING:
+        lv_image_set_src(s_img_listen, &s_bunny_large[BUNNY_STATE_LISTENING][frame]);
+        break;
+    case APP_MODE_THINKING:
+        lv_image_set_src(s_img_think, &s_bunny_large[BUNNY_STATE_THINKING][frame]);
+        break;
+    case APP_MODE_PLAYING:
+        lv_image_set_src(s_img_play, &s_bunny_play[frame]);
+        break;
+    case APP_MODE_REJECT:
+        lv_image_set_src(s_img_reject, &s_bunny_large[BUNNY_STATE_REJECT][frame]);
+        break;
+    case APP_MODE_SLEEP:
+        lv_image_set_src(s_img_sleep, &s_bunny_large[BUNNY_STATE_SLEEP][frame]);
+        break;
+    default:
+        break;
+    }
 }
 
 void ui_tick_cb(lv_timer_t *)
@@ -568,6 +646,7 @@ void ui_tick_cb(lv_timer_t *)
     /* Switch screens on mode change */
     if (snap.mode != s_last_mode) {
         s_last_mode = snap.mode;
+        s_last_sprite_frame = -1;
         switch (snap.mode) {
         case APP_MODE_IDLE:      show_only_view(s_view_idle); break;
         case APP_MODE_LISTENING: show_only_view(s_view_listen); break;
@@ -583,7 +662,9 @@ void ui_tick_cb(lv_timer_t *)
         }
     }
 
-    /* Mode-specific animations, labels, 360° ring, and backlight dimming */
+    update_bunny_animation(snap.mode, snap.mode == APP_MODE_PLAYING && snap.play_paused);
+
+    /* Mode-specific ring animation, labels, and backlight dimming */
     if (snap.mode == APP_MODE_IDLE) {
         apply_brightness(kBrightNormal);
         lv_arc_set_bg_angles(s_ring_arc, 0, 360);
@@ -594,17 +675,18 @@ void ui_tick_cb(lv_timer_t *)
                               : (snap.wifi_connected ? "Đang tìm máy chủ truyện..." : "Đang kết nối Wi-Fi..."));
     } else if (snap.mode == APP_MODE_LISTENING) {
         apply_brightness(kBrightNormal);
-        int sweep = 24 + (int)snap.mic_level * 336 / 100;
+        int sweep = 28 + (int)snap.mic_level * 332 / 100;
         int start = (270 - sweep / 2 + 360) % 360;
-        lv_obj_set_style_arc_color(s_ring_arc, C_MINT, LV_PART_INDICATOR);
+        static const lv_color_t kWaveColors[4] = {C_MINT, C_SKY, C_LAVENDER, C_PINK};
+        lv_obj_set_style_arc_color(s_ring_arc, kWaveColors[(s_anim_tick / 5) % 4], LV_PART_INDICATOR);
         lv_arc_set_angles(s_ring_arc, start, (start + sweep) % 360);
-        int pulse_sz = 104 + (int)snap.mic_level * 56 / 100;
+        int pulse_sz = 136 + (int)snap.mic_level * 56 / 100;
         lv_obj_set_size(s_listen_pulse, pulse_sz, pulse_sz);
     } else if (snap.mode == APP_MODE_THINKING) {
         apply_brightness(kBrightNormal);
         int ang = (s_anim_tick * 14) % 360;
         lv_obj_set_style_arc_color(s_ring_arc, C_LAVENDER, LV_PART_INDICATOR);
-        lv_arc_set_angles(s_ring_arc, ang, (ang + 110) % 360);
+        lv_arc_set_angles(s_ring_arc, ang, (ang + 115) % 360);
         static const char *kDots[4] = {
             "Thỏ đang tìm chuyện",
             "Thỏ đang tìm chuyện.",
@@ -623,6 +705,7 @@ void ui_tick_cb(lv_timer_t *)
         lv_label_set_text(s_play_title, snap.story_title[0] ? snap.story_title : "Truyện cổ tích");
         lv_label_set_text(s_play_status, snap.play_paused ? "Đang tạm dừng" : "Đang kể chuyện");
         lv_label_set_text(s_play_pause_ico, snap.play_paused ? LV_SYMBOL_PLAY : LV_SYMBOL_PAUSE);
+        lv_label_set_text(s_play_pause_cap, snap.play_paused ? "Phát" : "Dừng");
     } else if (snap.mode == APP_MODE_REJECT) {
         apply_brightness(kBrightNormal);
         lv_obj_set_style_arc_color(s_ring_arc, C_CORAL, LV_PART_INDICATOR);
@@ -651,6 +734,8 @@ void ui_tick_cb(lv_timer_t *)
 
 void ui_init(void)
 {
+    init_bunny_sprites();
+
     f16 = font_vn_16;
     f16.fallback = &lv_font_montserrat_16;
     f20 = font_vn_20;
@@ -683,7 +768,7 @@ void ui_init(void)
     lv_obj_set_style_radius(s_status_dot, LV_RADIUS_CIRCLE, 0);
     lv_obj_set_style_bg_color(s_status_dot, C_CORAL, 0);
     lv_obj_set_style_bg_opa(s_status_dot, LV_OPA_COVER, 0);
-    lv_obj_align(s_status_dot, LV_ALIGN_TOP_MID, 0, 22);
+    lv_obj_align(s_status_dot, LV_ALIGN_TOP_MID, 0, 18);
 
     build_idle_view(scr);
     build_listen_view(scr);
@@ -704,7 +789,7 @@ void ui_init(void)
     lv_obj_set_style_pad_hor(s_notice_pill, 14, 0);
     lv_obj_set_style_pad_ver(s_notice_pill, 6, 0);
     lv_obj_set_size(s_notice_pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_align(s_notice_pill, LV_ALIGN_TOP_MID, 0, 42);
+    lv_obj_align(s_notice_pill, LV_ALIGN_TOP_MID, 0, 38);
     lv_obj_add_flag(s_notice_pill, LV_OBJ_FLAG_HIDDEN);
 
     s_notice_lbl = lv_label_create(s_notice_pill);

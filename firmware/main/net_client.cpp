@@ -394,60 +394,90 @@ bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, voice_tu
     return out->ok;
 }
 
-bool net_client_fetch_next_cached_story(const char *current_story_id,
-                                        char *out_id, size_t id_cap,
-                                        char *out_title, size_t title_cap,
-                                        char *out_url, size_t url_cap)
+bool net_client_post_next_story(const char *exclude_id, voice_turn_result_t *out)
 {
-    if (!s_wifi_up) return false;
-    constexpr size_t kCap = 16384;
-    auto *buf = (char *)heap_caps_malloc(kCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!buf) return false;
+    if (!out || !s_wifi_up) return false;
+    memset(out, 0, sizeof(*out));
 
-    int status = 0;
-    bool ok = http_get_json("/api/parent/stories", false, 5000, buf, kCap, &status);
-    if (!ok) {
-        heap_caps_free(buf);
+    char url[256];
+    net_client_build_url("/api/story/next", url, sizeof(url));
+
+    char req_body[128];
+    if (exclude_id && exclude_id[0]) {
+        snprintf(req_body, sizeof(req_body), "{\"exclude_id\":\"%s\"}", exclude_id);
+    } else {
+        snprintf(req_body, sizeof(req_body), "{}");
+    }
+
+    constexpr size_t kRespCap = 4096;
+    auto *resp_buf = (char *)heap_caps_malloc(kRespCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!resp_buf) return false;
+    resp_buf[0] = '\0';
+
+    HttpBuf hb = {resp_buf, 0, kRespCap};
+    esp_http_client_config_t cfg = {};
+    cfg.url = url;
+    cfg.method = HTTP_METHOD_POST;
+    cfg.timeout_ms = 38000; /* Instant on cached stories; room for cold YouTube fetch */
+    cfg.event_handler = http_buf_event_handler;
+    cfg.user_data = &hb;
+    cfg.buffer_size = 2048;
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) {
+        heap_caps_free(resp_buf);
         return false;
     }
 
-    cJSON *arr = cJSON_Parse(buf);
-    heap_caps_free(buf);
-    if (!arr || !cJSON_IsArray(arr)) {
-        cJSON_Delete(arr);
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    if (CONFIG_STORY_PAL_DEVICE_TOKEN[0]) {
+        esp_http_client_set_header(client, "X-Device-Token", CONFIG_STORY_PAL_DEVICE_TOKEN);
+    }
+    esp_http_client_set_post_field(client, req_body, (int)strlen(req_body));
+
+    ESP_LOGI(TAG, "POST %s exclude=%s", url, (exclude_id && exclude_id[0]) ? exclude_id : "(none)");
+    esp_err_t err = esp_http_client_perform(client);
+    int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+
+    if (err != ESP_OK || status != 200) {
+        ESP_LOGW(TAG, "POST /api/story/next failed: err=%s status=%d", esp_err_to_name(err), status);
+        heap_caps_free(resp_buf);
         return false;
     }
 
-    int count = cJSON_GetArraySize(arr);
-    if (count == 0) {
-        cJSON_Delete(arr);
+    cJSON *root = cJSON_Parse(resp_buf);
+    heap_caps_free(resp_buf);
+    if (!root || !cJSON_IsObject(root)) {
+        cJSON_Delete(root);
         return false;
     }
 
-    int pick = 0;
-    if (current_story_id && current_story_id[0] && count > 1) {
-        for (int i = 0; i < count; i++) {
-            cJSON *item = cJSON_GetArrayItem(arr, i);
-            const cJSON *jid = cJSON_GetObjectItemCaseSensitive(item, "id");
-            if (cJSON_IsString(jid) && strcmp(jid->valuestring, current_story_id) == 0) {
-                pick = (i + 1) % count;
-                break;
-            }
+    out->ok = cJSON_IsTrue(cJSON_GetObjectItemCaseSensitive(root, "ok"));
+    out->safe = true;
+    utf8_copy(out->action, sizeof(out->action), "next");
+    const cJSON *jrep = cJSON_GetObjectItemCaseSensitive(root, "reply_text");
+    const cJSON *jtts = cJSON_GetObjectItemCaseSensitive(root, "tts_url");
+    const cJSON *jstory = cJSON_GetObjectItemCaseSensitive(root, "story");
+    if (cJSON_IsString(jrep)) utf8_copy(out->reply_text, sizeof(out->reply_text), jrep->valuestring);
+    if (cJSON_IsString(jtts)) utf8_copy(out->tts_url, sizeof(out->tts_url), jtts->valuestring);
+
+    if (cJSON_IsObject(jstory)) {
+        const cJSON *sid = cJSON_GetObjectItemCaseSensitive(jstory, "id");
+        const cJSON *stitle = cJSON_GetObjectItemCaseSensitive(jstory, "title");
+        const cJSON *surl = cJSON_GetObjectItemCaseSensitive(jstory, "audio_url");
+        const cJSON *sdur = cJSON_GetObjectItemCaseSensitive(jstory, "duration_sec");
+        if (cJSON_IsString(surl) && surl->valuestring[0]) {
+            out->has_story = true;
+            if (cJSON_IsString(sid)) utf8_copy(out->story_id, sizeof(out->story_id), sid->valuestring);
+            if (cJSON_IsString(stitle)) utf8_copy(out->story_title, sizeof(out->story_title), stitle->valuestring);
+            utf8_copy(out->story_audio_url, sizeof(out->story_audio_url), surl->valuestring);
+            if (cJSON_IsNumber(sdur)) out->story_duration_sec = sdur->valueint;
         }
     }
 
-    cJSON *chosen = cJSON_GetArrayItem(arr, pick);
-    const cJSON *jid = cJSON_GetObjectItemCaseSensitive(chosen, "id");
-    const cJSON *jtitle = cJSON_GetObjectItemCaseSensitive(chosen, "title");
-    const cJSON *jurl = cJSON_GetObjectItemCaseSensitive(chosen, "audio_url");
-    bool found = cJSON_IsString(jid) && cJSON_IsString(jurl) && jurl->valuestring[0];
-    if (found) {
-        utf8_copy(out_id, id_cap, jid->valuestring);
-        utf8_copy(out_title, title_cap, cJSON_IsString(jtitle) ? jtitle->valuestring : "Truyện cổ tích");
-        utf8_copy(out_url, url_cap, jurl->valuestring);
-    }
-    cJSON_Delete(arr);
-    return found;
+    cJSON_Delete(root);
+    return out->ok && out->has_story;
 }
 
 bool net_client_fetch_ota_latest(ota_latest_info_t *out)

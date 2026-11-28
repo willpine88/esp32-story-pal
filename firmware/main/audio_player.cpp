@@ -297,6 +297,29 @@ size_t drmp3_on_read(void *, void *pBufferOut, size_t bytesToRead)
     return got;
 }
 
+/* Soft-knee digital boost (+4.9 dB) for clear playback on the 1.85" speaker without clipping. */
+void apply_soft_boost_pcm(const int16_t *in_pcm, int16_t *out_pcm, size_t frames, uint32_t channels)
+{
+    constexpr float kGain = 1.75f;
+    constexpr float kKnee = 22000.0f;
+    constexpr float kHead = 9800.0f; /* asymptotes cleanly near 31800 */
+    for (size_t i = 0; i < frames; i++) {
+        float sample = (channels == 2)
+                           ? 0.5f * ((float)in_pcm[i * 2] + (float)in_pcm[i * 2 + 1])
+                           : (float)in_pcm[i];
+        float v = sample * kGain;
+        float av = v < 0.0f ? -v : v;
+        if (av > kKnee) {
+            float excess = av - kKnee;
+            float limited = kKnee + (kHead * excess) / (kHead + excess);
+            v = v < 0.0f ? -limited : limited;
+        }
+        if (v > 32767.0f) v = 32767.0f;
+        if (v < -32768.0f) v = -32768.0f;
+        out_pcm[i] = (int16_t)v;
+    }
+}
+
 bool stream_one_mp3(const char *path_or_url, bool update_progress)
 {
     if (!path_or_url || !path_or_url[0] || s_stop_req.load()) return false;
@@ -372,16 +395,8 @@ bool stream_one_mp3(const char *path_or_url, bool update_progress)
                     break;
                 }
 
-                const int16_t *out_ptr = pcm_dec;
-                if (ch == 2) {
-                    for (drmp3_uint64 i = 0; i < frames; i++) {
-                        int32_t mix = ((int32_t)pcm_dec[i * 2] + (int32_t)pcm_dec[i * 2 + 1]) / 2;
-                        pcm_mono[i] = (int16_t)mix;
-                    }
-                    out_ptr = pcm_mono;
-                }
-
-                audio_hw_write_pcm(out_ptr, (size_t)frames, 1000);
+                apply_soft_boost_pcm(pcm_dec, pcm_mono, (size_t)frames, ch);
+                audio_hw_write_pcm(pcm_mono, (size_t)frames, 1000);
 
                 if (update_progress) {
                     xSemaphoreTake(s_ring.lock, portMAX_DELAY);

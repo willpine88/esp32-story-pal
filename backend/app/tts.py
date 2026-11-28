@@ -54,8 +54,20 @@ class TTSService:
             out_path = Path(out_name)
 
             try:
-                communicate = edge_tts.Communicate(text=clean_text, voice=self.voice)
-                await communicate.save(str(raw_path))
+                last_tts_err: Exception | None = None
+                for attempt in range(3):
+                    try:
+                        communicate = edge_tts.Communicate(text=clean_text, voice=self.voice)
+                        await communicate.save(str(raw_path))
+                        if raw_path.is_file() and raw_path.stat().st_size > 0:
+                            last_tts_err = None
+                            break
+                    except Exception as exc:
+                        last_tts_err = exc
+                        if attempt < 2:
+                            await asyncio.sleep(0.4 * (attempt + 1))
+                if last_tts_err is not None:
+                    raise last_tts_err
 
                 proc = await asyncio.create_subprocess_exec(
                     "ffmpeg",

@@ -127,7 +127,7 @@ def test_device_token_auth_enforcement(tmp_path: Path) -> None:
     assert r_ok.status_code == 200
     body = r_ok.json()
     assert body["active_skill"] == "fairy_tale"
-    assert body["max_volume"] == 75
+    assert body["max_volume"] == 95
     app.state.storage.close()
 
 
@@ -286,4 +286,49 @@ def test_parent_ui_and_settings_crud(tmp_path: Path) -> None:
     assert updated["sleep_timer_minutes"] == 30
     assert updated["strict_allowlist_only"] is True
     assert "quái vật" in updated["blocked_keywords"]
+    app.state.storage.close()
+
+
+def test_next_story_endpoint_never_repeats_excluded(tmp_path: Path) -> None:
+    client, _, app = _build_client(tmp_path, device_token="tok-next")
+    storage = app.state.storage
+    audio_dir = app.state.config.audio_cache_dir
+
+    for sid, title in (("yt_story1", "Tấm Cám"), ("yt_story2", "Thạch Sanh")):
+        mp3 = audio_dir / f"{sid}.mp3"
+        mp3.write_bytes(b"ID3" + b"\x00" * 256)
+        storage.upsert_story(
+            story_id=sid,
+            youtube_id=sid,
+            title=title,
+            channel="Kể Chuyện Cổ Tích",
+            duration_sec=400,
+            query_hint=title,
+            file_path=str(mp3),
+            size_bytes=mp3.stat().st_size,
+        )
+
+    # Unauthorized blocked
+    assert client.post("/api/story/next", json={"exclude_id": "yt_story1"}).status_code == 401
+
+    # Excludes yt_story1 -> must return yt_story2
+    r1 = client.post(
+        "/api/story/next",
+        json={"exclude_id": "yt_story1"},
+        headers={"X-Device-Token": "tok-next"},
+    )
+    assert r1.status_code == 200
+    d1 = r1.json()
+    assert d1["ok"] is True
+    assert d1["story"]["id"] == "yt_story2"
+    assert d1["tts_url"].startswith("/api/tts/")
+
+    # Excludes yt_story2 -> must return yt_story1
+    r2 = client.post(
+        "/api/story/next",
+        json={"exclude_id": "yt_story2"},
+        headers={"X-Device-Token": "tok-next"},
+    )
+    assert r2.status_code == 200
+    assert r2.json()["story"]["id"] == "yt_story1"
     app.state.storage.close()

@@ -49,13 +49,13 @@ void app_state_init(void)
     s_lock = xSemaphoreCreateMutex();
     memset(&s_state, 0, sizeof(s_state));
     s_state.mode = APP_MODE_IDLE;
-    s_state.cfg.max_volume = 75;
+    s_state.cfg.max_volume = 95;
     s_state.cfg.sleep_timer_minutes = 20;
     s_state.cfg.vad_silence_ms = 1500;
     s_state.cfg.vad_threshold = 0.025f;
     utf8_copy(s_state.cfg.active_skill, sizeof(s_state.cfg.active_skill), "fairy_tale");
     utf8_copy(s_state.backend_host, sizeof(s_state.backend_host), CONFIG_STORY_PAL_SERVER_HOST);
-    s_state.current_volume = 68;
+    s_state.current_volume = 90;
     s_state.last_touch_us = esp_timer_get_time();
 }
 

@@ -211,7 +211,7 @@ void ota_task(void *)
         bool should_check = manual;
         if (!should_check && app_state_get_mode() == APP_MODE_IDLE) {
             idle_ticks_sec += 5;
-            if ((!first_auto_done && idle_ticks_sec >= 30) || idle_ticks_sec >= 600) {
+            if ((!first_auto_done && idle_ticks_sec >= 25) || idle_ticks_sec >= 120) {
                 should_check = true;
                 first_auto_done = true;
                 idle_ticks_sec = 0;

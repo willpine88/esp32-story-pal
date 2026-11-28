@@ -295,9 +295,9 @@ class FairyTaleSkill(Skill):
                 action = "suggest"
                 reply_text = DEFAULT_NOT_FOUND_REPLY
         elif action == "volume_up":
-            volume_delta = 10
+            volume_delta = 15
         elif action == "volume_down":
-            volume_delta = -10
+            volume_delta = -15
         elif action == "sleep_timer":
             sleep_minutes = decision.sleep_minutes or deps.settings.sleep_timer_minutes or 20
 
