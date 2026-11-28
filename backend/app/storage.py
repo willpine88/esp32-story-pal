@@ -297,6 +297,22 @@ class Storage:
             ).fetchall()
         return [self._row_to_history(r) for r in rows]
 
+    def list_recent_played_stories(self, limit: int = 20) -> list[tuple[str, str]]:
+        """Return most recently played (story_id, story_title) pairs, newest first."""
+        safe_limit = max(1, min(int(limit), 200))
+        with self._lock:
+            rows = self._conn.execute(
+                """
+                SELECT story_id, COALESCE(story_title, '') AS story_title
+                FROM history
+                WHERE story_id IS NOT NULL AND story_id != ''
+                ORDER BY id DESC
+                LIMIT ?
+                """,
+                (safe_limit,),
+            ).fetchall()
+        return [(str(r["story_id"]), str(r["story_title"])) for r in rows]
+
     @staticmethod
     def _row_to_story(row: sqlite3.Row) -> CachedStoryItem:
         return CachedStoryItem(

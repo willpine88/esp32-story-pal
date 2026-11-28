@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import logging
 import os
+import random
 import secrets
 import time
 from collections import defaultdict, deque
@@ -31,9 +32,15 @@ from .models import (
 from .ota import OTAManager
 from .skills import FairyTaleSkill, SkillDependencies, SkillRegistry
 from .storage import Storage
+from .story_selector import format_announcement_title, select_next_story
 from .streaming import SAFE_ID_RE, build_range_response, resolve_safe_media_path
 from .tts import TTSService
-from .youtube import YouTubeSafeResolver, fold_vietnamese, matches_allowlist
+from .youtube import (
+    YouTubeSafeResolver,
+    _contains_blocked_keyword,
+    fold_vietnamese,
+    matches_allowlist,
+)
 
 CURATED_FAIRY_TALES: tuple[str, ...] = (
     "Thạch Sanh",
@@ -281,13 +288,14 @@ def create_app(
         excl = (payload.exclude_id if payload and payload.exclude_id else exclude_id or "").strip()
         settings = storage.get_settings()
 
-        # 1. Fast path: pick a different already-cached story (least played / oldest played first)
-        cached_candidates = []
-        excluded_title_folded = ""
-        for item in storage.list_stories():
+        # 1. Fast path: smart non-repeating selection across cached stories
+        all_stories = storage.list_stories()
+        all_stories_by_id = {item.id: item for item in all_stories}
+        valid_cached = []
+        excluded_titles_folded: list[str] = []
+        for item in all_stories:
             if excl and item.id == excl:
-                excluded_title_folded = fold_vietnamese(f"{item.title} {item.query_hint}")
-                continue
+                excluded_titles_folded.append(fold_vietnamese(f"{item.title} {item.query_hint}"))
             mp3_path = cfg.audio_cache_dir / f"{item.id}.mp3"
             if not mp3_path.is_file() or mp3_path.stat().st_size == 0:
                 continue
@@ -295,12 +303,27 @@ def create_app(
                 item.channel, "", settings.allowed_channels
             ):
                 continue
-            cached_candidates.append(item)
+            title_lower = f"{item.title} {item.channel}".lower()
+            if _contains_blocked_keyword(
+                title_lower, fold_vietnamese(title_lower), settings.blocked_keywords
+            ):
+                continue
+            valid_cached.append(item)
+
+        recent_history = storage.list_recent_played_stories(limit=30)
+        for _, hist_title in recent_history[:10]:
+            if hist_title:
+                excluded_titles_folded.append(fold_vietnamese(hist_title))
 
         chosen_story: Optional[StoryInfo] = None
-        if cached_candidates:
-            cached_candidates.sort(key=lambda s: (s.play_count, s.last_played_at or ""))
-            picked = storage.mark_story_played(cached_candidates[0].id) or cached_candidates[0]
+        selected = select_next_story(
+            valid_cached,
+            exclude_id=excl,
+            recent_history=recent_history,
+            all_stories_by_id=all_stories_by_id,
+        )
+        if selected is not None:
+            picked = storage.mark_story_played(selected.id) or selected
             chosen_story = StoryInfo(
                 id=picked.id,
                 title=picked.title,
@@ -311,9 +334,12 @@ def create_app(
                 size_bytes=picked.size_bytes,
             )
         else:
-            # 2. Auto-discover a fresh classic fairy tale not matching excluded story
-            for tale in CURATED_FAIRY_TALES:
-                if excluded_title_folded and fold_vietnamese(tale) in excluded_title_folded:
+            # 2. Auto-discover a fresh classic fairy tale not matching recently played stories
+            tales = list(CURATED_FAIRY_TALES)
+            random.shuffle(tales)
+            for tale in tales:
+                tale_folded = fold_vietnamese(tale)
+                if any(tale_folded in ex for ex in excluded_titles_folded if ex):
                     continue
                 resolved = await yt.resolve_story(query=tale, settings=settings)
                 if resolved and resolved.id != excl:
@@ -323,7 +349,7 @@ def create_app(
         if chosen_story is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy truyện cổ tích khác")
 
-        short_title = chosen_story.title.split("|")[0].split("-")[0].strip()[:48] or "cổ tích mới"
+        short_title = format_announcement_title(chosen_story.title)
         reply_text = f"Thỏ đổi sang truyện {short_title} cho bé nghe nha!"
         tts_url = ""
         try:
