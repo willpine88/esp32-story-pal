@@ -1,0 +1,385 @@
+"""FastAPI entrypoint for Story Backend (ESP32 Story Pal)."""
+
+from __future__ import annotations
+
+import logging
+import os
+import secrets
+import time
+from collections import defaultdict, deque
+from pathlib import Path
+from typing import Any, Optional
+
+from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
+from fastapi.responses import FileResponse, JSONResponse
+
+from .ai_client import AIClient, AIClientError
+from .config import AppConfig
+from .models import (
+    CachedStoryItem,
+    DeviceConfigResponse,
+    HealthResponse,
+    HistoryEntry,
+    OtaMetadata,
+    ParentSettings,
+    ParentSettingsUpdate,
+    VoiceTurnResponse,
+)
+from .ota import OTAManager
+from .skills import FairyTaleSkill, SkillDependencies, SkillRegistry
+from .storage import Storage
+from .streaming import SAFE_ID_RE, build_range_response, resolve_safe_media_path
+from .tts import TTSService
+from .youtube import YouTubeSafeResolver
+
+logging.basicConfig(
+    level=logging.INFO,
+    format="%(asctime)s %(levelname)s [%(name)s] %(message)s",
+)
+logger = logging.getLogger(__name__)
+
+WEB_DIR = (Path(__file__).resolve().parent.parent / "web").resolve()
+STATIC_ALLOWLIST: dict[str, tuple[str, str]] = {
+    "style.css": ("static/style.css", "text/css; charset=utf-8"),
+    "app.js": ("static/app.js", "application/javascript; charset=utf-8"),
+}
+
+
+class SlidingWindowRateLimiter:
+    """Lightweight per-client IP rate limiter."""
+
+    def __init__(self, max_requests: int = 180, window_sec: float = 60.0) -> None:
+        self.max_requests = max_requests
+        self.window_sec = window_sec
+        self._hits: dict[str, deque[float]] = defaultdict(deque)
+
+    def check(self, client_key: str) -> bool:
+        now = time.monotonic()
+        bucket = self._hits[client_key]
+        cutoff = now - self.window_sec
+        while bucket and bucket[0] < cutoff:
+            bucket.popleft()
+        if len(bucket) >= self.max_requests:
+            return False
+        bucket.append(now)
+        return True
+
+
+def _is_valid_wav(data: bytes) -> bool:
+    return len(data) >= 44 and data[:4] == b"RIFF" and data[8:12] == b"WAVE"
+
+
+def create_app(
+    *,
+    config: Optional[AppConfig] = None,
+    ai_client: Optional[AIClient] = None,
+    youtube_resolver: Optional[YouTubeSafeResolver] = None,
+    tts_service: Optional[TTSService] = None,
+) -> FastAPI:
+    cfg = config or AppConfig.from_env()
+    cfg.ensure_directories()
+
+    storage = Storage(cfg.db_path)
+    ota_manager = OTAManager(cfg.ota_dir, max_bytes=cfg.max_ota_bytes)
+    ai = ai_client or AIClient(
+        base_url=cfg.ai_base_url,
+        api_key=cfg.ai_api_key,
+        primary_model=cfg.ai_model,
+        fallback_models=cfg.ai_fallback_models,
+        timeout_sec=cfg.ai_timeout_sec,
+    )
+    yt = youtube_resolver or YouTubeSafeResolver(
+        storage=storage,
+        audio_dir=cfg.audio_cache_dir,
+        stories_meta_dir=cfg.stories_meta_dir,
+        tmp_dir=cfg.tmp_dir,
+    )
+    tts = tts_service or TTSService(cfg.tts_cache_dir, voice=cfg.tts_voice)
+
+    registry = SkillRegistry(default_skill_id="fairy_tale")
+    registry.register(FairyTaleSkill())
+
+    limiter = SlidingWindowRateLimiter(max_requests=240, window_sec=60.0)
+
+    app = FastAPI(
+        title="ESP32 Story Pal Backend",
+        version=cfg.app_version,
+        docs_url=None,
+        redoc_url=None,
+    )
+    app.state.config = cfg
+    app.state.storage = storage
+    app.state.ota = ota_manager
+    app.state.ai = ai
+    app.state.youtube = yt
+    app.state.tts = tts
+    app.state.skills = registry
+
+    @app.middleware("http")
+    async def security_and_rate_limit_middleware(request: Request, call_next: Any) -> Response:
+        client_ip = request.client.host if request.client else "unknown"
+        if request.url.path.startswith("/api/") and not limiter.check(client_ip):
+            return JSONResponse(
+                status_code=429,
+                content={"detail": "Too many requests"},
+            )
+
+        response = await call_next(request)
+        response.headers.setdefault("X-Content-Type-Options", "nosniff")
+        response.headers.setdefault("X-Frame-Options", "DENY")
+        response.headers.setdefault("Referrer-Policy", "same-origin")
+        response.headers.setdefault(
+            "Permissions-Policy", "camera=(), microphone=(), geolocation=()"
+        )
+        response.headers.setdefault(
+            "Content-Security-Policy",
+            "default-src 'self'; script-src 'self'; style-src 'self'; "
+            "img-src 'self' data:; media-src 'self'; connect-src 'self'; "
+            "object-src 'none'; frame-ancestors 'none'; base-uri 'self'",
+        )
+        return response
+
+    def verify_device_token(
+        x_device_token: Optional[str] = Header(default=None, alias="X-Device-Token"),
+    ) -> None:
+        expected = cfg.device_token
+        if not expected:
+            return
+        if not x_device_token or not secrets.compare_digest(x_device_token.strip(), expected):
+            raise HTTPException(status_code=401, detail="Invalid or missing X-Device-Token")
+
+    # ---- Health & Device Endpoints ----
+
+    @app.get("/api/health", response_model=HealthResponse)
+    async def health() -> HealthResponse:
+        settings = storage.get_settings()
+        ota_meta = ota_manager.get_latest()
+        return HealthResponse(
+            status="ok",
+            version=cfg.app_version,
+            model=cfg.ai_model,
+            active_skill=settings.active_skill,
+            cached_stories=storage.count_stories(),
+            ota_version=ota_meta.version if ota_meta.available else "",
+        )
+
+    @app.get(
+        "/api/device/config",
+        response_model=DeviceConfigResponse,
+        dependencies=[Depends(verify_device_token)],
+    )
+    async def get_device_config() -> DeviceConfigResponse:
+        settings = storage.get_settings()
+        ota_meta = ota_manager.get_latest()
+        return DeviceConfigResponse(
+            max_volume=settings.max_volume,
+            sleep_timer_minutes=settings.sleep_timer_minutes,
+            vad_silence_ms=settings.vad_silence_ms,
+            vad_threshold=settings.vad_threshold,
+            active_skill=settings.active_skill,
+            ota_version=ota_meta.version if ota_meta.available else "",
+        )
+
+    @app.post(
+        "/api/voice/turn",
+        response_model=VoiceTurnResponse,
+        dependencies=[Depends(verify_device_token)],
+    )
+    async def voice_turn(request: Request) -> VoiceTurnResponse:
+        started = time.perf_counter()
+        content_type = (request.headers.get("content-type") or "").lower()
+
+        wav_bytes = b""
+        if "multipart/form-data" in content_type:
+            form = await request.form()
+            upload = form.get("audio") or form.get("file")
+            if upload is None:
+                for value in form.values():
+                    if hasattr(value, "read"):
+                        upload = value
+                        break
+            if upload is None or not hasattr(upload, "read"):
+                raise HTTPException(status_code=400, detail="Missing audio file in multipart form")
+            wav_bytes = await upload.read(cfg.max_voice_bytes + 1)
+        else:
+            body = await request.body()
+            wav_bytes = body
+
+        if not wav_bytes:
+            raise HTTPException(status_code=400, detail="Empty audio payload")
+        if len(wav_bytes) > cfg.max_voice_bytes:
+            raise HTTPException(status_code=413, detail="Audio payload exceeds maximum size")
+        if not _is_valid_wav(wav_bytes):
+            raise HTTPException(status_code=400, detail="Invalid WAV audio header")
+
+        settings = storage.get_settings()
+        skill = registry.get(settings.active_skill)
+        context = {"blocked_keywords": settings.blocked_keywords}
+        system_prompt = skill.build_system_prompt(context)
+
+        try:
+            raw_ai_output, model_used = await ai.infer_audio_turn(
+                wav_bytes=wav_bytes,
+                system_prompt=system_prompt,
+            )
+            logger.info("Voice turn inferred via model=%s skill=%s", model_used, skill.id)
+        except AIClientError as exc:
+            logger.error("Voice turn AI failure: %s", exc)
+            raise HTTPException(status_code=502, detail="AI service temporarily unavailable")
+
+        decision = skill.parse_and_validate(raw_ai_output, context)
+        deps = SkillDependencies(
+            storage=storage,
+            youtube=yt,
+            tts=tts,
+            settings=settings,
+        )
+        result = await skill.execute(decision, deps)
+
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        result.latency_ms = latency_ms
+
+        storage.add_history(
+            transcript=result.transcript,
+            action=result.action,
+            safe=result.safe,
+            reply_text=result.reply_text,
+            story_id=result.story.id if result.story else None,
+            story_title=result.story.title if result.story else None,
+            skill_id=skill.id,
+            latency_ms=latency_ms,
+        )
+        return result
+
+    # ---- Audio & TTS Range Streaming ----
+    # TODO(security): Audio/TTS/OTA GET routes and Parent Web UI are intentionally
+    # accessible on the private home LAN without browser login so ESP32 audio streaming
+    # and phone management stay zero-friction. Add LAN reverse-proxy auth or Parent PIN
+    # if ever exposed beyond the home network.
+
+    @app.get("/api/audio/{story_id}.mp3")
+    async def stream_story_audio(story_id: str, request: Request) -> Response:
+        path = resolve_safe_media_path(cfg.audio_cache_dir, story_id, ".mp3")
+        return build_range_response(request, path, media_type="audio/mpeg")
+
+    @app.get("/api/tts/{tts_id}.mp3")
+    async def stream_tts_audio(tts_id: str, request: Request) -> Response:
+        path = resolve_safe_media_path(cfg.tts_cache_dir, tts_id, ".mp3")
+        return build_range_response(request, path, media_type="audio/mpeg")
+
+    # ---- OTA Endpoints ----
+
+    @app.get("/api/ota/latest", response_model=OtaMetadata)
+    async def get_ota_latest() -> OtaMetadata:
+        return ota_manager.get_latest()
+
+    @app.get("/api/ota/firmware.bin")
+    async def download_ota_firmware(request: Request) -> Response:
+        path = ota_manager.get_firmware_path()
+        return build_range_response(
+            request,
+            path,
+            media_type="application/octet-stream",
+            download_filename="firmware.bin",
+        )
+
+    # ---- Parent Web UI & Management APIs ----
+
+    @app.get("/")
+    async def serve_parent_ui() -> FileResponse:
+        index_path = (WEB_DIR / "index.html").resolve()
+        if not index_path.is_file():
+            raise HTTPException(status_code=404, detail="Parent UI not found")
+        return FileResponse(
+            str(index_path),
+            media_type="text/html; charset=utf-8",
+            headers={"Cache-Control": "no-store"},
+        )
+
+    @app.get("/static/{asset_name}")
+    async def serve_static_asset(asset_name: str) -> FileResponse:
+        if asset_name not in STATIC_ALLOWLIST:
+            raise HTTPException(status_code=404, detail="Static asset not found")
+        rel_path, media_type = STATIC_ALLOWLIST[asset_name]
+        candidate = (WEB_DIR / rel_path).resolve()
+        if not str(candidate).startswith(str(WEB_DIR) + os.sep) or not candidate.is_file():
+            raise HTTPException(status_code=404, detail="Static asset not found")
+        return FileResponse(
+            str(candidate),
+            media_type=media_type,
+            headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/api/parent/skills")
+    async def parent_list_skills() -> dict[str, Any]:
+        return {"skills": registry.list_skills()}
+
+    @app.get("/api/parent/settings", response_model=ParentSettings)
+    async def parent_get_settings() -> ParentSettings:
+        return storage.get_settings()
+
+    @app.post("/api/parent/settings", response_model=ParentSettings)
+    async def parent_update_settings(patch: ParentSettingsUpdate) -> ParentSettings:
+        if patch.active_skill is not None:
+            valid_ids = {s["id"] for s in registry.list_skills()}
+            if patch.active_skill not in valid_ids:
+                raise HTTPException(status_code=400, detail="Unknown active_skill")
+        return storage.update_settings(patch)
+
+    @app.get("/api/parent/history", response_model=list[HistoryEntry])
+    async def parent_list_history(limit: int = Query(default=50, ge=1, le=200)) -> list[HistoryEntry]:
+        return storage.list_history(limit=limit)
+
+    @app.get("/api/parent/stories", response_model=list[CachedStoryItem])
+    async def parent_list_stories() -> list[CachedStoryItem]:
+        return storage.list_stories()
+
+    def _delete_cached_story_impl(story_id: str) -> dict[str, Any]:
+        if not SAFE_ID_RE.match(story_id):
+            raise HTTPException(status_code=400, detail="Invalid story id")
+        removed = storage.delete_story(story_id)
+        if not removed:
+            raise HTTPException(status_code=404, detail="Story not found")
+
+        # Safely unlink cached MP3 & metadata within cache directories
+        for base_dir, ext in (
+            (cfg.audio_cache_dir, ".mp3"),
+            (cfg.stories_meta_dir, ".json"),
+        ):
+            resolved_base = base_dir.resolve()
+            target = (resolved_base / f"{story_id}{ext}").resolve()
+            if str(target).startswith(str(resolved_base) + os.sep) and target.is_file():
+                try:
+                    target.unlink()
+                except OSError:
+                    pass
+        return {"ok": True, "deleted_id": story_id}
+
+    @app.post("/api/parent/stories/{story_id}/delete")
+    async def parent_delete_story_post(story_id: str) -> dict[str, Any]:
+        return _delete_cached_story_impl(story_id)
+
+    @app.delete("/api/parent/stories/{story_id}")
+    async def parent_delete_story_delete(story_id: str) -> dict[str, Any]:
+        return _delete_cached_story_impl(story_id)
+
+    @app.post("/api/parent/ota/upload", response_model=OtaMetadata)
+    async def parent_upload_ota(
+        file: UploadFile = File(...),
+        version: str = Form(...),
+        notes: str = Form(default=""),
+    ) -> OtaMetadata:
+        # TODO(security): Malware scanning is skipped for self-compiled ESP32 firmware binaries
+        # uploaded on the private LAN. Verify firmware provenance before flashing.
+        content = await file.read(cfg.max_ota_bytes + 1)
+        return ota_manager.save_firmware(
+            filename=file.filename or "",
+            content=content,
+            version=version,
+            notes=notes,
+        )
+
+    return app
+
+
+app = create_app()

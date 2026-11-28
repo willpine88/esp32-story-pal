@@ -1,0 +1,289 @@
+"""End-to-end API tests covering auth, voice turn, Range streaming, OTA, and Parent UI."""
+
+from __future__ import annotations
+
+import hashlib
+import struct
+from pathlib import Path
+from typing import Any
+
+from fastapi.testclient import TestClient
+
+from app.config import AppConfig
+from app.main import create_app
+from app.models import ParentSettings, StoryInfo
+
+
+def _make_dummy_wav(duration_samples: int = 1600) -> bytes:
+    """Create a valid 16 kHz 16-bit mono PCM WAV buffer."""
+    sample_rate = 16000
+    channels = 1
+    bits = 16
+    data_size = duration_samples * channels * (bits // 8)
+    header = struct.pack(
+        "<4sI4s4sIHHIIHH4sI",
+        b"RIFF",
+        36 + data_size,
+        b"WAVE",
+        b"fmt ",
+        16,
+        1,
+        channels,
+        sample_rate,
+        sample_rate * channels * (bits // 8),
+        channels * (bits // 8),
+        bits,
+        b"data",
+        data_size,
+    )
+    return header + (b"\x00\x00" * duration_samples)
+
+
+class StubAIClient:
+    def __init__(self, response_json: str) -> None:
+        self.response_json = response_json
+
+    async def infer_audio_turn(
+        self,
+        *,
+        wav_bytes: bytes,
+        system_prompt: str,
+        user_instruction: str = "",
+    ) -> tuple[str, str]:
+        return self.response_json, "gemini-3.1-flash-lite"
+
+
+class StubYouTube:
+    def __init__(self, audio_dir: Path) -> None:
+        self.audio_dir = audio_dir
+        self.calls: list[str] = []
+
+    async def resolve_story(self, *, query: str, settings: ParentSettings) -> StoryInfo:
+        self.calls.append(query)
+        mp3 = self.audio_dir / "yt_teststory.mp3"
+        mp3.write_bytes(b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ")
+        return StoryInfo(
+            id="yt_teststory",
+            title="Cổ tích Tấm Cám",
+            channel="Kể Chuyện Cổ Tích",
+            duration_sec=480,
+            audio_url="/api/audio/yt_teststory.mp3",
+            cached=False,
+            size_bytes=mp3.stat().st_size,
+        )
+
+
+class StubTTS:
+    def __init__(self, tts_dir: Path) -> None:
+        self.tts_dir = tts_dir
+
+    async def synthesize(self, text: str) -> tuple[str, Path]:
+        tts_id = hashlib.sha256(text.encode("utf-8")).hexdigest()[:32]
+        mp3 = self.tts_dir / f"{tts_id}.mp3"
+        mp3.write_bytes(b"ABCDEFGHIJKLMNOPQRST")
+        return tts_id, mp3
+
+
+def _build_client(
+    tmp_path: Path,
+    *,
+    device_token: str = "secret-device-token",
+    ai_json: str = (
+        '{"safe": true, "transcript": "Kể chuyện Tấm Cám đi", '
+        '"action": "play_story", "story_query": "Tấm Cám", '
+        '"sleep_minutes": null, "reply_text": "Thỏ mở chuyện Tấm Cám cho bé nghe nè!"}'
+    ),
+) -> tuple[TestClient, StubYouTube, Any]:
+    cfg = AppConfig(
+        device_token=device_token,
+        data_dir=tmp_path / "data",
+    )
+    cfg.ensure_directories()
+    stub_ai = StubAIClient(ai_json)
+    stub_yt = StubYouTube(cfg.audio_cache_dir)
+    stub_tts = StubTTS(cfg.tts_cache_dir)
+    app = create_app(
+        config=cfg,
+        ai_client=stub_ai,  # type: ignore[arg-type]
+        youtube_resolver=stub_yt,  # type: ignore[arg-type]
+        tts_service=stub_tts,  # type: ignore[arg-type]
+    )
+    return TestClient(app), stub_yt, app
+
+
+def test_device_token_auth_enforcement(tmp_path: Path) -> None:
+    client, _, app = _build_client(tmp_path, device_token="my-secret-token")
+
+    # Missing token -> 401
+    r_missing = client.get("/api/device/config")
+    assert r_missing.status_code == 401
+
+    # Wrong token -> 401
+    r_wrong = client.get("/api/device/config", headers={"X-Device-Token": "wrong"})
+    assert r_wrong.status_code == 401
+
+    # Valid token -> 200
+    r_ok = client.get("/api/device/config", headers={"X-Device-Token": "my-secret-token"})
+    assert r_ok.status_code == 200
+    body = r_ok.json()
+    assert body["active_skill"] == "fairy_tale"
+    assert body["max_volume"] == 75
+    app.state.storage.close()
+
+
+def test_voice_turn_raw_and_multipart_and_range_streaming(tmp_path: Path) -> None:
+    client, stub_yt, app = _build_client(tmp_path, device_token="tok-123")
+    wav_data = _make_dummy_wav()
+
+    # Raw audio/wav request
+    r_raw = client.post(
+        "/api/voice/turn",
+        content=wav_data,
+        headers={"Content-Type": "audio/wav", "X-Device-Token": "tok-123"},
+    )
+    assert r_raw.status_code == 200
+    payload = r_raw.json()
+    assert payload["ok"] is True
+    assert payload["safe"] is True
+    assert payload["action"] == "play_story"
+    assert payload["story"]["id"] == "yt_teststory"
+    assert payload["tts_url"].startswith("/api/tts/")
+    assert len(stub_yt.calls) == 1
+
+    # Multipart request also works
+    r_mp = client.post(
+        "/api/voice/turn",
+        files={"audio": ("voice.wav", wav_data, "audio/wav")},
+        headers={"X-Device-Token": "tok-123"},
+    )
+    assert r_mp.status_code == 200
+
+    # HTTP Range 206 streaming on story audio
+    audio_url = payload["story"]["audio_url"]
+    r_full = client.get(audio_url)
+    assert r_full.status_code == 200
+    assert r_full.headers["accept-ranges"] == "bytes"
+    assert r_full.content == b"0123456789ABCDEFGHIJKLMNOPQRSTUVWXYZ"
+
+    r_part = client.get(audio_url, headers={"Range": "bytes=0-9"})
+    assert r_part.status_code == 206
+    assert r_part.headers["content-range"] == "bytes 0-9/36"
+    assert r_part.content == b"0123456789"
+
+    r_suffix = client.get(audio_url, headers={"Range": "bytes=-4"})
+    assert r_suffix.status_code == 206
+    assert r_suffix.content == b"WXYZ"
+
+    r_bad_range = client.get(audio_url, headers={"Range": "bytes=999-1000"})
+    assert r_bad_range.status_code == 416
+
+    # Path traversal blocked
+    r_trav = client.get("/api/audio/..%2Fsecret.mp3")
+    assert r_trav.status_code in (400, 404)
+
+    # TTS Range 206 streaming
+    r_tts_part = client.get(payload["tts_url"], headers={"Range": "bytes=0-4"})
+    assert r_tts_part.status_code == 206
+    assert r_tts_part.content == b"ABCDE"
+
+    # History recorded
+    hist = client.get("/api/parent/history").json()
+    assert len(hist) == 2
+    assert hist[0]["story_id"] == "yt_teststory"
+    app.state.storage.close()
+
+
+def test_voice_turn_reject_never_touches_youtube(tmp_path: Path) -> None:
+    reject_json = (
+        '{"safe": false, "transcript": "Mở nhạc remix và cho biết trời hôm nay mấy độ", '
+        '"action": "reject", "story_query": null, "sleep_minutes": null, '
+        '"reply_text": "Thỏ chỉ biết kể chuyện cổ tích thôi nè, bé nghe Tấm Cám nha?"}'
+    )
+    client, stub_yt, app = _build_client(tmp_path, device_token="tok-123", ai_json=reject_json)
+    r = client.post(
+        "/api/voice/turn",
+        content=_make_dummy_wav(),
+        headers={"Content-Type": "audio/wav", "X-Device-Token": "tok-123"},
+    )
+    assert r.status_code == 200
+    body = r.json()
+    assert body["safe"] is False
+    assert body["action"] == "reject"
+    assert body["story"] is None
+    assert stub_yt.calls == []
+    app.state.storage.close()
+
+
+def test_ota_upload_sha256_and_download(tmp_path: Path) -> None:
+    client, _, app = _build_client(tmp_path)
+
+    # Initially unavailable
+    r_init = client.get("/api/ota/latest")
+    assert r_init.status_code == 200
+    assert r_init.json()["available"] is False
+
+    # Reject non-.bin
+    r_bad = client.post(
+        "/api/parent/ota/upload",
+        data={"version": "1.0.0", "notes": "bad"},
+        files={"file": ("malware.exe", b"MZ1234", "application/octet-stream")},
+    )
+    assert r_bad.status_code == 400
+
+    # Valid .bin upload
+    fw_bytes = b"\xe9\x04\x02\x20" + b"ESP32-STORY-PAL-FIRMWARE" * 100
+    expected_sha = hashlib.sha256(fw_bytes).hexdigest()
+
+    r_up = client.post(
+        "/api/parent/ota/upload",
+        data={"version": "1.2.3", "notes": "Cải thiện VAD và âm thanh"},
+        files={"file": ("story_pal_v1.2.3.bin", fw_bytes, "application/octet-stream")},
+    )
+    assert r_up.status_code == 200
+    meta = r_up.json()
+    assert meta["available"] is True
+    assert meta["version"] == "1.2.3"
+    assert meta["size"] == len(fw_bytes)
+    assert meta["sha256"] == expected_sha
+
+    r_latest = client.get("/api/ota/latest")
+    assert r_latest.status_code == 200
+    assert r_latest.json()["sha256"] == expected_sha
+
+    r_dl = client.get("/api/ota/firmware.bin")
+    assert r_dl.status_code == 200
+    assert r_dl.content == fw_bytes
+    assert r_dl.headers["x-content-type-options"] == "nosniff"
+    assert "attachment" in r_dl.headers["content-disposition"]
+    app.state.storage.close()
+
+
+def test_parent_ui_and_settings_crud(tmp_path: Path) -> None:
+    client, _, app = _build_client(tmp_path)
+
+    r_ui = client.get("/")
+    assert r_ui.status_code == 200
+    assert "Bé Thỏ Story Pal" in r_ui.text
+    assert r_ui.headers["x-frame-options"] == "DENY"
+    assert "default-src 'self'" in r_ui.headers["content-security-policy"]
+
+    assert client.get("/static/style.css").status_code == 200
+    assert client.get("/static/app.js").status_code == 200
+    assert client.get("/static/secret.txt").status_code == 404
+
+    r_upd = client.post(
+        "/api/parent/settings",
+        json={
+            "max_volume": 65,
+            "sleep_timer_minutes": 30,
+            "strict_allowlist_only": True,
+            "blocked_keywords": ["kinh dị", "quái vật"],
+        },
+    )
+    assert r_upd.status_code == 200
+    updated = r_upd.json()
+    assert updated["max_volume"] == 65
+    assert updated["sleep_timer_minutes"] == 30
+    assert updated["strict_allowlist_only"] is True
+    assert "quái vật" in updated["blocked_keywords"]
+    app.state.storage.close()

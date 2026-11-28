@@ -1,0 +1,316 @@
+"""SQLite storage layer for Story Backend."""
+
+from __future__ import annotations
+
+import json
+import sqlite3
+import threading
+from datetime import datetime, timezone
+from pathlib import Path
+from typing import Any, Optional
+
+from .models import CachedStoryItem, HistoryEntry, ParentSettings, ParentSettingsUpdate
+
+
+def utc_now_iso() -> str:
+    return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
+
+
+class Storage:
+    """Thread-safe SQLite repository using strictly parameterized queries."""
+
+    def __init__(self, db_path: Path) -> None:
+        self.db_path = db_path
+        self.db_path.parent.mkdir(parents=True, exist_ok=True)
+        self._lock = threading.Lock()
+        self._conn = sqlite3.connect(str(self.db_path), check_same_thread=False)
+        self._conn.row_factory = sqlite3.Row
+        self._init_schema()
+
+    def _init_schema(self) -> None:
+        with self._lock:
+            cur = self._conn.cursor()
+            cur.execute("PRAGMA journal_mode=WAL;")
+            cur.execute("PRAGMA foreign_keys=ON;")
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS settings (
+                    key TEXT PRIMARY KEY,
+                    value TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS stories (
+                    id TEXT PRIMARY KEY,
+                    youtube_id TEXT NOT NULL DEFAULT '',
+                    title TEXT NOT NULL,
+                    channel TEXT NOT NULL DEFAULT '',
+                    duration_sec INTEGER NOT NULL DEFAULT 0,
+                    query_hint TEXT NOT NULL DEFAULT '',
+                    file_path TEXT NOT NULL,
+                    size_bytes INTEGER NOT NULL DEFAULT 0,
+                    created_at TEXT NOT NULL,
+                    last_played_at TEXT,
+                    play_count INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    transcript TEXT NOT NULL DEFAULT '',
+                    action TEXT NOT NULL,
+                    safe INTEGER NOT NULL,
+                    reply_text TEXT NOT NULL DEFAULT '',
+                    story_id TEXT,
+                    story_title TEXT,
+                    skill_id TEXT NOT NULL DEFAULT 'fairy_tale',
+                    latency_ms INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_history_created ON history(created_at DESC)"
+            )
+            self._conn.commit()
+
+    def close(self) -> None:
+        with self._lock:
+            self._conn.close()
+
+    # ---- Parent Settings ----
+
+    def get_settings(self) -> ParentSettings:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT value FROM settings WHERE key = ?", ("parent_settings",)
+            ).fetchone()
+        if not row:
+            return ParentSettings()
+        try:
+            data = json.loads(row["value"])
+            return ParentSettings.model_validate(data)
+        except Exception:
+            return ParentSettings()
+
+    def update_settings(self, patch: ParentSettingsUpdate) -> ParentSettings:
+        current = self.get_settings().model_dump()
+        updates = patch.model_dump(exclude_none=True)
+        for key, value in updates.items():
+            if key in ("allowed_channels", "blocked_keywords") and isinstance(value, list):
+                cleaned: list[str] = []
+                seen: set[str] = set()
+                for item in value:
+                    text = str(item).strip()
+                    if text and text.lower() not in seen:
+                        cleaned.append(text)
+                        seen.add(text.lower())
+                current[key] = cleaned
+            else:
+                current[key] = value
+        validated = ParentSettings.model_validate(current)
+        payload = json.dumps(validated.model_dump(), ensure_ascii=False)
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO settings (key, value, updated_at)
+                VALUES (?, ?, ?)
+                ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = excluded.updated_at
+                """,
+                ("parent_settings", payload, now),
+            )
+            self._conn.commit()
+        return validated
+
+    # ---- Stories Cache ----
+
+    def upsert_story(
+        self,
+        *,
+        story_id: str,
+        youtube_id: str,
+        title: str,
+        channel: str,
+        duration_sec: int,
+        query_hint: str,
+        file_path: str,
+        size_bytes: int,
+    ) -> CachedStoryItem:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                INSERT INTO stories (
+                    id, youtube_id, title, channel, duration_sec, query_hint,
+                    file_path, size_bytes, created_at, last_played_at, play_count
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1)
+                ON CONFLICT(id) DO UPDATE SET
+                    title = excluded.title,
+                    channel = excluded.channel,
+                    duration_sec = excluded.duration_sec,
+                    query_hint = CASE
+                        WHEN instr(lower(stories.query_hint), lower(excluded.query_hint)) > 0
+                            THEN stories.query_hint
+                        WHEN stories.query_hint = ''
+                            THEN excluded.query_hint
+                        ELSE stories.query_hint || ' | ' || excluded.query_hint
+                    END,
+                    file_path = excluded.file_path,
+                    size_bytes = excluded.size_bytes,
+                    last_played_at = excluded.last_played_at,
+                    play_count = stories.play_count + 1
+                """,
+                (
+                    story_id,
+                    youtube_id,
+                    title,
+                    channel,
+                    int(duration_sec),
+                    query_hint,
+                    file_path,
+                    int(size_bytes),
+                    now,
+                    now,
+                ),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM stories WHERE id = ?", (story_id,)
+            ).fetchone()
+        return self._row_to_story(row)
+
+    def mark_story_played(self, story_id: str) -> Optional[CachedStoryItem]:
+        now = utc_now_iso()
+        with self._lock:
+            self._conn.execute(
+                """
+                UPDATE stories
+                SET last_played_at = ?, play_count = play_count + 1
+                WHERE id = ?
+                """,
+                (now, story_id),
+            )
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM stories WHERE id = ?", (story_id,)
+            ).fetchone()
+        return self._row_to_story(row) if row else None
+
+    def get_story(self, story_id: str) -> Optional[CachedStoryItem]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM stories WHERE id = ?", (story_id,)
+            ).fetchone()
+        return self._row_to_story(row) if row else None
+
+    def list_stories(self) -> list[CachedStoryItem]:
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM stories ORDER BY COALESCE(last_played_at, created_at) DESC"
+            ).fetchall()
+        return [self._row_to_story(r) for r in rows]
+
+    def count_stories(self) -> int:
+        with self._lock:
+            row = self._conn.execute("SELECT COUNT(*) AS cnt FROM stories").fetchone()
+        return int(row["cnt"]) if row else 0
+
+    def delete_story(self, story_id: str) -> Optional[dict[str, Any]]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT id, file_path FROM stories WHERE id = ?", (story_id,)
+            ).fetchone()
+            if not row:
+                return None
+            self._conn.execute("DELETE FROM stories WHERE id = ?", (story_id,))
+            self._conn.commit()
+        return {"id": row["id"], "file_path": row["file_path"]}
+
+    # ---- History ----
+
+    def add_history(
+        self,
+        *,
+        transcript: str,
+        action: str,
+        safe: bool,
+        reply_text: str,
+        story_id: Optional[str] = None,
+        story_title: Optional[str] = None,
+        skill_id: str = "fairy_tale",
+        latency_ms: int = 0,
+    ) -> HistoryEntry:
+        now = utc_now_iso()
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO history (
+                    created_at, transcript, action, safe, reply_text,
+                    story_id, story_title, skill_id, latency_ms
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now,
+                    transcript,
+                    action,
+                    1 if safe else 0,
+                    reply_text,
+                    story_id,
+                    story_title,
+                    skill_id,
+                    int(latency_ms),
+                ),
+            )
+            self._conn.commit()
+            row_id = int(cur.lastrowid)
+            row = self._conn.execute(
+                "SELECT * FROM history WHERE id = ?", (row_id,)
+            ).fetchone()
+        return self._row_to_history(row)
+
+    def list_history(self, limit: int = 50) -> list[HistoryEntry]:
+        safe_limit = max(1, min(int(limit), 200))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM history ORDER BY id DESC LIMIT ?", (safe_limit,)
+            ).fetchall()
+        return [self._row_to_history(r) for r in rows]
+
+    @staticmethod
+    def _row_to_story(row: sqlite3.Row) -> CachedStoryItem:
+        return CachedStoryItem(
+            id=row["id"],
+            youtube_id=row["youtube_id"],
+            title=row["title"],
+            channel=row["channel"],
+            duration_sec=int(row["duration_sec"]),
+            query_hint=row["query_hint"],
+            size_bytes=int(row["size_bytes"]),
+            audio_url=f"/api/audio/{row['id']}.mp3",
+            created_at=row["created_at"],
+            last_played_at=row["last_played_at"],
+            play_count=int(row["play_count"]),
+        )
+
+    @staticmethod
+    def _row_to_history(row: sqlite3.Row) -> HistoryEntry:
+        return HistoryEntry(
+            id=int(row["id"]),
+            created_at=row["created_at"],
+            transcript=row["transcript"],
+            action=row["action"],
+            safe=bool(row["safe"]),
+            reply_text=row["reply_text"],
+            story_id=row["story_id"],
+            story_title=row["story_title"],
+            skill_id=row["skill_id"],
+            latency_ms=int(row["latency_ms"]),
+        )
