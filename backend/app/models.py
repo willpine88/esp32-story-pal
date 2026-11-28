@@ -46,7 +46,7 @@ class VoiceTurnResponse(BaseModel):
 class ParentSettings(BaseModel):
     max_volume: int = Field(default=95, ge=10, le=100)
     sleep_timer_minutes: int = Field(default=20, ge=0, le=180)
-    vad_silence_ms: int = Field(default=1200, ge=300, le=5000)
+    vad_silence_ms: int = Field(default=950, ge=300, le=5000)
     vad_threshold: float = Field(default=0.025, ge=0.001, le=1.0)
     strict_allowlist_only: bool = False
     allowed_channels: list[str] = Field(

@@ -1,4 +1,4 @@
-"""Safe YouTube fairy-tale resolver with local disk cache, allowlist, strict filter, and MP3 transcode."""
+"""Safe YouTube fairy-tale resolver with local disk cache, allowlist, strict filter, and progressive MP3 transcode."""
 
 from __future__ import annotations
 
@@ -9,18 +9,27 @@ import logging
 import os
 import re
 import tempfile
+import time
 import unicodedata
 from pathlib import Path
-from typing import Any, Optional
+from typing import Any, Callable, Optional
+from urllib.parse import urlparse
 
 from .models import CachedStoryItem, ParentSettings, StoryInfo
 from .storage import Storage
+from .streaming import ProgressiveMediaState
 
 logger = logging.getLogger(__name__)
 
 MIN_DURATION_SEC = 180   # 3 minutes (skip Shorts & clips)
 MAX_DURATION_SEC = 1500  # 25 minutes (skip multi-hour compilations)
+MIN_PROGRESSIVE_READY_BYTES = 24 * 1024  # 24 KB (~4s @ 48 kbps) before returning JSON to ESP32
 YOUTUBE_ID_RE = re.compile(r"^[A-Za-z0-9_-]{6,20}$")
+ALLOWED_MEDIA_HOST_SUFFIXES: tuple[str, ...] = (
+    ".googlevideo.com",
+    ".youtube.com",
+    ".ytimg.com",
+)
 
 # Default safety blocklist (checked in addition to parent-configured blocked_keywords)
 DEFAULT_BLOCKED_PHRASES: tuple[str, ...] = (
@@ -123,6 +132,31 @@ def matches_allowlist(channel: str, uploader: str, allowed_channels: list[str]) 
         if any(needle in h or (h and h in needle) for h in haystacks if h):
             return True
     return False
+
+
+def _is_allowed_media_url(raw_url: str) -> bool:
+    """Validate that a direct audio URL from yt-dlp points strictly to an HTTPS YouTube media host."""
+    if not raw_url:
+        return False
+    parsed = urlparse(raw_url)
+    if parsed.scheme != "https":
+        return False
+    host = (parsed.hostname or "").lower()
+    if not host:
+        return False
+    return any(host.endswith(suffix) for suffix in ALLOWED_MEDIA_HOST_SUFFIXES)
+
+
+def _format_ffmpeg_headers(headers: dict[str, Any] | None) -> str:
+    if not isinstance(headers, dict):
+        return ""
+    lines: list[str] = []
+    for k, v in headers.items():
+        key = re.sub(r"[\r\n:]", "", str(k)).strip()
+        val = re.sub(r"[\r\n]", "", str(v)).strip()
+        if key and val:
+            lines.append(f"{key}: {val}\r\n")
+    return "".join(lines)
 
 
 def _contains_blocked_keyword(
@@ -236,7 +270,7 @@ def score_candidate(entry: dict[str, Any], query: str, is_allowlisted: bool) -> 
 
 
 class YouTubeSafeResolver:
-    """Resolves a Vietnamese fairy-tale query from local cache or safe YouTube search."""
+    """Resolves a Vietnamese fairy-tale query from local cache or safe progressive YouTube stream."""
 
     def __init__(
         self,
@@ -245,14 +279,18 @@ class YouTubeSafeResolver:
         audio_dir: Path,
         stories_meta_dir: Path,
         tmp_dir: Path,
+        ready_bytes: int = MIN_PROGRESSIVE_READY_BYTES,
     ) -> None:
         self.storage = storage
         self.audio_dir = audio_dir
         self.stories_meta_dir = stories_meta_dir
         self.tmp_dir = tmp_dir
+        self.ready_bytes = ready_bytes
         for d in (self.audio_dir, self.stories_meta_dir, self.tmp_dir):
             d.mkdir(parents=True, exist_ok=True)
         self._download_locks: dict[str, asyncio.Lock] = {}
+        self._active_jobs: dict[str, ProgressiveMediaState] = {}
+        self._bg_tasks: dict[str, asyncio.Task[Any]] = {}
 
     def _get_lock(self, key: str) -> asyncio.Lock:
         lock = self._download_locks.get(key)
@@ -260,6 +298,51 @@ class YouTubeSafeResolver:
             lock = asyncio.Lock()
             self._download_locks[key] = lock
         return lock
+
+    def get_active_job(self, story_id: str) -> Optional[ProgressiveMediaState]:
+        return self._active_jobs.get(story_id)
+
+    def cleanup_orphan_parts(self) -> int:
+        """Delete stale .mp3.part files left behind from a prior crash/restart."""
+        removed = 0
+        for part in self.audio_dir.glob("*.mp3.part"):
+            story_id = part.name[: -len(".mp3.part")]
+            if story_id in self._active_jobs:
+                continue
+            try:
+                part.unlink()
+                removed += 1
+            except OSError:
+                pass
+        if removed:
+            logger.info("Cleaned up %d orphan .mp3.part file(s)", removed)
+        return removed
+
+    def cancel_job(self, story_id: str) -> None:
+        task = self._bg_tasks.pop(story_id, None)
+        if task is not None and not task.done():
+            task.cancel()
+        job = self._active_jobs.pop(story_id, None)
+        if job is not None:
+            job.done = True
+            job.error = "cancelled"
+            job.ready_event.set()
+
+    async def aclose(self) -> None:
+        tasks = list(self._bg_tasks.values())
+        for sid in list(self._bg_tasks.keys()):
+            self.cancel_job(sid)
+        if tasks:
+            await asyncio.gather(*tasks, return_exceptions=True)
+
+    def _has_playable_audio(self, story_id: str) -> bool:
+        mp3_path = self.audio_dir / f"{story_id}.mp3"
+        if mp3_path.is_file() and mp3_path.stat().st_size > 0:
+            return True
+        job = self._active_jobs.get(story_id)
+        if job is not None and not job.done and job.part_path.is_file():
+            return job.part_path.stat().st_size >= self.ready_bytes
+        return False
 
     def find_in_cache(
         self,
@@ -276,8 +359,7 @@ class YouTubeSafeResolver:
         best_score = 0.0
 
         for item in self.storage.list_stories():
-            mp3_path = self.audio_dir / f"{item.id}.mp3"
-            if not mp3_path.is_file() or mp3_path.stat().st_size == 0:
+            if not self._has_playable_audio(item.id):
                 continue
 
             if settings.strict_allowlist_only and not matches_allowlist(
@@ -311,7 +393,7 @@ class YouTubeSafeResolver:
         return best_item
 
     async def _search_youtube(self, query: str) -> list[dict[str, Any]]:
-        search_expr = f"ytsearch6:{query.strip()} kể chuyện cổ tích cho bé"
+        search_expr = f"ytsearch5:{query.strip()} kể chuyện cổ tích cho bé"
         proc = await asyncio.create_subprocess_exec(
             "yt-dlp",
             "--dump-single-json",
@@ -335,6 +417,7 @@ class YouTubeSafeResolver:
         return [e for e in entries if isinstance(e, dict)]
 
     async def _fetch_video_info(self, video_id: str) -> Optional[dict[str, Any]]:
+        """Fetch deep safety metadata AND direct audio stream URL for one selected video."""
         if not YOUTUBE_ID_RE.match(video_id):
             return None
         url = f"https://www.youtube.com/watch?v={video_id}"
@@ -344,6 +427,8 @@ class YouTubeSafeResolver:
             "--no-playlist",
             "--no-warnings",
             "--skip-download",
+            "-f",
+            "bestaudio[ext=m4a]/bestaudio/best",
             "--",
             url,
             stdout=asyncio.subprocess.PIPE,
@@ -362,12 +447,354 @@ class YouTubeSafeResolver:
         except json.JSONDecodeError:
             return None
 
+    async def _run_ffmpeg_direct(
+        self,
+        *,
+        direct_url: str,
+        http_headers: dict[str, Any] | None,
+        part_path: Path,
+        job: ProgressiveMediaState,
+    ) -> tuple[bool, str]:
+        """Run 1-pass fast ffmpeg directly from validated HTTPS YouTube audio URL into ``part_path``."""
+        cmd = ["ffmpeg", "-y", "-loglevel", "error"]
+        hdr_str = _format_ffmpeg_headers(http_headers)
+        if hdr_str:
+            cmd.extend(["-headers", hdr_str])
+        cmd.extend(
+            [
+                "-reconnect",
+                "1",
+                "-reconnect_streamed",
+                "1",
+                "-reconnect_delay_max",
+                "2",
+                "-i",
+                direct_url,
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "24000",
+                "-af",
+                "dynaudnorm=f=150:g=15",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "48k",
+                "-write_xing",
+                "0",
+                "-flush_packets",
+                "1",
+                "-f",
+                "mp3",
+                str(part_path),
+            ]
+        )
+        proc = await asyncio.create_subprocess_exec(
+            *cmd,
+            stdout=asyncio.subprocess.DEVNULL,
+            stderr=asyncio.subprocess.PIPE,
+        )
+
+        async def _watch_readiness() -> None:
+            while proc.returncode is None and not job.ready_event.is_set():
+                try:
+                    if part_path.is_file() and part_path.stat().st_size >= self.ready_bytes:
+                        job.ready_event.set()
+                        return
+                except OSError:
+                    pass
+                await asyncio.sleep(0.05)
+
+        watcher = asyncio.create_task(_watch_readiness())
+        try:
+            _, stderr = await asyncio.wait_for(proc.communicate(), timeout=180.0)
+            if proc.returncode == 0 and part_path.is_file() and part_path.stat().st_size > 0:
+                return True, ""
+            return False, stderr.decode("utf-8", errors="replace").strip()[:300]
+        except asyncio.CancelledError:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            raise
+        except Exception as exc:
+            if proc.returncode is None:
+                proc.kill()
+                await proc.wait()
+            return False, str(exc)
+        finally:
+            watcher.cancel()
+            await asyncio.gather(watcher, return_exceptions=True)
+
+    async def _run_ytdlp_pipe_ffmpeg(
+        self,
+        *,
+        video_id: str,
+        part_path: Path,
+        job: ProgressiveMediaState,
+    ) -> tuple[bool, str]:
+        """Fallback pipeline: ``yt-dlp -o - | ffmpeg -i pipe:0`` writing progressively to ``part_path``."""
+        url = f"https://www.youtube.com/watch?v={video_id}"
+        read_fd, write_fd = os.pipe()
+        dl_proc: Optional[asyncio.subprocess.Process] = None
+        ff_proc: Optional[asyncio.subprocess.Process] = None
+        try:
+            dl_proc = await asyncio.create_subprocess_exec(
+                "yt-dlp",
+                "-f",
+                "bestaudio[ext=m4a]/bestaudio/best",
+                "--no-playlist",
+                "--no-warnings",
+                "--no-part",
+                "-q",
+                "-o",
+                "-",
+                "--",
+                url,
+                stdout=write_fd,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            os.close(write_fd)
+            write_fd = -1
+
+            ff_proc = await asyncio.create_subprocess_exec(
+                "ffmpeg",
+                "-y",
+                "-loglevel",
+                "error",
+                "-i",
+                "pipe:0",
+                "-vn",
+                "-ac",
+                "1",
+                "-ar",
+                "24000",
+                "-af",
+                "dynaudnorm=f=150:g=15",
+                "-c:a",
+                "libmp3lame",
+                "-b:a",
+                "48k",
+                "-write_xing",
+                "0",
+                "-flush_packets",
+                "1",
+                "-f",
+                "mp3",
+                str(part_path),
+                stdin=read_fd,
+                stdout=asyncio.subprocess.DEVNULL,
+                stderr=asyncio.subprocess.PIPE,
+            )
+            os.close(read_fd)
+            read_fd = -1
+
+            async def _watch_readiness() -> None:
+                while ff_proc.returncode is None and not job.ready_event.is_set():
+                    try:
+                        if part_path.is_file() and part_path.stat().st_size >= self.ready_bytes:
+                            job.ready_event.set()
+                            return
+                    except OSError:
+                        pass
+                    await asyncio.sleep(0.05)
+
+            watcher = asyncio.create_task(_watch_readiness())
+            try:
+                (_, dl_err), (_, ff_err) = await asyncio.wait_for(
+                    asyncio.gather(dl_proc.communicate(), ff_proc.communicate()),
+                    timeout=180.0,
+                )
+            finally:
+                watcher.cancel()
+                await asyncio.gather(watcher, return_exceptions=True)
+
+            if ff_proc.returncode == 0 and part_path.is_file() and part_path.stat().st_size > 0:
+                return True, ""
+            err_msg = (
+                ff_err.decode("utf-8", errors="replace").strip()
+                or dl_err.decode("utf-8", errors="replace").strip()
+            )
+            return False, err_msg[:300]
+        except asyncio.CancelledError:
+            for p in (ff_proc, dl_proc):
+                if p is not None and p.returncode is None:
+                    p.kill()
+                    await p.wait()
+            raise
+        except Exception as exc:
+            for p in (ff_proc, dl_proc):
+                if p is not None and p.returncode is None:
+                    p.kill()
+                    await p.wait()
+            return False, str(exc)
+        finally:
+            if write_fd >= 0:
+                os.close(write_fd)
+            if read_fd >= 0:
+                os.close(read_fd)
+
+    async def _start_progressive_transcode(
+        self,
+        *,
+        video_id: str,
+        story_id: str,
+        direct_url: str = "",
+        http_headers: dict[str, Any] | None = None,
+        on_complete: Optional[Callable[[Path], None]] = None,
+        startup_timeout_sec: float = 35.0,
+    ) -> tuple[Path, bool]:
+        """Start background progressive transcode and return as soon as >=24 KB (or final .mp3) is ready.
+
+        Returns ``(active_path, is_final)``.
+        """
+        if not YOUTUBE_ID_RE.match(video_id):
+            raise ValueError("Invalid YouTube video ID")
+
+        final_path = self.audio_dir / f"{story_id}.mp3"
+        if final_path.is_file() and final_path.stat().st_size > 0:
+            return final_path, True
+
+        part_path = self.audio_dir / f"{story_id}.mp3.part"
+
+        # If an active job is already running for this story_id, just wait for readiness.
+        existing_job = self._active_jobs.get(story_id)
+        if existing_job is not None and not existing_job.done:
+            await asyncio.wait_for(existing_job.ready_event.wait(), timeout=startup_timeout_sec)
+            if existing_job.error:
+                raise RuntimeError(existing_job.error)
+            if final_path.is_file() and final_path.stat().st_size > 0:
+                return final_path, True
+            if part_path.is_file() and part_path.stat().st_size > 0:
+                return part_path, False
+            raise RuntimeError("Active progressive transcode produced no audio")
+
+        lock = self._get_lock(story_id)
+        async with lock:
+            if final_path.is_file() and final_path.stat().st_size > 0:
+                return final_path, True
+
+            if part_path.exists():
+                try:
+                    part_path.unlink()
+                except OSError:
+                    pass
+
+            job = ProgressiveMediaState(
+                story_id=story_id,
+                part_path=part_path,
+                final_path=final_path,
+            )
+            self._active_jobs[story_id] = job
+            started_at = time.perf_counter()
+
+            async def _bg_worker() -> None:
+                try:
+                    ok = False
+                    err_msg = ""
+
+                    if _is_allowed_media_url(direct_url):
+                        ok, err_msg = await self._run_ffmpeg_direct(
+                            direct_url=direct_url,
+                            http_headers=http_headers,
+                            part_path=part_path,
+                            job=job,
+                        )
+                        if not ok and not job.ready_event.is_set():
+                            logger.warning(
+                                "Direct ffmpeg failed before readiness for %s (%s); falling back to yt-dlp pipe",
+                                video_id,
+                                err_msg[:160],
+                            )
+                            if part_path.exists():
+                                try:
+                                    part_path.unlink()
+                                except OSError:
+                                    pass
+                            ok, err_msg = await self._run_ytdlp_pipe_ffmpeg(
+                                video_id=video_id,
+                                part_path=part_path,
+                                job=job,
+                            )
+                    else:
+                        ok, err_msg = await self._run_ytdlp_pipe_ffmpeg(
+                            video_id=video_id,
+                            part_path=part_path,
+                            job=job,
+                        )
+
+                    if not ok or not part_path.is_file() or part_path.stat().st_size == 0:
+                        job.error = err_msg or "Progressive transcode failed"
+                        if part_path.exists():
+                            try:
+                                part_path.unlink()
+                            except OSError:
+                                pass
+                        return
+
+                    os.replace(str(part_path), str(final_path))
+                    elapsed_ms = int((time.perf_counter() - started_at) * 1000)
+                    logger.info(
+                        "Progressive transcode finished %s (%d bytes in %d ms)",
+                        story_id,
+                        final_path.stat().st_size,
+                        elapsed_ms,
+                    )
+                    if on_complete is not None:
+                        try:
+                            on_complete(final_path)
+                        except Exception as cb_exc:
+                            logger.warning("Post-transcode callback error for %s: %s", story_id, cb_exc)
+                except asyncio.CancelledError:
+                    job.error = "cancelled"
+                    if part_path.exists():
+                        try:
+                            part_path.unlink()
+                        except OSError:
+                            pass
+                    raise
+                except Exception as exc:
+                    job.error = str(exc)
+                    logger.warning("Progressive transcode worker crashed for %s: %s", story_id, exc)
+                    if part_path.exists():
+                        try:
+                            part_path.unlink()
+                        except OSError:
+                            pass
+                finally:
+                    job.done = True
+                    job.ready_event.set()
+                    self._bg_tasks.pop(story_id, None)
+                    # Keep job reference cleared once finalized so completed files use pure Range 206
+                    if self._active_jobs.get(story_id) is job:
+                        self._active_jobs.pop(story_id, None)
+
+            task = asyncio.create_task(_bg_worker(), name=f"transcode_{story_id}")
+            self._bg_tasks[story_id] = task
+
+        # Wait outside lock for first 24 KB (or fast completion)
+        try:
+            await asyncio.wait_for(job.ready_event.wait(), timeout=startup_timeout_sec)
+        except asyncio.TimeoutError as exc:
+            self.cancel_job(story_id)
+            raise RuntimeError(f"Timed out waiting for initial audio bytes ({story_id})") from exc
+
+        if job.error:
+            raise RuntimeError(job.error)
+
+        if final_path.is_file() and final_path.stat().st_size > 0:
+            return final_path, True
+        if part_path.is_file() and part_path.stat().st_size > 0:
+            return part_path, False
+        raise RuntimeError("Progressive transcode did not yield audio bytes")
+
     async def _download_and_transcode(
         self,
         *,
         video_id: str,
         story_id: str,
     ) -> Path:
+        """Full blocking download + fast 1-pass transcode (used by batch scripts like import_channel.py)."""
         if not YOUTUBE_ID_RE.match(video_id):
             raise ValueError("Invalid YouTube video ID")
 
@@ -429,11 +856,13 @@ class YouTubeSafeResolver:
                     "-ar",
                     "24000",
                     "-af",
-                    "loudnorm=I=-16:TP=-1.5:LRA=11",
+                    "dynaudnorm=f=150:g=15",
                     "-c:a",
                     "libmp3lame",
                     "-b:a",
                     "48k",
+                    "-write_xing",
+                    "0",
                     str(tmp_mp3),
                     stdout=asyncio.subprocess.PIPE,
                     stderr=asyncio.subprocess.PIPE,
@@ -457,13 +886,42 @@ class YouTubeSafeResolver:
                 except OSError:
                     pass
 
+    def _write_story_meta(
+        self,
+        *,
+        story_id: str,
+        video_id: str,
+        title: str,
+        channel: str,
+        duration_sec: int,
+        query_hint: str,
+        size_bytes: int,
+    ) -> None:
+        story_meta_file = self.stories_meta_dir / f"{story_id}.json"
+        story_meta_file.write_text(
+            json.dumps(
+                {
+                    "id": story_id,
+                    "youtube_id": video_id,
+                    "title": title,
+                    "channel": channel,
+                    "duration_sec": duration_sec,
+                    "query_hint": query_hint,
+                    "size_bytes": size_bytes,
+                },
+                ensure_ascii=False,
+                indent=2,
+            ),
+            encoding="utf-8",
+        )
+
     async def resolve_story(
         self,
         *,
         query: str,
         settings: ParentSettings,
     ) -> Optional[StoryInfo]:
-        """Resolve a fairy tale via Tier 1 local cache or Tier 2 safe YouTube search."""
+        """Resolve a fairy tale via Tier 1 local cache or Tier 2 safe progressive YouTube stream."""
         clean_query = " ".join(query.strip().split())
         if not clean_query:
             return None
@@ -482,7 +940,7 @@ class YouTubeSafeResolver:
                 size_bytes=updated.size_bytes,
             )
 
-        # Tier 2: Safe YouTube Search
+        # Tier 2: Fast flat-playlist YouTube Search (ytsearch5)
         entries = await self._search_youtube(clean_query)
         safe_ranked: list[tuple[float, dict[str, Any]]] = []
         for entry in entries:
@@ -503,10 +961,9 @@ class YouTubeSafeResolver:
             video_id = str(candidate["id"]).strip()
             story_id = f"yt_{video_id}"
 
-            # Check if this exact YouTube ID is already cached
+            # Check if this exact YouTube ID is already cached or actively streaming
             existing = self.storage.get_story(story_id)
-            existing_mp3 = self.audio_dir / f"{story_id}.mp3"
-            if existing and existing_mp3.is_file() and existing_mp3.stat().st_size > 0:
+            if existing and self._has_playable_audio(story_id):
                 updated = self.storage.mark_story_played(story_id) or existing
                 return StoryInfo(
                     id=updated.id,
@@ -518,7 +975,7 @@ class YouTubeSafeResolver:
                     size_bytes=updated.size_bytes,
                 )
 
-            # Deep metadata check (catches age_limit, full description, tags)
+            # Single-video deep metadata + direct audio URL fetch
             full_info = await self._fetch_video_info(video_id)
             meta_to_check = full_info or candidate
             ok, reason, _ = is_safe_candidate(
@@ -531,15 +988,6 @@ class YouTubeSafeResolver:
                 logger.info("Rejected candidate %s on deep check: %s", video_id, reason)
                 continue
 
-            try:
-                mp3_path = await self._download_and_transcode(
-                    video_id=video_id,
-                    story_id=story_id,
-                )
-            except Exception as exc:
-                logger.warning("Failed downloading/transcoding %s: %s", video_id, exc)
-                continue
-
             title = str(meta_to_check.get("title") or candidate.get("title") or clean_query)
             channel = str(
                 meta_to_check.get("channel")
@@ -549,25 +997,54 @@ class YouTubeSafeResolver:
                 or ""
             )
             duration_sec = int(meta_to_check.get("duration") or candidate.get("duration") or 0)
-            size_bytes = mp3_path.stat().st_size
+            direct_url = str((full_info or {}).get("url") or "")
+            http_headers = (full_info or {}).get("http_headers")
 
-            # Save story metadata snapshot under /data/cache/stories/<id>.json
-            story_meta_file = self.stories_meta_dir / f"{story_id}.json"
-            story_meta_file.write_text(
-                json.dumps(
-                    {
-                        "id": story_id,
-                        "youtube_id": video_id,
-                        "title": title,
-                        "channel": channel,
-                        "duration_sec": duration_sec,
-                        "query_hint": clean_query,
-                        "size_bytes": size_bytes,
-                    },
-                    ensure_ascii=False,
-                    indent=2,
-                ),
-                encoding="utf-8",
+            def _on_transcode_done(
+                done_path: Path,
+                *,
+                _sid: str = story_id,
+                _vid: str = video_id,
+                _title: str = title,
+                _ch: str = channel,
+                _dur: int = duration_sec,
+                _q: str = clean_query,
+            ) -> None:
+                final_size = done_path.stat().st_size if done_path.is_file() else 0
+                self._write_story_meta(
+                    story_id=_sid,
+                    video_id=_vid,
+                    title=_title,
+                    channel=_ch,
+                    duration_sec=_dur,
+                    query_hint=_q,
+                    size_bytes=final_size,
+                )
+                self.storage.update_story_size(_sid, final_size, file_path=str(done_path))
+
+            try:
+                active_path, _is_final = await self._start_progressive_transcode(
+                    video_id=video_id,
+                    story_id=story_id,
+                    direct_url=direct_url,
+                    http_headers=http_headers,
+                    on_complete=_on_transcode_done,
+                )
+            except Exception as exc:
+                logger.warning("Failed progressive transcode for %s: %s", video_id, exc)
+                continue
+
+            final_path = self.audio_dir / f"{story_id}.mp3"
+            size_bytes = active_path.stat().st_size if active_path.is_file() else 0
+
+            self._write_story_meta(
+                story_id=story_id,
+                video_id=video_id,
+                title=title,
+                channel=channel,
+                duration_sec=duration_sec,
+                query_hint=clean_query,
+                size_bytes=size_bytes,
             )
 
             saved = self.storage.upsert_story(
@@ -577,7 +1054,7 @@ class YouTubeSafeResolver:
                 channel=channel,
                 duration_sec=duration_sec,
                 query_hint=clean_query,
-                file_path=str(mp3_path),
+                file_path=str(final_path),
                 size_bytes=size_bytes,
             )
             return StoryInfo(

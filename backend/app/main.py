@@ -2,12 +2,14 @@
 
 from __future__ import annotations
 
+import asyncio
 import logging
 import os
 import random
 import secrets
 import time
 from collections import defaultdict, deque
+from contextlib import asynccontextmanager
 from pathlib import Path
 from typing import Any, Optional
 
@@ -32,9 +34,15 @@ from .models import (
 from .ota import OTAManager
 from .skills import FairyTaleSkill, SkillDependencies, SkillRegistry
 from .storage import Storage
-from .story_selector import format_announcement_title, select_next_story
-from .streaming import SAFE_ID_RE, build_range_response, resolve_safe_media_path
-from .tts import TTSService
+from .story_selector import select_next_story
+from .streaming import (
+    SAFE_ID_RE,
+    build_progressive_response,
+    build_range_response,
+    resolve_safe_media_path,
+    resolve_safe_media_paths,
+)
+from .tts import STANDARD_ACTION_REPLIES, TTSService, build_prewarm_phrases
 from .youtube import (
     YouTubeSafeResolver,
     _contains_blocked_keyword,
@@ -99,6 +107,7 @@ def create_app(
     ai_client: Optional[AIClient] = None,
     youtube_resolver: Optional[YouTubeSafeResolver] = None,
     tts_service: Optional[TTSService] = None,
+    enable_prewarm: Optional[bool] = None,
 ) -> FastAPI:
     cfg = config or AppConfig.from_env()
     cfg.ensure_directories()
@@ -119,17 +128,41 @@ def create_app(
         tmp_dir=cfg.tmp_dir,
     )
     tts = tts_service or TTSService(cfg.tts_cache_dir, voice=cfg.tts_voice)
+    should_prewarm = (tts_service is None) if enable_prewarm is None else enable_prewarm
 
     registry = SkillRegistry(default_skill_id="fairy_tale")
     registry.register(FairyTaleSkill())
 
     limiter = SlidingWindowRateLimiter(max_requests=240, window_sec=60.0)
 
+    @asynccontextmanager
+    async def lifespan(_app: FastAPI):
+        if hasattr(yt, "cleanup_orphan_parts"):
+            yt.cleanup_orphan_parts()
+        prewarm_task: Optional[asyncio.Task[Any]] = None
+        if should_prewarm and hasattr(tts, "prewarm"):
+            phrases = build_prewarm_phrases(CURATED_FAIRY_TALES)
+            prewarm_task = asyncio.create_task(
+                tts.prewarm(phrases, concurrency=2),
+                name="tts_prewarm",
+            )
+        try:
+            yield
+        finally:
+            if prewarm_task is not None and not prewarm_task.done():
+                prewarm_task.cancel()
+                await asyncio.gather(prewarm_task, return_exceptions=True)
+            if hasattr(yt, "aclose"):
+                await yt.aclose()
+            if hasattr(ai, "aclose"):
+                await ai.aclose()
+
     app = FastAPI(
         title="ESP32 Story Pal Backend",
         version=cfg.app_version,
         docs_url=None,
         redoc_url=None,
+        lifespan=lifespan,
     )
     app.state.config = cfg
     app.state.storage = storage
@@ -288,6 +321,9 @@ def create_app(
         excl = (payload.exclude_id if payload and payload.exclude_id else exclude_id or "").strip()
         settings = storage.get_settings()
 
+        # Standardized reply maximizes 0 ms TTS cache hits on /api/story/next
+        reply_text = STANDARD_ACTION_REPLIES["next"]
+
         # 1. Fast path: smart non-repeating selection across cached stories
         all_stories = storage.list_stories()
         all_stories_by_id = {item.id: item for item in all_stories}
@@ -316,6 +352,7 @@ def create_app(
                 excluded_titles_folded.append(fold_vietnamese(hist_title))
 
         chosen_story: Optional[StoryInfo] = None
+        tts_url = ""
         selected = select_next_story(
             valid_cached,
             exclude_id=excl,
@@ -333,30 +370,38 @@ def create_app(
                 cached=True,
                 size_bytes=picked.size_bytes,
             )
+            try:
+                tts_id, _ = await tts.synthesize(reply_text)
+                tts_url = f"/api/tts/{tts_id}.mp3"
+            except Exception as exc:
+                logger.warning("TTS unavailable on /api/story/next, continuing directly to story: %s", exc)
         else:
-            # 2. Auto-discover a fresh classic fairy tale not matching recently played stories
-            tales = list(CURATED_FAIRY_TALES)
-            random.shuffle(tales)
-            for tale in tales:
-                tale_folded = fold_vietnamese(tale)
-                if any(tale_folded in ex for ex in excluded_titles_folded if ex):
-                    continue
-                resolved = await yt.resolve_story(query=tale, settings=settings)
-                if resolved and resolved.id != excl:
-                    chosen_story = resolved
-                    break
+            # 2. Cold discovery: synthesize TTS in parallel with YouTube search/transcode
+            async def _discover_next() -> Optional[StoryInfo]:
+                tales = list(CURATED_FAIRY_TALES)
+                random.shuffle(tales)
+                for tale in tales:
+                    tale_folded = fold_vietnamese(tale)
+                    if any(tale_folded in ex for ex in excluded_titles_folded if ex):
+                        continue
+                    resolved = await yt.resolve_story(query=tale, settings=settings)
+                    if resolved and resolved.id != excl:
+                        return resolved
+                return None
+
+            async def _safe_tts() -> str:
+                try:
+                    tid, _ = await tts.synthesize(reply_text)
+                    return f"/api/tts/{tid}.mp3"
+                except Exception as exc:
+                    logger.warning("TTS unavailable on /api/story/next cold path: %s", exc)
+                    return ""
+
+            chosen_story, tts_url = await asyncio.gather(_discover_next(), _safe_tts())
 
         if chosen_story is None:
             raise HTTPException(status_code=404, detail="Không tìm thấy truyện cổ tích khác")
 
-        short_title = format_announcement_title(chosen_story.title)
-        reply_text = f"Thỏ đổi sang truyện {short_title} cho bé nghe nha!"
-        tts_url = ""
-        try:
-            tts_id, _ = await tts.synthesize(reply_text)
-            tts_url = f"/api/tts/{tts_id}.mp3"
-        except Exception as exc:
-            logger.warning("TTS unavailable on /api/story/next, continuing directly to story: %s", exc)
         latency_ms = int((time.perf_counter() - started) * 1000)
 
         storage.add_history(
@@ -376,7 +421,7 @@ def create_app(
             story=chosen_story,
         )
 
-    # ---- Audio & TTS Range Streaming ----
+    # ---- Audio & TTS Streaming (Progressive .part + HTTP 206 Range) ----
     # TODO(security): Audio/TTS/OTA GET routes and Parent Web UI are intentionally
     # accessible on the private home LAN without browser login so ESP32 audio streaming
     # and phone management stay zero-friction. Add LAN reverse-proxy auth or Parent PIN
@@ -384,8 +429,15 @@ def create_app(
 
     @app.get("/api/audio/{story_id}.mp3")
     async def stream_story_audio(story_id: str, request: Request) -> Response:
-        path = resolve_safe_media_path(cfg.audio_cache_dir, story_id, ".mp3")
-        return build_range_response(request, path, media_type="audio/mpeg")
+        final_path, part_path = resolve_safe_media_paths(cfg.audio_cache_dir, story_id, ".mp3")
+        active_job = yt.get_active_job(story_id) if hasattr(yt, "get_active_job") else None
+        return build_progressive_response(
+            request,
+            final_path,
+            part_path,
+            job=active_job,
+            media_type="audio/mpeg",
+        )
 
     @app.get("/api/tts/{tts_id}.mp3")
     async def stream_tts_audio(tts_id: str, request: Request) -> Response:
@@ -462,13 +514,16 @@ def create_app(
     def _delete_cached_story_impl(story_id: str) -> dict[str, Any]:
         if not SAFE_ID_RE.match(story_id):
             raise HTTPException(status_code=400, detail="Invalid story id")
+        if hasattr(yt, "cancel_job"):
+            yt.cancel_job(story_id)
         removed = storage.delete_story(story_id)
         if not removed:
             raise HTTPException(status_code=404, detail="Story not found")
 
-        # Safely unlink cached MP3 & metadata within cache directories
+        # Safely unlink cached MP3, in-progress .part, & metadata within cache directories
         for base_dir, ext in (
             (cfg.audio_cache_dir, ".mp3"),
+            (cfg.audio_cache_dir, ".mp3.part"),
             (cfg.stories_meta_dir, ".json"),
         ):
             resolved_base = base_dir.resolve()

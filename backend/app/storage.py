@@ -11,6 +11,8 @@ from typing import Any, Optional
 
 from .models import CachedStoryItem, HistoryEntry, ParentSettings, ParentSettingsUpdate
 
+DEFAULT_VAD_SILENCE_MS = 950
+
 
 def utc_now_iso() -> str:
     return datetime.now(timezone.utc).replace(microsecond=0).isoformat()
@@ -91,12 +93,12 @@ class Storage:
                 "SELECT value FROM settings WHERE key = ?", ("parent_settings",)
             ).fetchone()
         if not row:
-            return ParentSettings()
+            return ParentSettings(vad_silence_ms=DEFAULT_VAD_SILENCE_MS)
         try:
             data = json.loads(row["value"])
             return ParentSettings.model_validate(data)
         except Exception:
-            return ParentSettings()
+            return ParentSettings(vad_silence_ms=DEFAULT_VAD_SILENCE_MS)
 
     def update_settings(self, patch: ParentSettingsUpdate) -> ParentSettings:
         current = self.get_settings().model_dump()
@@ -215,6 +217,20 @@ class Storage:
                 "SELECT * FROM stories WHERE id = ?", (story_id,)
             ).fetchone()
         return self._row_to_story(row) if row else None
+
+    def update_story_size(self, story_id: str, size_bytes: int, file_path: Optional[str] = None) -> None:
+        with self._lock:
+            if file_path is not None:
+                self._conn.execute(
+                    "UPDATE stories SET size_bytes = ?, file_path = ? WHERE id = ?",
+                    (int(size_bytes), file_path, story_id),
+                )
+            else:
+                self._conn.execute(
+                    "UPDATE stories SET size_bytes = ? WHERE id = ?",
+                    (int(size_bytes), story_id),
+                )
+            self._conn.commit()
 
     def get_story(self, story_id: str) -> Optional[CachedStoryItem]:
         with self._lock:

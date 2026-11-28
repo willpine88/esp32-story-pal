@@ -1,11 +1,14 @@
-"""Secure HTTP Range file streaming for MP3 audio and TTS cache."""
+"""Secure HTTP Range and progressive MP3 file streaming for story audio and TTS cache."""
 
 from __future__ import annotations
 
+import asyncio
 import os
 import re
+import time
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Iterator
+from typing import AsyncIterator, Iterator, Optional
 
 from fastapi import HTTPException, Request, Response
 from fastapi.responses import StreamingResponse
@@ -15,17 +18,41 @@ RANGE_HEADER_RE = re.compile(r"^bytes=(\d*)-(\d*)$")
 CHUNK_SIZE = 65536
 
 
-def resolve_safe_media_path(base_dir: Path, item_id: str, suffix: str = ".mp3") -> Path:
-    """Validate an identifier and resolve a path strictly inside base_dir."""
+@dataclass
+class ProgressiveMediaState:
+    """Tracks an active background transcode writing to ``part_path`` before renaming to ``final_path``."""
+
+    story_id: str
+    part_path: Path
+    final_path: Path
+    ready_event: asyncio.Event = field(default_factory=asyncio.Event)
+    done: bool = False
+    error: Optional[str] = None
+
+
+def resolve_safe_media_paths(
+    base_dir: Path,
+    item_id: str,
+    suffix: str = ".mp3",
+) -> tuple[Path, Path]:
+    """Validate an identifier and return ``(final_path, part_path)`` strictly inside ``base_dir``."""
     if not SAFE_ID_RE.match(item_id):
         raise HTTPException(status_code=400, detail="Invalid media identifier")
     resolved_base = base_dir.resolve()
-    candidate = (resolved_base / f"{item_id}{suffix}").resolve()
-    if not str(candidate).startswith(str(resolved_base) + os.sep):
+    final_path = (resolved_base / f"{item_id}{suffix}").resolve()
+    part_path = (resolved_base / f"{item_id}{suffix}.part").resolve()
+    base_prefix = str(resolved_base) + os.sep
+    if not str(final_path).startswith(base_prefix) or not str(part_path).startswith(base_prefix):
         raise HTTPException(status_code=403, detail="Access denied")
-    if not candidate.is_file():
+    return final_path, part_path
+
+
+def resolve_safe_media_path(base_dir: Path, item_id: str, suffix: str = ".mp3") -> Path:
+    """Validate an identifier and resolve an existing file strictly inside base_dir."""
+    final_path, _ = resolve_safe_media_paths(base_dir, item_id, suffix=suffix)
+    if not final_path.is_file():
         raise HTTPException(status_code=404, detail="Media file not found")
-    return candidate
+    return final_path
 
 
 def _file_chunk_iterator(path: Path, start: int, length: int) -> Iterator[bytes]:
@@ -115,3 +142,101 @@ def build_range_response(
         media_type=media_type,
         headers=base_headers,
     )
+
+
+async def _progressive_chunk_iterator(
+    final_path: Path,
+    part_path: Path,
+    *,
+    job: Optional[ProgressiveMediaState] = None,
+    poll_interval: float = 0.05,
+    idle_timeout_sec: float = 30.0,
+) -> AsyncIterator[bytes]:
+    """Stream bytes progressively from ``part_path`` across atomic rename to ``final_path`` until EOF.
+
+    Closes the file handle between reads so ``os.replace(part_path, final_path)`` works cleanly
+    on both Linux and Windows without handle contention.
+    """
+    pos = 0
+    last_data_at = time.monotonic()
+
+    while True:
+        data = b""
+        active_path: Optional[Path] = None
+
+        # Prefer final_path first so the moment os.replace completes we drain the remaining tail.
+        for candidate in (final_path, part_path):
+            try:
+                with candidate.open("rb") as fh:
+                    fh.seek(pos)
+                    data = fh.read(CHUNK_SIZE)
+                    active_path = candidate
+                    break
+            except FileNotFoundError:
+                continue
+            except OSError:
+                continue
+
+        if data:
+            pos += len(data)
+            last_data_at = time.monotonic()
+            yield data
+            continue
+
+        # No new bytes right now: check whether the file is finalized.
+        if active_path == final_path:
+            break
+
+        if job is not None and job.done:
+            # One final check in case rename landed right as job.done flipped.
+            if final_path.is_file():
+                continue
+            break
+
+        if job is None and not part_path.is_file() and not final_path.is_file():
+            break
+
+        if (time.monotonic() - last_data_at) >= idle_timeout_sec:
+            break
+
+        await asyncio.sleep(poll_interval)
+
+
+def build_progressive_response(
+    request: Request,
+    final_path: Path,
+    part_path: Path,
+    *,
+    job: Optional[ProgressiveMediaState] = None,
+    media_type: str = "audio/mpeg",
+    poll_interval: float = 0.05,
+    idle_timeout_sec: float = 30.0,
+) -> Response:
+    """Serve normal HTTP 206 Range once finalized, or HTTP 200 chunked progressive stream while ``.part``.
+
+    Returning HTTP 200 chunked (without Content-Length / Content-Range) while ``.part`` is growing
+    ensures 100% compatibility with ESP32 v0.2.0 ``audio_player.cpp`` (which sends Range: bytes=0-32767
+    and reads a 200 chunked response continuously to EOF without prematurely truncating at 32 KB).
+    """
+    if final_path.is_file():
+        return build_range_response(request, final_path, media_type=media_type)
+
+    if part_path.is_file() or (job is not None and not job.done):
+        headers = {
+            "X-Content-Type-Options": "nosniff",
+            "Cache-Control": "no-store",
+        }
+        return StreamingResponse(
+            _progressive_chunk_iterator(
+                final_path,
+                part_path,
+                job=job,
+                poll_interval=poll_interval,
+                idle_timeout_sec=idle_timeout_sec,
+            ),
+            status_code=200,
+            media_type=media_type,
+            headers=headers,
+        )
+
+    raise HTTPException(status_code=404, detail="Media file not found")

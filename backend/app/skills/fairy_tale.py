@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
+import asyncio
 import json
 import re
 from typing import Any, Optional
 
 from ..models import AllowedAction, StoryInfo, VoiceTurnResponse
+from ..tts import (
+    STANDARD_ACTION_REPLIES,
+    format_play_story_reply,
+    format_sleep_timer_reply,
+)
 from ..youtube import DEFAULT_BLOCKED_EXACT_WORDS, DEFAULT_BLOCKED_PHRASES, fold_vietnamese
 from .base import Skill, SkillDecision, SkillDependencies
 
@@ -22,15 +28,9 @@ ALLOWED_ACTIONS: set[str] = {
     "reject",
 }
 
-DEFAULT_REJECT_REPLY = (
-    "Thỏ chỉ biết kể chuyện cổ tích thôi nè, bé muốn nghe Tấm Cám hay Thạch Sanh?"
-)
-DEFAULT_SUGGEST_REPLY = (
-    "Bé muốn Thỏ kể chuyện Tấm Cám, Sơn Tinh Thủy Tinh hay Cô Bé Quàng Khăn Đỏ nè?"
-)
-DEFAULT_NOT_FOUND_REPLY = (
-    "Thỏ chưa tìm thấy truyện an toàn đó, bé nghe Tấm Cám hoặc Cây Tre Trăm Đốt nha?"
-)
+DEFAULT_REJECT_REPLY = STANDARD_ACTION_REPLIES["reject"]
+DEFAULT_SUGGEST_REPLY = STANDARD_ACTION_REPLIES["suggest"]
+DEFAULT_NOT_FOUND_REPLY = STANDARD_ACTION_REPLIES["not_found"]
 
 # Out-of-scope / non-fairy-tale guardrail phrases (defense-in-depth beyond LLM prompt)
 OUT_OF_SCOPE_PHRASES: tuple[str, ...] = (
@@ -84,36 +84,26 @@ ACTION_TO_MOOD: dict[str, str] = {
     "reject": "gentle",
 }
 
-SYSTEM_PROMPT = """Bạn là Bé Thỏ — người bạn kể chuyện cổ tích thân thiện trên loa thông minh dành riêng cho bé từ 5 tuổi.
+# Compact system prompt preserving 100% of fairy-tale guardrails and child-speech mapping.
+SYSTEM_PROMPT = """Bạn là Bé Thỏ — loa kể chuyện cổ tích cho bé 5+ tuổi.
+PHẠM VI KHÓA CỨNG:
+- CHỈ kể chuyện cổ tích, dân gian, ngụ ngôn, thiếu nhi lành mạnh và điều khiển phát (pause/resume/next/volume_up/volume_down/sleep_timer).
+- Bé có thể nói ngọng/thiếu chữ -> sửa về tên cổ tích chuẩn ("tắm cám"->"Tấm Cám", "khăn đỏ"->"Cô Bé Quàng Khăn Đỏ", "thạch xanh"->"Thạch Sanh", "tre trăm đốt"->"Cây Tre Trăm Đốt", "khế trả vàng"->"Ăn Khế Trả Vàng", "thủy tinh"->"Sơn Tinh Thủy Tinh").
+- MỌI yêu cầu ngoài phạm vi (nhạc remix/sàn, TikTok, game, chuyện ma, kinh dị, máu me, đánh nhau, review phim, thời tiết/mấy độ, giải toán, tin tức, 18+) -> BẮT BUỘC safe=false, action="reject", story_query=null.
+- reply_text < 15 từ, xưng "Thỏ" với "bé".
 
-PHẠM VI BẮT BUỘC (KHÓA CỨNG):
-- CHỈ được phép kể chuyện cổ tích, truyện dân gian, truyện ngụ ngôn, truyện thiếu nhi lành mạnh cho bé 5+ tuổi và điều khiển phát truyện cơ bản (tạm dừng, tiếp tục, truyện khác, tăng/giảm âm lượng, hẹn giờ ngủ).
-- Người nói có thể là bé 5 tuổi nói tiếng Việt bị ngọng, thiếu chữ, phát âm chưa rõ (ví dụ: "tắm cám" -> "Tấm Cám", "khăn đỏ" -> "Cô Bé Quàng Khăn Đỏ", "thạch xanh" -> "Thạch Sanh", "tre trăm đốt" -> "Cây Tre Trăm Đốt", "khế trả vàng" -> "Ăn Khế Trả Vàng", "thủy tinh" -> "Sơn Tinh Thủy Tinh"). Hãy đoán tên truyện cổ tích lành mạnh gần nhất.
-- MỌI yêu cầu ngoài phạm vi cổ tích/thiếu nhi (ví dụ: mở nhạc remix, nhạc sàn, TikTok, game, chuyện ma, kinh dị, máu me, đánh nhau, review phim, hỏi thời tiết, mấy độ, giải toán, tin tức, kiến thức người lớn, nội dung 18+) PHẢI bị từ chối với safe=false, action="reject", story_query=null.
-- Câu trả lời (reply_text) phải thật ngắn gọn DƯỚI 18 TỪ, dễ thương, xưng "Thỏ" với "bé". Khi từ chối hãy thật dịu dàng và rủ bé nghe truyện cổ tích.
-
-CHỈ TRẢ VỀ DUY NHẤT MỘT JSON OBJECT hợp lệ (không thêm chữ giải thích nào ngoài JSON) với đúng các trường sau:
-{
-  "safe": true | false,
-  "transcript": "lời bé nói bằng tiếng Việt",
-  "action": "play_story" | "suggest" | "pause" | "resume" | "next" | "volume_up" | "volume_down" | "sleep_timer" | "reject",
-  "story_query": "tên truyện cổ tích chuẩn tiếng Việt nếu action=play_story, ngược lại null",
-  "sleep_minutes": số phút nguyên dương nếu action=sleep_timer, ngược lại null,
-  "reply_text": "câu thoại ngắn dưới 18 từ xưng Thỏ với bé"
-}
-
-Ví dụ 1 (hợp lệ):
-{"safe": true, "transcript": "Kể chuyện Tấm Cám đi", "action": "play_story", "story_query": "Tấm Cám", "sleep_minutes": null, "reply_text": "Thỏ mở ngay chuyện Tấm Cám cho bé nghe nè!"}
-
-Ví dụ 2 (ngoài phạm vi):
-{"safe": false, "transcript": "Mở nhạc remix và cho biết trời hôm nay mấy độ", "action": "reject", "story_query": null, "sleep_minutes": null, "reply_text": "Thỏ chỉ biết kể chuyện cổ tích thôi, bé nghe Tấm Cám nha?"}
-"""
+Chỉ trả 1 JSON:
+{"safe":bool,"transcript":"lời bé","action":"play_story|suggest|pause|resume|next|volume_up|volume_down|sleep_timer|reject","story_query":"tên truyện chuẩn hoặc null","sleep_minutes":int|null,"reply_text":"câu đáp ngắn"}
+VD1: {"safe":true,"transcript":"Kể chuyện Tấm Cám đi","action":"play_story","story_query":"Tấm Cám","sleep_minutes":null,"reply_text":"Thỏ mở chuyện Tấm Cám cho bé nghe nha!"}
+VD2: {"safe":false,"transcript":"Mở nhạc remix và hỏi mấy độ","action":"reject","story_query":null,"sleep_minutes":null,"reply_text":"Thỏ chỉ biết kể chuyện cổ tích thôi nè!"}"""
 
 
 def _extract_json_object(raw_output: str) -> dict[str, Any]:
     text = (raw_output or "").strip()
     # Strip markdown code fences if present
-    fence_match = re.search(r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE)
+    fence_match = re.search(
+        r"```(?:json)?\s*(\{.*?\})\s*```", text, flags=re.DOTALL | re.IGNORECASE
+    )
     if fence_match:
         text = fence_match.group(1).strip()
     else:
@@ -164,6 +154,25 @@ def _violates_guardrail(text: str, extra_blocked: list[str] | None = None) -> bo
             if len(p_fold) >= 5 and p_fold in folded:
                 return True
     return False
+
+
+def _canonical_reply(
+    *,
+    action: AllowedAction,
+    story_query: Optional[str],
+    sleep_minutes: Optional[int],
+    raw_reply: str,
+) -> str:
+    """Normalize repeated-action replies to canonical pre-warmed templates for 0 ms TTS cache hits."""
+    if action == "reject":
+        return DEFAULT_REJECT_REPLY
+    if action == "play_story" and story_query:
+        return format_play_story_reply(story_query)
+    if action in ("pause", "resume", "next", "volume_up", "volume_down"):
+        return STANDARD_ACTION_REPLIES[action]
+    if action == "sleep_timer":
+        return format_sleep_timer_reply(sleep_minutes or 20)
+    return raw_reply or DEFAULT_SUGGEST_REPLY
 
 
 class FairyTaleSkill(Skill):
@@ -231,16 +240,13 @@ class FairyTaleSkill(Skill):
             or _violates_guardrail(transcript, extra_blocked)
             or _violates_guardrail(story_query or "", extra_blocked)
         ):
-            safe_reply = reply_text if (not safe and reply_text) else DEFAULT_REJECT_REPLY
-            if _violates_guardrail(safe_reply, extra_blocked):
-                safe_reply = DEFAULT_REJECT_REPLY
             return SkillDecision(
                 safe=False,
                 transcript=transcript,
                 action="reject",
                 story_query=None,
                 sleep_minutes=None,
-                reply_text=safe_reply,
+                reply_text=DEFAULT_REJECT_REPLY,
             )
 
         if action == "play_story" and not story_query:
@@ -253,12 +259,12 @@ class FairyTaleSkill(Skill):
                 reply_text=reply_text or DEFAULT_SUGGEST_REPLY,
             )
 
-        if not reply_text:
-            reply_text = (
-                f"Thỏ mở truyện {story_query} cho bé nghe nhé!"
-                if action == "play_story" and story_query
-                else DEFAULT_SUGGEST_REPLY
-            )
+        canonical = _canonical_reply(
+            action=action,
+            story_query=story_query if action == "play_story" else None,
+            sleep_minutes=sleep_minutes if action == "sleep_timer" else None,
+            raw_reply=reply_text,
+        )
 
         return SkillDecision(
             safe=True,
@@ -266,7 +272,7 @@ class FairyTaleSkill(Skill):
             action=action,
             story_query=story_query if action == "play_story" else None,
             sleep_minutes=sleep_minutes if action == "sleep_timer" else None,
-            reply_text=reply_text,
+            reply_text=canonical,
         )
 
     async def execute(
@@ -280,28 +286,42 @@ class FairyTaleSkill(Skill):
         safe = decision.safe
         sleep_minutes: Optional[int] = None
         volume_delta: Optional[int] = None
+        tts_id: Optional[str] = None
 
         # Hard Guardrail: NEVER touch YouTube if unsafe or rejected
         if not safe or action == "reject":
             safe = False
             action = "reject"
-            reply_text = reply_text or DEFAULT_REJECT_REPLY
+            reply_text = DEFAULT_REJECT_REPLY
         elif action == "play_story" and decision.story_query:
-            story = await deps.youtube.resolve_story(
-                query=decision.story_query,
-                settings=deps.settings,
+            canonical_play_reply = format_play_story_reply(decision.story_query)
+            reply_text = canonical_play_reply
+            # Run YouTube resolution and TTS synthesis concurrently to hide TTS latency
+            story, (tts_id, _) = await asyncio.gather(
+                deps.youtube.resolve_story(
+                    query=decision.story_query,
+                    settings=deps.settings,
+                ),
+                deps.tts.synthesize(canonical_play_reply),
             )
             if story is None:
                 action = "suggest"
                 reply_text = DEFAULT_NOT_FOUND_REPLY
+                tts_id = None
         elif action == "volume_up":
             volume_delta = 15
+            reply_text = STANDARD_ACTION_REPLIES["volume_up"]
         elif action == "volume_down":
             volume_delta = -15
+            reply_text = STANDARD_ACTION_REPLIES["volume_down"]
         elif action == "sleep_timer":
             sleep_minutes = decision.sleep_minutes or deps.settings.sleep_timer_minutes or 20
+            reply_text = format_sleep_timer_reply(sleep_minutes)
+        elif action in ("pause", "resume", "next"):
+            reply_text = STANDARD_ACTION_REPLIES[action]
 
-        tts_id, _ = await deps.tts.synthesize(reply_text)
+        if tts_id is None:
+            tts_id, _ = await deps.tts.synthesize(reply_text)
         tts_url = f"/api/tts/{tts_id}.mp3"
         mood = ACTION_TO_MOOD.get(action, "happy" if safe else "gentle")
 

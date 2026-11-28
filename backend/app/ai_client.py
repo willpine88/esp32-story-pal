@@ -4,9 +4,11 @@ from __future__ import annotations
 
 import base64
 import logging
-from typing import Any
+from typing import Any, Optional
 
 import httpx
+
+from .wav_utils import trim_wav_silence
 
 logger = logging.getLogger(__name__)
 
@@ -16,7 +18,7 @@ class AIClientError(RuntimeError):
 
 
 class AIClient:
-    """Sends base64 WAV input_audio to /v1/chat/completions with fallback models."""
+    """Sends base64 WAV input_audio to /v1/chat/completions with keep-alive pooling & fallbacks."""
 
     def __init__(
         self,
@@ -26,12 +28,36 @@ class AIClient:
         primary_model: str,
         fallback_models: list[str] | None = None,
         timeout_sec: float = 30.0,
+        max_tokens: int = 140,
+        temperature: float = 0.0,
+        trim_silence: bool = True,
     ) -> None:
         self.base_url = base_url.rstrip("/")
         self.api_key = api_key
         self.primary_model = primary_model
         self.fallback_models = list(fallback_models or [])
         self.timeout_sec = timeout_sec
+        self.max_tokens = max_tokens
+        self.temperature = temperature
+        self.trim_silence = trim_silence
+        self._client: Optional[httpx.AsyncClient] = None
+
+    def _get_client(self) -> httpx.AsyncClient:
+        if self._client is None or self._client.is_closed:
+            self._client = httpx.AsyncClient(
+                timeout=self.timeout_sec,
+                limits=httpx.Limits(
+                    max_keepalive_connections=10,
+                    max_connections=20,
+                    keepalive_expiry=60.0,
+                ),
+            )
+        return self._client
+
+    async def aclose(self) -> None:
+        if self._client is not None and not self._client.is_closed:
+            await self._client.aclose()
+        self._client = None
 
     def _model_candidates(self) -> list[str]:
         seen: set[str] = set()
@@ -69,89 +95,97 @@ class AIClient:
         *,
         wav_bytes: bytes,
         system_prompt: str,
-        user_instruction: str = (
-            "Hãy nghe đoạn giọng nói tiếng Việt này của bé và chỉ trả về duy nhất JSON đúng định dạng."
-        ),
+        user_instruction: str = "Nghe giọng tiếng Việt của bé và chỉ trả về 1 JSON đúng chuẩn.",
     ) -> tuple[str, str]:
-        """Send WAV bytes directly to AI proxy and return (raw_text, model_used)."""
-        b64_audio = base64.b64encode(wav_bytes).decode("ascii")
+        """Trim silence, send WAV bytes via pooled HTTP keep-alive client, return (raw_text, model_used)."""
+        payload_wav = trim_wav_silence(wav_bytes, pad_ms=150) if self.trim_silence else wav_bytes
+        if len(payload_wav) < len(wav_bytes):
+            logger.info(
+                "Trimmed WAV silence: %d -> %d bytes (saved %.0f%%)",
+                len(wav_bytes),
+                len(payload_wav),
+                (1.0 - len(payload_wav) / max(1, len(wav_bytes))) * 100.0,
+            )
+
+        b64_audio = base64.b64encode(payload_wav).decode("ascii")
         headers = {"Content-Type": "application/json"}
         if self.api_key:
             headers["Authorization"] = f"Bearer {self.api_key}"
 
         url = f"{self.base_url}/chat/completions"
         last_error: Exception | None = None
+        client = self._get_client()
 
-        async with httpx.AsyncClient(timeout=self.timeout_sec) as client:
-            for model in self._model_candidates():
-                body: dict[str, Any] = {
-                    "model": model,
-                    "temperature": 0.2,
-                    "response_format": {"type": "json_object"},
-                    "messages": [
-                        {"role": "system", "content": system_prompt},
-                        {
-                            "role": "user",
-                            "content": [
-                                {"type": "text", "text": user_instruction},
-                                {
-                                    "type": "input_audio",
-                                    "input_audio": {
-                                        "data": b64_audio,
-                                        "format": "wav",
-                                    },
+        for model in self._model_candidates():
+            body: dict[str, Any] = {
+                "model": model,
+                "temperature": self.temperature,
+                "max_tokens": self.max_tokens,
+                "response_format": {"type": "json_object"},
+                "messages": [
+                    {"role": "system", "content": system_prompt},
+                    {
+                        "role": "user",
+                        "content": [
+                            {"type": "text", "text": user_instruction},
+                            {
+                                "type": "input_audio",
+                                "input_audio": {
+                                    "data": b64_audio,
+                                    "format": "wav",
                                 },
-                            ],
-                        },
-                    ],
-                }
+                            },
+                        ],
+                    },
+                ],
+            }
 
-                for attempt_without_rf in (False, True):
-                    req_body = dict(body)
-                    if attempt_without_rf:
-                        req_body.pop("response_format", None)
+            for attempt_without_rf in (False, True):
+                req_body = dict(body)
+                if attempt_without_rf:
+                    req_body.pop("response_format", None)
 
+                try:
+                    resp = await client.post(url, headers=headers, json=req_body)
+                except httpx.HTTPError as exc:
+                    last_error = exc
+                    logger.warning(
+                        "AI request network error on model=%s: %s",
+                        model,
+                        type(exc).__name__,
+                    )
+                    break
+
+                if resp.status_code == 200:
                     try:
-                        resp = await client.post(url, headers=headers, json=req_body)
-                    except httpx.HTTPError as exc:
+                        data = resp.json()
+                        text = self._extract_content(data)
+                        return text, model
+                    except Exception as exc:
                         last_error = exc
                         logger.warning(
-                            "AI request network error on model=%s: %s",
+                            "AI response parse error on model=%s: %s",
                             model,
                             type(exc).__name__,
                         )
                         break
 
-                    if resp.status_code == 200:
-                        try:
-                            data = resp.json()
-                            text = self._extract_content(data)
-                            return text, model
-                        except Exception as exc:
-                            last_error = exc
-                            logger.warning(
-                                "AI response parse error on model=%s: %s",
-                                model,
-                                type(exc).__name__,
-                            )
-                            break
+                # If response_format is rejected by upstream, retry once without it.
+                if (
+                    resp.status_code == 400
+                    and not attempt_without_rf
+                    and "response_format" in resp.text.lower()
+                ):
+                    continue
 
-                    # If response_format is rejected by upstream, retry once without it.
-                    if (
-                        resp.status_code == 400
-                        and not attempt_without_rf
-                        and "response_format" in resp.text.lower()
-                    ):
-                        continue
-
-                    last_error = RuntimeError(
-                        f"AI proxy HTTP {resp.status_code} on model={model}"
-                    )
-                    logger.warning(
-                        "AI proxy returned status=%d on model=%s",
-                        resp.status_code,
-                        model,
-                    )
-                    break
+                last_error = RuntimeError(
+                    f"AI proxy HTTP {resp.status_code} on model={model}"
+                )
+                logger.warning(
+                    "AI proxy returned status=%d on model=%s",
+                    resp.status_code,
+                    model,
+                )
+                break
 
         raise AIClientError(f"All AI models failed: {last_error}")
