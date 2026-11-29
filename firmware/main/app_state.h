@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define STORY_PAL_APP_VERSION "0.5.1"
+#define STORY_PAL_APP_VERSION "0.5.2"
 #define MAX_MISSION_TASKS 4
 
 typedef enum {
@@ -138,6 +138,8 @@ typedef struct {
     char notice_text[120];
     int64_t notice_until_us;
     int64_t sleep_deadline_us;
+    int64_t idle_since_us;
+    int sleep_timer_override_minutes;
     int64_t play_started_us;
     int64_t last_touch_us;
 
@@ -155,6 +157,8 @@ void app_state_get(app_state_snapshot_t *out);
 
 void app_state_set_mode(app_mode_t mode);
 app_mode_t app_state_get_mode(void);
+const char *app_mode_name(app_mode_t mode);
+void app_state_tick_sleep_timer(int64_t now_us, bool audio_active);
 
 void app_state_set_wifi(bool connected, const char *ip, int rssi);
 void app_state_set_backend(const char *host, bool ok);

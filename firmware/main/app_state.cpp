@@ -3,11 +3,15 @@
 
 #include <atomic>
 #include <string.h>
+#include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "nvs.h"
 #include "sdkconfig.h"
+#include "sleep_policy.h"
+
+static const char *TAG = "app_state";
 
 namespace {
 
@@ -167,20 +171,109 @@ void app_state_get(app_state_snapshot_t *out)
     xSemaphoreGive(s_lock);
 }
 
+const char *app_mode_name(app_mode_t mode)
+{
+    switch (mode) {
+    case APP_MODE_IDLE:         return "idle";
+    case APP_MODE_LISTENING:    return "listen";
+    case APP_MODE_THINKING:     return "think";
+    case APP_MODE_PLAYING:      return "play";
+    case APP_MODE_REJECT:       return "reject";
+    case APP_MODE_SLEEP:        return "sleep";
+    case APP_MODE_OTA:          return "ota";
+    case APP_MODE_TASK_ACTIVE:  return "task";
+    case APP_MODE_TASK_PENDING: return "pending";
+    case APP_MODE_TASK_RESULT:  return "result";
+    case APP_MODE_NO_CARROTS:   return "nocarrot";
+    case APP_MODE_PARENT_HOME:  return "parent";
+    default:                    return "other";
+    }
+}
+
 void app_state_set_mode(app_mode_t mode)
 {
     if (!s_lock) return;
+    int64_t now = esp_timer_get_time();
+    app_mode_t prev = APP_MODE_IDLE;
+    bool changed = false;
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    prev = s_state.mode;
+    changed = (prev != mode);
     s_state.mode = mode;
     if (mode == APP_MODE_PLAYING) {
-        s_state.play_started_us = esp_timer_get_time();
+        s_state.play_started_us = now;
+        s_state.idle_since_us = 0;
+        s_state.sleep_deadline_us = 0;
     } else {
         if (mode != APP_MODE_LISTENING) {
             s_state.mic_level = 0;
         }
         s_state.story_turn.switch_confirm_open = false;
+        if (mode == APP_MODE_IDLE) {
+            if (changed) {
+                /* Start fresh idle timer once device is truly idle (evaluated in tick). */
+                s_state.idle_since_us = 0;
+                s_state.sleep_deadline_us = 0;
+                s_state.last_touch_us = now;
+            }
+        } else {
+            s_state.idle_since_us = 0;
+            s_state.sleep_deadline_us = 0;
+        }
     }
     xSemaphoreGive(s_lock);
+    if (changed) {
+        ESP_LOGI(TAG, "mode: %s -> %s (t=%lldms)",
+                 app_mode_name(prev), app_mode_name(mode), (long long)(now / 1000LL));
+    }
+}
+
+void app_state_tick_sleep_timer(int64_t now_us, bool audio_active)
+{
+    if (!s_lock) return;
+    app_mode_t prev_mode = APP_MODE_IDLE;
+    int eff_min = 0;
+    sleep_timer_eval_t ev = {};
+
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    prev_mode = s_state.mode;
+    sleep_activity_t act = {};
+    act.mode = s_state.mode;
+    act.audio_active = audio_active;
+    act.active_task = s_state.active_run.active;
+    act.pending_task = s_state.pending_run.pending;
+    act.switch_confirm_open = s_state.story_turn.switch_confirm_open;
+
+    eff_min = s_state.sleep_timer_override_minutes > 0
+                  ? s_state.sleep_timer_override_minutes
+                  : s_state.cfg.sleep_timer_minutes;
+
+    ev = sleep_policy_eval_timer(&act,
+                                 now_us,
+                                 s_state.idle_since_us,
+                                 s_state.last_touch_us,
+                                 s_state.cfg.sleep_timer_minutes,
+                                 s_state.sleep_timer_override_minutes);
+
+    s_state.mode = ev.next_mode;
+    s_state.idle_since_us = ev.next_idle_since_us;
+    s_state.sleep_deadline_us = ev.next_sleep_deadline_us;
+    s_state.sleep_timer_override_minutes = ev.next_override_minutes;
+    if (ev.woke_from_sleep && ev.next_mode == APP_MODE_PLAYING) {
+        s_state.play_started_us = now_us;
+    }
+    xSemaphoreGive(s_lock);
+
+    if (ev.entered_sleep) {
+        ESP_LOGI(TAG, "idle sleep timer expired (%d min idle) -> mode: %s -> sleep (t=%lldms)",
+                 eff_min, app_mode_name(prev_mode), (long long)(now_us / 1000LL));
+    } else if (ev.woke_from_sleep) {
+        ESP_LOGW(TAG, "activity blocked sleep -> mode: sleep -> %s (audio=%d, t=%lldms)",
+                 app_mode_name(ev.next_mode), audio_active ? 1 : 0, (long long)(now_us / 1000LL));
+    } else if (ev.idle_armed && eff_min > 0) {
+        ESP_LOGI(TAG, "truly idle -> sleep timer armed for %d min (t=%lldms)",
+                 eff_min, (long long)(now_us / 1000LL));
+    }
 }
 
 app_mode_t app_state_get_mode(void)
@@ -222,6 +315,7 @@ void app_state_set_config(const device_config_t *cfg)
     int prev_rot = s_state.cfg.screen_rotation;
     s_state.cfg = *cfg;
     s_state.cfg.max_volume = clamp_int(s_state.cfg.max_volume, 10, 100);
+    s_state.cfg.sleep_timer_minutes = clamp_int(s_state.cfg.sleep_timer_minutes, 0, 180);
     s_state.cfg.vad_silence_ms = clamp_int(s_state.cfg.vad_silence_ms, 500, 5000);
     s_state.cfg.preview_free_sec = clamp_int(s_state.cfg.preview_free_sec, 5, 300);
     s_state.cfg.max_previews_per_turn = clamp_int(s_state.cfg.max_previews_per_turn, 0, 10);
@@ -355,13 +449,14 @@ void app_state_set_ota_progress(const char *ver, uint8_t pct)
 void app_state_set_sleep_timer_minutes(int minutes)
 {
     if (!s_lock) return;
+    int clamped = clamp_int(minutes, 0, 180);
     xSemaphoreTake(s_lock, portMAX_DELAY);
-    if (minutes <= 0) {
+    s_state.sleep_timer_override_minutes = clamped;
+    if (clamped <= 0) {
         s_state.sleep_deadline_us = 0;
-    } else {
-        s_state.sleep_deadline_us = esp_timer_get_time() + (int64_t)minutes * 60LL * 1000000LL;
     }
     xSemaphoreGive(s_lock);
+    ESP_LOGI(TAG, "sleep timer override set to %d min (applies only when truly idle)", clamped);
 }
 
 int64_t app_state_get_sleep_deadline_us(void)

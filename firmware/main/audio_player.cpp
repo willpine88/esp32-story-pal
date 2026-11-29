@@ -110,6 +110,7 @@ char s_fetch_url[256] = {};
 std::atomic<bool> s_stop_req{false};
 std::atomic<bool> s_paused{false};
 std::atomic<bool> s_active{false};
+std::atomic<bool> s_job_pending{false};
 std::atomic<bool> s_fetch_running{false};
 std::atomic<bool> s_track_is_story{false};
 
@@ -373,16 +374,8 @@ bool stream_one_mp3(const char *path_or_url, bool update_progress,
             app_state_get_config(&cfg_cached);
             int64_t commit_thr_ms = (int64_t)(cfg_cached.preview_free_sec > 0 ? cfg_cached.preview_free_sec : 30) * 1000LL;
             while (!s_stop_req.load()) {
-                /* Check sleep timer expiry without allocating large snapshot on stack */
-                int64_t sleep_dl = app_state_get_sleep_deadline_us();
-                if (sleep_dl > 0 && esp_timer_get_time() >= sleep_dl) {
-                    ESP_LOGI(TAG, "sleep timer expired -> entering SLEEP mode");
-                    app_state_set_sleep_timer_minutes(0);
-                    app_state_set_mode(APP_MODE_SLEEP);
-                    s_stop_req.store(true);
-                    break;
-                }
-
+                /* Sleep timer never fires mid-story or while audio is active;
+                 * it only counts once playback stops and the device is truly idle. */
                 if (s_paused.load()) {
                     env_lvl = 0.0f;
                     app_state_set_speak_level(0);
@@ -483,11 +476,20 @@ void player_task(void *)
         }
         xSemaphoreGive(s_job_lock);
 
-        if (!job.tts_url[0] && !job.story_url[0]) continue;
+        if (!job.tts_url[0] && !job.story_url[0]) {
+            s_job_pending.store(false);
+            if (app_state_get_mode() == APP_MODE_THINKING) {
+                app_state_set_mode(APP_MODE_IDLE);
+            }
+            continue;
+        }
 
         s_stop_req.store(false);
         s_paused.store(false);
+        /* Set s_active BEFORE clearing s_job_pending so audio_player_is_active()
+         * never dips false between queuing and starting playback. */
         s_active.store(true);
+        s_job_pending.store(false);
 
         /* Step 1: Play Bé Thỏ TTS reply first */
         if (job.tts_url[0] && !s_stop_req.load()) {
@@ -497,6 +499,12 @@ void player_task(void *)
             } else if (job.story_url[0]) {
                 app_state_set_play_info(job.story_id, job.story_title, false, 0);
                 app_state_set_mode(APP_MODE_PLAYING);
+            } else {
+                app_mode_t cur_m = app_state_get_mode();
+                if (cur_m == APP_MODE_IDLE || cur_m == APP_MODE_SLEEP || cur_m == APP_MODE_THINKING) {
+                    app_state_set_play_info("", "", false, 0);
+                    app_state_set_mode(APP_MODE_PLAYING);
+                }
             }
             stream_one_mp3(job.tts_url, false);
         }
@@ -507,21 +515,24 @@ void player_task(void *)
             app_state_set_play_info(job.story_id, job.story_title, false, 0);
             app_state_set_mode(APP_MODE_PLAYING);
 
-            /* Arm default sleep timer if configured and not already active */
-            device_config_t cfg_sl;
-            app_state_get_config(&cfg_sl);
-            if (app_state_get_sleep_deadline_us() == 0 && cfg_sl.sleep_timer_minutes > 0) {
-                app_state_set_sleep_timer_minutes(cfg_sl.sleep_timer_minutes);
-            }
-
             bool finished = stream_one_mp3(job.story_url, true, job.story_id, job.story_title);
-            if (finished && !s_stop_req.load()) {
-                app_state_set_play_progress(100);
-                story_turn_state_t st_end;
-                app_state_get_story_turn(&st_end);
-                if (st_end.elapsed_play_ms >= 15000LL) {
-                    mission_mgr_complete_story(job.story_id, job.story_title);
+            if (!s_stop_req.load()) {
+                if (finished) {
+                    app_state_set_play_progress(100);
+                    story_turn_state_t st_end;
+                    app_state_get_story_turn(&st_end);
+                    if (st_end.elapsed_play_ms >= 15000LL) {
+                        mission_mgr_complete_story(job.story_id, job.story_title);
+                    }
+                } else {
+                    ESP_LOGW(TAG, "story stream ended early (network/decode error)");
+                    app_state_set_notice("Mất kết nối truyện, thử lại nhé!", 2800);
                 }
+                /* Clear active flags BEFORE returning to IDLE so the idle sleep timer
+                 * starts cleanly from the exact moment playback stops. */
+                s_track_is_story.store(false);
+                s_paused.store(false);
+                s_active.store(false);
                 if (app_state_get_mode() == APP_MODE_PLAYING) {
                     app_state_set_mode(APP_MODE_IDLE);
                 }
@@ -534,6 +545,9 @@ void player_task(void *)
                     vTaskDelay(pdMS_TO_TICKS(100));
                 }
             }
+            s_track_is_story.store(false);
+            s_paused.store(false);
+            s_active.store(false);
             app_mode_t cur_m = app_state_get_mode();
             if (cur_m != APP_MODE_SLEEP && cur_m != APP_MODE_OTA &&
                 cur_m != APP_MODE_NO_CARROTS && cur_m != APP_MODE_TASK_ACTIVE &&
@@ -572,6 +586,7 @@ void audio_player_play_sequence(const char *tts_url,
                                 bool is_reject_reply)
 {
     audio_player_stop_sync();
+    app_state_touch_activity();
 
     xSemaphoreTake(s_job_lock, portMAX_DELAY);
     memset(&s_job, 0, sizeof(s_job));
@@ -581,6 +596,7 @@ void audio_player_play_sequence(const char *tts_url,
     if (story_title) utf8_copy(s_job.story_title, sizeof(s_job.story_title), story_title);
     s_job.is_reject = is_reject_reply;
     s_job.pending = true;
+    s_job_pending.store(true);
     xSemaphoreGive(s_job_lock);
 
     if (s_player_task) xTaskNotifyGive(s_player_task);
@@ -588,6 +604,12 @@ void audio_player_play_sequence(const char *tts_url,
 
 void audio_player_stop_sync(void)
 {
+    if (s_job_lock) {
+        xSemaphoreTake(s_job_lock, portMAX_DELAY);
+        s_job.pending = false;
+        xSemaphoreGive(s_job_lock);
+    }
+    s_job_pending.store(false);
     s_stop_req.store(true);
     s_paused.store(false);
     int waited_ms = 0;
@@ -601,6 +623,7 @@ void audio_player_stop_sync(void)
 void audio_player_pause(void)
 {
     if (!s_active.load()) return;
+    app_state_touch_activity();
     s_paused.store(true);
     app_state_set_play_paused(true);
 }
@@ -608,6 +631,7 @@ void audio_player_pause(void)
 void audio_player_resume(void)
 {
     if (!s_active.load()) return;
+    app_state_touch_activity();
     s_paused.store(false);
     app_state_set_play_paused(false);
 }
@@ -620,6 +644,7 @@ void audio_player_toggle_pause(void)
 
 void audio_player_adjust_volume(int delta)
 {
+    app_state_touch_activity();
     int cur = app_state_get_volume();
     app_state_set_volume(cur + delta);
     int updated = app_state_get_volume();
@@ -630,5 +655,5 @@ void audio_player_adjust_volume(int delta)
 
 bool audio_player_is_active(void)
 {
-    return s_active.load();
+    return s_active.load() || s_job_pending.load();
 }

@@ -210,7 +210,8 @@ void ota_task(void *)
 
         bool should_check = manual;
         app_mode_t cur_mode = app_state_get_mode();
-        bool is_resting = (cur_mode == APP_MODE_IDLE || cur_mode == APP_MODE_SLEEP);
+        bool is_resting = (cur_mode == APP_MODE_IDLE || cur_mode == APP_MODE_SLEEP) &&
+                          !audio_player_is_active();
         if (!should_check && is_resting) {
             idle_ticks_sec += 5;
             if ((!first_auto_done && idle_ticks_sec >= 25) || idle_ticks_sec >= 120) {
@@ -222,7 +223,8 @@ void ota_task(void *)
 
         if (!should_check) continue;
         cur_mode = app_state_get_mode();
-        if (!manual && cur_mode != APP_MODE_IDLE && cur_mode != APP_MODE_SLEEP) continue;
+        if (!manual && ((cur_mode != APP_MODE_IDLE && cur_mode != APP_MODE_SLEEP) ||
+                        audio_player_is_active())) continue;
 
         ota_latest_info_t info = {};
         if (!net_client_fetch_ota_latest(&info)) {
