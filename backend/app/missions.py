@@ -335,6 +335,7 @@ class MissionService:
             onboarding_days=settings.onboarding_days,
             streak_bonus_days=settings.streak_bonus_days,
             streak_bonus_carrots=settings.streak_bonus_carrots,
+            parent_confirm_hold_ms=settings.parent_confirm_hold_ms,
         )
 
     @staticmethod

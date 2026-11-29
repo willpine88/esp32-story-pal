@@ -33,6 +33,7 @@
   const onboardingStartCarrotsInput = document.getElementById("onboarding-start-carrots");
   const streakBonusDaysInput = document.getElementById("streak-bonus-days");
   const streakBonusCarrotsInput = document.getElementById("streak-bonus-carrots");
+  const parentConfirmHoldMsInput = document.getElementById("parent-confirm-hold-ms");
 
   const maxVolInput = document.getElementById("max-volume");
   const maxVolVal = document.getElementById("max-volume-val");
@@ -634,6 +635,7 @@
     onboardingStartCarrotsInput.value = String(settings.onboarding_start_carrots ?? 5);
     streakBonusDaysInput.value = String(settings.streak_bonus_days ?? 3);
     streakBonusCarrotsInput.value = String(settings.streak_bonus_carrots ?? 1);
+    parentConfirmHoldMsInput.value = String(settings.parent_confirm_hold_ms ?? 1500);
 
     maxVolInput.value = String(settings.max_volume);
     maxVolVal.textContent = String(settings.max_volume);
@@ -878,6 +880,7 @@
       onboarding_start_carrots: Number(onboardingStartCarrotsInput.value),
       streak_bonus_days: Number(streakBonusDaysInput.value),
       streak_bonus_carrots: Number(streakBonusCarrotsInput.value),
+      parent_confirm_hold_ms: Number(parentConfirmHoldMsInput.value),
       max_volume: Number(maxVolInput.value),
       sleep_timer_minutes: Number(sleepTimerInput.value),
       vad_silence_ms: Number(vadSilenceInput.value),

@@ -1,8 +1,11 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Round 360x360 LVGL 9 UI: Bé Thỏ Pixel Art, Time-of-Day Scenes & Nhiệm Vụ Của Bé Thỏ (v0.4.0). */
+ * Round 360x360 LVGL 9 UI: Bé Thỏ Pixel Art, Time-of-Day Scenes & Nhiệm Vụ Của Bé Thỏ (v0.4.1).
+ * Parent screen opens via horizontal swipe left from Home/Idle (swipe right to return),
+ * with discoverable page dots and configurable press-and-hold filling ring on sensitive actions. */
 #include "ui.h"
 
 #include <stdio.h>
+#include <stdlib.h>
 #include <string.h>
 #include "app_state.h"
 #include "assets/bunny_sprites.h"
@@ -29,7 +32,9 @@ constexpr int kScreen = 360;
 constexpr int kBrightNormal = 88;
 constexpr int kBrightDimPlay = 20;
 constexpr int64_t kAutoDimAfterUs = 25LL * 1000000LL;
-constexpr int64_t kParentHoldUs = 3LL * 1000000LL;
+constexpr int kSwipeMinDx = 54;
+constexpr int kSwipeSuppressDx = 28;
+constexpr int64_t kSwipeSuppressUs = 380000LL;
 
 constexpr int kBunnyScaleLarge = 4;  /* 36 * 4 = 144x144 */
 constexpr int kBunnyScalePlay = 3;   /* 36 * 3 = 108x108 */
@@ -76,6 +81,7 @@ lv_obj_t *s_view_task_active = nullptr;
 lv_obj_t *s_view_task_pending = nullptr;
 lv_obj_t *s_view_task_result = nullptr;
 lv_obj_t *s_view_no_carrots = nullptr;
+lv_obj_t *s_view_parent = nullptr;
 
 /* Dynamic bunny image widgets */
 lv_obj_t *s_img_idle = nullptr;
@@ -100,7 +106,7 @@ lv_obj_t *s_sleep_sub = nullptr;
 lv_obj_t *s_sleep_wallet_carrots = nullptr;
 lv_obj_t *s_sleep_wallet_stars = nullptr;
 
-/* Existing playback / listen / think / reject / OTA labels */
+/* Playback / listen / think / reject / OTA labels */
 lv_obj_t *s_listen_pulse = nullptr;
 lv_obj_t *s_think_lbl = nullptr;
 lv_obj_t *s_play_title = nullptr;
@@ -131,17 +137,16 @@ lv_obj_t *s_nc_suggest = nullptr;
 lv_obj_t *s_switch_modal = nullptr;
 lv_obj_t *s_switch_wallet_lbl = nullptr;
 
-/* Hidden parent menu overlay (3 tabs: Nhiệm vụ, Ví, Hệ thống) */
-lv_obj_t *s_parent_zone = nullptr;
-lv_obj_t *s_parent_modal = nullptr;
+/* Full-screen Parent screen widgets (3 tabs: Việc, Ví, Máy) */
 lv_obj_t *s_parent_hdr = nullptr;
+lv_obj_t *s_parent_hold_hint = nullptr;
 lv_obj_t *s_ptab_missions = nullptr;
 lv_obj_t *s_ptab_wallet = nullptr;
 lv_obj_t *s_ptab_system = nullptr;
 lv_obj_t *s_pbtn_tab[3] = {};
 int s_parent_active_tab = 0;
+app_mode_t s_parent_return_mode = APP_MODE_IDLE;
 
-/* Parent tab 0 (Missions): approve sub-panel, active sub-panel, launch grid */
 lv_obj_t *s_p_approve_box = nullptr;
 lv_obj_t *s_p_approve_lbl = nullptr;
 lv_obj_t *s_p_approve_good_lbl = nullptr;
@@ -152,12 +157,27 @@ lv_obj_t *s_p_launch_btns[MAX_MISSION_TASKS] = {};
 lv_obj_t *s_p_launch_lbls[MAX_MISSION_TASKS] = {};
 char s_p_launch_ids[MAX_MISSION_TASKS][24] = {};
 
-/* Parent tab 1 (Wallet) & tab 2 (System) */
 lv_obj_t *s_p_wallet_info = nullptr;
 lv_obj_t *s_parent_info = nullptr;
 
-bool s_parent_pressing = false;
-int64_t s_parent_press_us = 0;
+/* Horizontal swipe gesture tracker */
+bool s_touch_down = false;
+bool s_swipe_handled = false;
+int32_t s_touch_start_x = 0;
+int32_t s_touch_start_y = 0;
+int64_t s_swipe_suppress_until_us = 0;
+
+/* Sensitive Parent action press-and-hold (configurable, default 1.5s) */
+enum HoldAction {
+    HOLD_NONE = 0,
+    HOLD_APPROVE_GOOD,
+    HOLD_APPROVE_BAD,
+    HOLD_WALLET_PLUS,
+    HOLD_WALLET_MINUS,
+};
+HoldAction s_hold_action = HOLD_NONE;
+int64_t s_hold_start_us = 0;
+bool s_hold_fired = false;
 
 app_mode_t s_last_mode = (app_mode_t)-1;
 day_slot_t s_last_sleep_slot = (day_slot_t)-1;
@@ -173,6 +193,11 @@ int s_last_brightness = -1;
 int s_anim_tick = 0;
 int s_last_sprite_frame = -1;
 int s_last_bunny_state = -1;
+
+bool is_swipe_suppressed(void)
+{
+    return esp_timer_get_time() < s_swipe_suppress_until_us;
+}
 
 bool expand_indexed_bitmap(const uint8_t *src_px, int src_size, int scale, lv_image_dsc_t *dst)
 {
@@ -322,6 +347,29 @@ lv_obj_t *create_pill_btn(lv_obj_t *parent, int w, int h, lv_color_t bg, const c
     return btn;
 }
 
+/* Discoverable 2-page indicator dots at the bottom edge (page 0 = Home, page 1 = Parent) */
+void build_page_dots(lv_obj_t *parent, int active_idx, int bottom_pad)
+{
+    lv_obj_t *bar = lv_obj_create(parent);
+    lv_obj_remove_style_all(bar);
+    lv_obj_set_size(bar, 36, 10);
+    lv_obj_align(bar, LV_ALIGN_BOTTOM_MID, 0, -bottom_pad);
+    lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
+
+    for (int i = 0; i < 2; i++) {
+        lv_obj_t *dot = lv_obj_create(bar);
+        lv_obj_remove_style_all(dot);
+        bool active = (i == active_idx);
+        lv_obj_set_size(dot, active ? 16 : 7, 7);
+        lv_obj_set_style_radius(dot, 4, 0);
+        lv_obj_set_style_bg_color(dot, active ? C_PEACH : C_MUTED, 0);
+        lv_obj_set_style_bg_opa(dot, active ? LV_OPA_COVER : LV_OPA_50, 0);
+        lv_obj_align(dot, i == 0 ? LV_ALIGN_LEFT_MID : LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_clear_flag(dot, LV_OBJ_FLAG_CLICKABLE);
+    }
+}
+
 lv_obj_t *build_wallet_pill(lv_obj_t *parent, int top_y, lv_obj_t **carrots_lbl, lv_obj_t **stars_lbl)
 {
     lv_obj_t *pill = lv_obj_create(parent);
@@ -375,10 +423,82 @@ bunny_state_t task_icon_to_bunny(task_icon_t ic)
     }
 }
 
+void cancel_parent_hold(void)
+{
+    s_hold_action = HOLD_NONE;
+    s_hold_fired = false;
+    if (s_ring_arc) {
+        lv_obj_set_style_arc_width(s_ring_arc, 8, LV_PART_INDICATOR);
+    }
+}
+
+void execute_hold_action(HoldAction act)
+{
+    switch (act) {
+    case HOLD_APPROVE_GOOD:
+        mission_mgr_approve_pending("good");
+        break;
+    case HOLD_APPROVE_BAD:
+        mission_mgr_approve_pending("bad");
+        break;
+    case HOLD_WALLET_PLUS:
+        mission_mgr_adjust_wallet(1);
+        mission_mgr_play_chime(MISSION_CHIME_BELL);
+        break;
+    case HOLD_WALLET_MINUS:
+        mission_mgr_adjust_wallet(-1);
+        mission_mgr_play_chime(MISSION_CHIME_BELL);
+        break;
+    default:
+        break;
+    }
+}
+
+void select_parent_tab(int tab)
+{
+    cancel_parent_hold();
+    s_parent_active_tab = tab;
+    lv_obj_t *tabs[3] = {s_ptab_missions, s_ptab_wallet, s_ptab_system};
+    for (int i = 0; i < 3; i++) {
+        if (i == tab) {
+            lv_obj_clear_flag(tabs[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_bg_color(s_pbtn_tab[i], C_PEACH, 0);
+            lv_obj_set_style_text_color(lv_obj_get_child(s_pbtn_tab[i], 0), C_BG, 0);
+        } else {
+            lv_obj_add_flag(tabs[i], LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_bg_color(s_pbtn_tab[i], C_CARD_SOFT, 0);
+            lv_obj_set_style_text_color(lv_obj_get_child(s_pbtn_tab[i], 0), C_CREAM, 0);
+        }
+    }
+    static const char *kHeaders[3] = {"Phụ Huynh • Nhiệm Vụ", "Phụ Huynh • Ví Cà Rốt", "Phụ Huynh • Hệ Thống"};
+    lv_label_set_text(s_parent_hdr, kHeaders[tab]);
+}
+
+void open_parent_screen(app_mode_t from_mode)
+{
+    if (from_mode == APP_MODE_TASK_ACTIVE || from_mode == APP_MODE_TASK_PENDING ||
+        from_mode == APP_MODE_SLEEP || from_mode == APP_MODE_NO_CARROTS) {
+        s_parent_return_mode = from_mode;
+    } else {
+        s_parent_return_mode = APP_MODE_IDLE;
+    }
+    select_parent_tab(0);
+    app_state_set_mode(APP_MODE_PARENT_HOME);
+}
+
+void close_parent_screen(void)
+{
+    cancel_parent_hold();
+    app_mode_t target = s_parent_return_mode;
+    if (target == APP_MODE_PARENT_HOME) target = APP_MODE_IDLE;
+    app_state_set_mode(target);
+}
+
 /* ---- Event handlers ---- */
 
 void on_tap_to_talk(lv_event_t *)
 {
+    if (is_swipe_suppressed()) return;
     wake_brightness();
     voice_vad_trigger();
 }
@@ -409,18 +529,21 @@ void on_vol_up(lv_event_t *)
 
 void on_wake_from_sleep(lv_event_t *)
 {
+    if (is_swipe_suppressed()) return;
     wake_brightness();
     app_state_set_mode(APP_MODE_IDLE);
 }
 
 void on_return_idle(lv_event_t *)
 {
+    if (is_swipe_suppressed()) return;
     wake_brightness();
     app_state_set_mode(APP_MODE_IDLE);
 }
 
 void on_task_done_clicked(lv_event_t *)
 {
+    if (is_swipe_suppressed()) return;
     wake_brightness();
     mission_mgr_finish_active_task();
 }
@@ -437,117 +560,94 @@ void on_switch_no(lv_event_t *)
     mission_mgr_confirm_switch_no();
 }
 
-void on_parent_zone_event(lv_event_t *e)
-{
-    lv_event_code_t code = lv_event_get_code(e);
-    if (code == LV_EVENT_PRESSED) {
-        wake_brightness();
-        s_parent_pressing = true;
-        s_parent_press_us = esp_timer_get_time();
-    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
-        s_parent_pressing = false;
-    }
-}
-
-void refresh_parent_modal_content(const app_state_snapshot_t &snap);
-
-void select_parent_tab(int tab)
-{
-    s_parent_active_tab = tab;
-    lv_obj_t *tabs[3] = {s_ptab_missions, s_ptab_wallet, s_ptab_system};
-    for (int i = 0; i < 3; i++) {
-        if (i == tab) {
-            lv_obj_clear_flag(tabs[i], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_set_style_bg_color(s_pbtn_tab[i], C_PEACH, 0);
-            lv_obj_set_style_text_color(lv_obj_get_child(s_pbtn_tab[i], 0), C_BG, 0);
-        } else {
-            lv_obj_add_flag(tabs[i], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_set_style_bg_color(s_pbtn_tab[i], C_CARD_SOFT, 0);
-            lv_obj_set_style_text_color(lv_obj_get_child(s_pbtn_tab[i], 0), C_CREAM, 0);
-        }
-    }
-    static const char *kHeaders[3] = {"Phụ Huynh • Nhiệm Vụ", "Phụ Huynh • Ví Cà Rốt", "Phụ Huynh • Hệ Thống"};
-    lv_label_set_text(s_parent_hdr, kHeaders[tab]);
-}
-
 void on_parent_tab_click(lv_event_t *e)
 {
+    if (is_swipe_suppressed()) return;
     wake_brightness();
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
     select_parent_tab(idx);
 }
 
-void on_parent_close(lv_event_t *)
-{
-    wake_brightness();
-    lv_obj_add_flag(s_parent_modal, LV_OBJ_FLAG_HIDDEN);
-}
-
 void on_parent_check_ota(lv_event_t *)
 {
+    if (is_swipe_suppressed()) return;
     wake_brightness();
-    lv_obj_add_flag(s_parent_modal, LV_OBJ_FLAG_HIDDEN);
+    close_parent_screen();
     app_state_set_notice("Đang kiểm tra bản cập nhật...", 2500);
     ota_updater_check_now();
 }
 
-void on_parent_approve_good(lv_event_t *)
+/* Unified press-and-hold guard for sensitive parent actions (Tốt / Chưa tốt / +1 / -1) */
+void on_sensitive_parent_btn(lv_event_t *e)
 {
-    wake_brightness();
-    lv_obj_add_flag(s_parent_modal, LV_OBJ_FLAG_HIDDEN);
-    mission_mgr_approve_pending("good");
-}
+    lv_event_code_t code = lv_event_get_code(e);
+    HoldAction act = (HoldAction)(intptr_t)lv_event_get_user_data(e);
+    device_config_t cfg;
+    app_state_get_config(&cfg);
+    int hold_ms = cfg.parent_confirm_hold_ms;
 
-void on_parent_approve_bad(lv_event_t *)
-{
-    wake_brightness();
-    lv_obj_add_flag(s_parent_modal, LV_OBJ_FLAG_HIDDEN);
-    mission_mgr_approve_pending("bad");
+    if (code == LV_EVENT_PRESSED) {
+        wake_brightness();
+        if (hold_ms <= 0) {
+            /* Press-and-hold disabled on Parent Web UI: fire immediately on click instead */
+            return;
+        }
+        s_hold_action = act;
+        s_hold_start_us = esp_timer_get_time();
+        s_hold_fired = false;
+    } else if (code == LV_EVENT_CLICKED) {
+        if (is_swipe_suppressed()) return;
+        if (hold_ms <= 0) {
+            wake_brightness();
+            execute_hold_action(act);
+        }
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if (s_hold_action == act) {
+            int64_t held_ms = (esp_timer_get_time() - s_hold_start_us) / 1000LL;
+            bool fired = s_hold_fired;
+            cancel_parent_hold();
+            if (!fired && !is_swipe_suppressed() && hold_ms > 0 && held_ms >= 30 && held_ms < hold_ms) {
+                char msg[64];
+                snprintf(msg, sizeof(msg), "Giữ %.1fs để xác nhận!", (float)hold_ms / 1000.0f);
+                app_state_set_notice(msg, 1800);
+            }
+        }
+    }
 }
 
 void on_parent_approve_cancel(lv_event_t *)
 {
+    if (is_swipe_suppressed()) return;
     wake_brightness();
-    lv_obj_add_flag(s_parent_modal, LV_OBJ_FLAG_HIDDEN);
     mission_mgr_approve_pending("cancel");
+    app_state_set_mode(APP_MODE_IDLE);
 }
 
 void on_parent_finish_active(lv_event_t *)
 {
+    if (is_swipe_suppressed()) return;
     wake_brightness();
     mission_mgr_finish_active_task();
 }
 
 void on_parent_cancel_active(lv_event_t *)
 {
+    if (is_swipe_suppressed()) return;
     wake_brightness();
-    lv_obj_add_flag(s_parent_modal, LV_OBJ_FLAG_HIDDEN);
     mission_mgr_cancel_active_task();
 }
 
 void on_parent_start_task(lv_event_t *e)
 {
+    if (is_swipe_suppressed()) return;
     wake_brightness();
     int idx = (int)(intptr_t)lv_event_get_user_data(e);
     if (idx >= 0 && idx < MAX_MISSION_TASKS && s_p_launch_ids[idx][0]) {
-        lv_obj_add_flag(s_parent_modal, LV_OBJ_FLAG_HIDDEN);
         mission_mgr_start_task(s_p_launch_ids[idx]);
     }
 }
 
-void on_parent_wallet_plus(lv_event_t *)
-{
-    wake_brightness();
-    mission_mgr_adjust_wallet(1);
-}
-
-void on_parent_wallet_minus(lv_event_t *)
-{
-    wake_brightness();
-    mission_mgr_adjust_wallet(-1);
-}
-
-void refresh_parent_modal_content(const app_state_snapshot_t &snap)
+void refresh_parent_screen_content(const app_state_snapshot_t &snap)
 {
     /* Tab 0: Missions / Approval */
     if (snap.pending_run.pending) {
@@ -588,8 +688,7 @@ void refresh_parent_modal_content(const app_state_snapshot_t &snap)
     /* Tab 1: Wallet */
     char wbuf[192];
     snprintf(wbuf, sizeof(wbuf),
-             "Cà rốt: %d củ\n"
-             "Ngôi sao: %d / %d\n"
+             "Cà rốt: %d củ  •  Sao: %d/%d\n"
              "Lượt nghe hôm nay: %d / %d\n"
              "Chế độ: %s",
              snap.wallet.carrots,
@@ -597,7 +696,7 @@ void refresh_parent_modal_content(const app_state_snapshot_t &snap)
              snap.wallet.stars_per_carrot > 0 ? snap.wallet.stars_per_carrot : 5,
              snap.wallet.turns_used_today,
              snap.wallet.daily_listening_cap > 0 ? snap.wallet.daily_listening_cap : 6,
-             snap.wallet.onboarding_active ? "Tuần làm quen" : "Thường");
+             snap.wallet.onboarding_active ? "Tuần làm quen (không trừ)" : "Thường");
     lv_label_set_text(s_p_wallet_info, wbuf);
 
     /* Tab 2: System Info */
@@ -626,14 +725,23 @@ void refresh_parent_modal_content(const app_state_snapshot_t &snap)
              snap.cfg.max_volume,
              snap.backend_ok ? "Sẵn sàng" : "Chưa kết nối");
     lv_label_set_text(s_parent_info, sbuf);
-}
 
-void open_parent_modal(const app_state_snapshot_t &snap)
-{
-    refresh_parent_modal_content(snap);
-    select_parent_tab(0);
-    lv_obj_clear_flag(s_parent_modal, LV_OBJ_FLAG_HIDDEN);
-    lv_obj_move_foreground(s_parent_modal);
+    /* Hold instruction subtitle */
+    if (s_hold_action == HOLD_NONE) {
+        if (s_parent_active_tab == 1 || (s_parent_active_tab == 0 && snap.pending_run.pending)) {
+            if (snap.cfg.parent_confirm_hold_ms > 0) {
+                char hbuf[64];
+                snprintf(hbuf, sizeof(hbuf), "Giữ %.1fs để xác nhận • Quẹt phải quay lại",
+                         (float)snap.cfg.parent_confirm_hold_ms / 1000.0f);
+                lv_label_set_text(s_parent_hold_hint, hbuf);
+            } else {
+                lv_label_set_text(s_parent_hold_hint, "Chạm để xác nhận • Quẹt phải quay lại");
+            }
+        } else {
+            lv_label_set_text(s_parent_hold_hint, "Quẹt phải để quay về Bé Thỏ");
+        }
+        lv_obj_set_style_text_color(s_parent_hold_hint, C_MUTED, 0);
+    }
 }
 
 void show_only_view(lv_obj_t *active)
@@ -641,7 +749,7 @@ void show_only_view(lv_obj_t *active)
     lv_obj_t *views[] = {
         s_view_idle, s_view_listen, s_view_think, s_view_play, s_view_reject,
         s_view_sleep, s_view_ota, s_view_task_active, s_view_task_pending,
-        s_view_task_result, s_view_no_carrots,
+        s_view_task_result, s_view_no_carrots, s_view_parent,
     };
     for (lv_obj_t *v : views) {
         if (v == active) lv_obj_clear_flag(v, LV_OBJ_FLAG_HIDDEN);
@@ -658,7 +766,7 @@ void build_idle_view(lv_obj_t *scr)
     lv_obj_add_event_cb(s_view_idle, on_tap_to_talk, LV_EVENT_CLICKED, nullptr);
 
     build_wallet_pill(s_view_idle, 28, &s_idle_wallet_carrots, &s_idle_wallet_stars);
-    s_img_idle = create_bunny_image(s_view_idle, &s_bunny_large[BUNNY_STATE_IDLE][0], -48);
+    s_img_idle = create_bunny_image(s_view_idle, &s_bunny_large[BUNNY_STATE_IDLE][0], -50);
 
     s_idle_title = lv_label_create(s_view_idle);
     lv_label_set_text(s_idle_title, "Bé Thỏ Kể Chuyện");
@@ -667,7 +775,7 @@ void build_idle_view(lv_obj_t *scr)
     lv_obj_set_style_text_align(s_idle_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_idle_title, &f20, 0);
     lv_obj_set_style_text_color(s_idle_title, C_CREAM, 0);
-    lv_obj_align(s_idle_title, LV_ALIGN_CENTER, 0, 20);
+    lv_obj_align(s_idle_title, LV_ALIGN_CENTER, 0, 18);
 
     s_idle_sub = lv_label_create(s_view_idle);
     lv_label_set_text(s_idle_sub, "Chạm vào Bé Thỏ để nghe truyện nhé");
@@ -676,12 +784,15 @@ void build_idle_view(lv_obj_t *scr)
     lv_obj_set_style_text_align(s_idle_sub, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_idle_sub, &f16, 0);
     lv_obj_set_style_text_color(s_idle_sub, C_MUTED, 0);
-    lv_obj_align(s_idle_sub, LV_ALIGN_CENTER, 0, 52);
+    lv_obj_align(s_idle_sub, LV_ALIGN_CENTER, 0, 48);
 
     lv_obj_t *mic_btn = create_circle_btn(
-        s_view_idle, 66, C_PEACH, LV_SYMBOL_AUDIO, C_BG, &lv_font_montserrat_28);
-    lv_obj_align(mic_btn, LV_ALIGN_BOTTOM_MID, 0, -20);
+        s_view_idle, 62, C_PEACH, LV_SYMBOL_AUDIO, C_BG, &lv_font_montserrat_28);
+    lv_obj_align(mic_btn, LV_ALIGN_BOTTOM_MID, 0, -28);
     lv_obj_add_event_cb(mic_btn, on_tap_to_talk, LV_EVENT_CLICKED, nullptr);
+
+    /* Discoverable page dots (Home = dot 0 active, Parent = dot 1) */
+    build_page_dots(s_view_idle, 0, 12);
 }
 
 void build_listen_view(lv_obj_t *scr)
@@ -849,7 +960,7 @@ void build_sleep_view(lv_obj_t *scr)
     lv_obj_set_style_text_align(s_sleep_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_sleep_title, &f20, 0);
     lv_obj_set_style_text_color(s_sleep_title, C_CREAM, 0);
-    lv_obj_align(s_sleep_title, LV_ALIGN_CENTER, 0, 52);
+    lv_obj_align(s_sleep_title, LV_ALIGN_CENTER, 0, 50);
 
     s_sleep_sub = lv_label_create(s_view_sleep);
     lv_label_set_text(s_sleep_sub, neutral->sleep_subtitle);
@@ -858,7 +969,9 @@ void build_sleep_view(lv_obj_t *scr)
     lv_obj_set_style_text_align(s_sleep_sub, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_sleep_sub, &f16, 0);
     lv_obj_set_style_text_color(s_sleep_sub, C_MUTED, 0);
-    lv_obj_align(s_sleep_sub, LV_ALIGN_CENTER, 0, 90);
+    lv_obj_align(s_sleep_sub, LV_ALIGN_CENTER, 0, 86);
+
+    build_page_dots(s_view_sleep, 0, 12);
 }
 
 void build_ota_view(lv_obj_t *scr)
@@ -929,25 +1042,27 @@ void build_task_pending_view(lv_obj_t *scr)
     lv_obj_set_style_text_align(hdr, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(hdr, &f20, 0);
     lv_obj_set_style_text_color(hdr, C_GOLD, 0);
-    lv_obj_align(hdr, LV_ALIGN_CENTER, 0, 22);
+    lv_obj_align(hdr, LV_ALIGN_CENTER, 0, 20);
 
     s_pend_task_lbl = lv_label_create(s_view_task_pending);
     lv_label_set_text(s_pend_task_lbl, "Ăn cơm");
     lv_obj_set_style_text_font(s_pend_task_lbl, &f16, 0);
     lv_obj_set_style_text_color(s_pend_task_lbl, C_CREAM, 0);
-    lv_obj_align(s_pend_task_lbl, LV_ALIGN_CENTER, 0, 56);
+    lv_obj_align(s_pend_task_lbl, LV_ALIGN_CENTER, 0, 52);
 
     lv_obj_t *hint = lv_label_create(s_view_task_pending);
-    lv_label_set_text(hint, "Giữ cạnh trên 3s hoặc duyệt web");
+    lv_label_set_text(hint, "Quẹt trái để duyệt hoặc duyệt web");
     lv_obj_set_width(hint, 240);
     lv_obj_set_style_text_align(hint, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(hint, &f16, 0);
     lv_obj_set_style_text_color(hint, C_MUTED, 0);
-    lv_obj_align(hint, LV_ALIGN_CENTER, 0, 82);
+    lv_obj_align(hint, LV_ALIGN_CENTER, 0, 78);
 
-    lv_obj_t *home_btn = create_pill_btn(s_view_task_pending, 148, 38, C_CARD_SOFT, "Về màn chính", C_CREAM);
-    lv_obj_align(home_btn, LV_ALIGN_BOTTOM_MID, 0, -24);
+    lv_obj_t *home_btn = create_pill_btn(s_view_task_pending, 148, 36, C_CARD_SOFT, "Về màn chính", C_CREAM);
+    lv_obj_align(home_btn, LV_ALIGN_BOTTOM_MID, 0, -28);
     lv_obj_add_event_cb(home_btn, on_return_idle, LV_EVENT_CLICKED, nullptr);
+
+    build_page_dots(s_view_task_pending, 0, 12);
 }
 
 void build_task_result_view(lv_obj_t *scr)
@@ -1010,7 +1125,7 @@ void build_no_carrots_view(lv_obj_t *scr)
     lv_obj_set_style_text_align(s_nc_title, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_nc_title, &f20, 0);
     lv_obj_set_style_text_color(s_nc_title, C_CORAL, 0);
-    lv_obj_align(s_nc_title, LV_ALIGN_CENTER, 0, 18);
+    lv_obj_align(s_nc_title, LV_ALIGN_CENTER, 0, 16);
 
     s_nc_sub = lv_label_create(s_view_no_carrots);
     lv_label_set_text(s_nc_sub, "Làm nhiệm vụ để có thêm nhé");
@@ -1019,7 +1134,7 @@ void build_no_carrots_view(lv_obj_t *scr)
     lv_obj_set_style_text_align(s_nc_sub, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_nc_sub, &f16, 0);
     lv_obj_set_style_text_color(s_nc_sub, C_CREAM, 0);
-    lv_obj_align(s_nc_sub, LV_ALIGN_CENTER, 0, 48);
+    lv_obj_align(s_nc_sub, LV_ALIGN_CENTER, 0, 46);
 
     lv_obj_t *sug_pill = lv_obj_create(s_view_no_carrots);
     lv_obj_set_size(sug_pill, 224, 32);
@@ -1028,7 +1143,7 @@ void build_no_carrots_view(lv_obj_t *scr)
     lv_obj_set_style_border_width(sug_pill, 1, 0);
     lv_obj_set_style_border_color(sug_pill, C_PEACH, 0);
     lv_obj_set_style_pad_all(sug_pill, 4, 0);
-    lv_obj_align(sug_pill, LV_ALIGN_CENTER, 0, 84);
+    lv_obj_align(sug_pill, LV_ALIGN_CENTER, 0, 82);
     lv_obj_clear_flag(sug_pill, LV_OBJ_FLAG_SCROLLABLE);
 
     s_nc_suggest = lv_label_create(sug_pill);
@@ -1037,9 +1152,11 @@ void build_no_carrots_view(lv_obj_t *scr)
     lv_obj_set_style_text_color(s_nc_suggest, C_GOLD, 0);
     lv_obj_center(s_nc_suggest);
 
-    lv_obj_t *home_btn = create_pill_btn(s_view_no_carrots, 136, 38, C_PEACH, "Về màn chính", C_BG);
-    lv_obj_align(home_btn, LV_ALIGN_BOTTOM_MID, 0, -24);
+    lv_obj_t *home_btn = create_pill_btn(s_view_no_carrots, 136, 36, C_PEACH, "Về màn chính", C_BG);
+    lv_obj_align(home_btn, LV_ALIGN_BOTTOM_MID, 0, -28);
     lv_obj_add_event_cb(home_btn, on_return_idle, LV_EVENT_CLICKED, nullptr);
+
+    build_page_dots(s_view_no_carrots, 0, 12);
 }
 
 void build_switch_confirm_modal(lv_obj_t *scr)
@@ -1086,167 +1203,158 @@ void build_switch_confirm_modal(lv_obj_t *scr)
     lv_obj_add_event_cb(btn_no, on_switch_no, LV_EVENT_CLICKED, nullptr);
 }
 
-void build_parent_overlay(lv_obj_t *scr)
+/* Full-screen Parent View (reached by swiping left from Home/Idle, swipe right to go back) */
+void build_parent_view(lv_obj_t *scr)
 {
-    /* Invisible 3-second hold zone along top edge */
-    s_parent_zone = lv_obj_create(scr);
-    lv_obj_remove_style_all(s_parent_zone);
-    lv_obj_set_size(s_parent_zone, 180, 48);
-    lv_obj_align(s_parent_zone, LV_ALIGN_TOP_MID, 0, 0);
-    lv_obj_add_flag(s_parent_zone, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_add_event_cb(s_parent_zone, on_parent_zone_event, LV_EVENT_ALL, nullptr);
+    s_view_parent = make_fullscreen_layer(scr);
 
-    s_parent_modal = lv_obj_create(scr);
-    lv_obj_set_size(s_parent_modal, 272, 268);
-    lv_obj_center(s_parent_modal);
-    lv_obj_set_style_radius(s_parent_modal, 26, 0);
-    lv_obj_set_style_bg_color(s_parent_modal, C_CARD, 0);
-    lv_obj_set_style_bg_opa(s_parent_modal, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_parent_modal, 2, 0);
-    lv_obj_set_style_border_color(s_parent_modal, C_PEACH, 0);
-    lv_obj_set_style_pad_all(s_parent_modal, 12, 0);
-    lv_obj_clear_flag(s_parent_modal, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_add_flag(s_parent_modal, LV_OBJ_FLAG_HIDDEN);
-
-    s_parent_hdr = lv_label_create(s_parent_modal);
+    s_parent_hdr = lv_label_create(s_view_parent);
     lv_label_set_text(s_parent_hdr, "Phụ Huynh • Nhiệm Vụ");
-    lv_obj_set_style_text_font(s_parent_hdr, &f16, 0);
+    lv_obj_set_style_text_font(s_parent_hdr, &f20, 0);
     lv_obj_set_style_text_color(s_parent_hdr, C_PEACH, 0);
-    lv_obj_align(s_parent_hdr, LV_ALIGN_TOP_MID, 0, 2);
+    lv_obj_align(s_parent_hdr, LV_ALIGN_TOP_MID, 0, 34);
+
+    s_parent_hold_hint = lv_label_create(s_view_parent);
+    lv_label_set_text(s_parent_hold_hint, "Giữ 1.5s để xác nhận • Quẹt phải quay lại");
+    lv_obj_set_width(s_parent_hold_hint, 264);
+    lv_obj_set_style_text_align(s_parent_hold_hint, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_parent_hold_hint, &f16, 0);
+    lv_obj_set_style_text_color(s_parent_hold_hint, C_MUTED, 0);
+    lv_obj_align(s_parent_hold_hint, LV_ALIGN_TOP_MID, 0, 62);
 
     auto make_tab_body = [&](lv_obj_t *parent) {
         lv_obj_t *c = lv_obj_create(parent);
         lv_obj_remove_style_all(c);
-        lv_obj_set_size(c, 244, 172);
-        lv_obj_align(c, LV_ALIGN_TOP_MID, 0, 28);
+        lv_obj_set_size(c, 276, 174);
+        lv_obj_align(c, LV_ALIGN_CENTER, 0, 4);
         lv_obj_clear_flag(c, LV_OBJ_FLAG_SCROLLABLE);
         return c;
     };
 
     /* ---- Tab 0: Missions (Approve / Active / Start) ---- */
-    s_ptab_missions = make_tab_body(s_parent_modal);
+    s_ptab_missions = make_tab_body(s_view_parent);
 
-    /* Sub-panel A: Approve pending task */
+    /* Sub-panel A: Approve pending task (Tốt & Chưa tốt require press-and-hold) */
     s_p_approve_box = lv_obj_create(s_ptab_missions);
     lv_obj_remove_style_all(s_p_approve_box);
-    lv_obj_set_size(s_p_approve_box, 244, 172);
+    lv_obj_set_size(s_p_approve_box, 276, 174);
     lv_obj_add_flag(s_p_approve_box, LV_OBJ_FLAG_HIDDEN);
 
     s_p_approve_lbl = lv_label_create(s_p_approve_box);
     lv_label_set_text(s_p_approve_lbl, "Chờ duyệt:");
-    lv_obj_set_width(s_p_approve_lbl, 236);
+    lv_obj_set_width(s_p_approve_lbl, 260);
     lv_obj_set_style_text_align(s_p_approve_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_p_approve_lbl, &f20, 0);
     lv_obj_set_style_text_color(s_p_approve_lbl, C_CREAM, 0);
-    lv_obj_align(s_p_approve_lbl, LV_ALIGN_TOP_MID, 0, 8);
+    lv_obj_align(s_p_approve_lbl, LV_ALIGN_TOP_MID, 0, 4);
 
-    lv_obj_t *btn_good = create_pill_btn(s_p_approve_box, 114, 48, C_MINT, "Tốt (+1)", C_BG, &s_p_approve_good_lbl);
-    lv_obj_align(btn_good, LV_ALIGN_CENTER, -62, 12);
-    lv_obj_add_event_cb(btn_good, on_parent_approve_good, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *btn_good = create_pill_btn(s_p_approve_box, 126, 52, C_MINT, "Tốt (+1)", C_BG, &s_p_approve_good_lbl);
+    lv_obj_align(btn_good, LV_ALIGN_CENTER, -68, 12);
+    lv_obj_add_event_cb(btn_good, on_sensitive_parent_btn, LV_EVENT_ALL, (void *)(intptr_t)HOLD_APPROVE_GOOD);
 
-    lv_obj_t *btn_bad = create_pill_btn(s_p_approve_box, 114, 48, C_CORAL, "Chưa tốt", C_BG);
-    lv_obj_align(btn_bad, LV_ALIGN_CENTER, 62, 12);
-    lv_obj_add_event_cb(btn_bad, on_parent_approve_bad, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *btn_bad = create_pill_btn(s_p_approve_box, 126, 52, C_CORAL, "Chưa tốt", C_BG);
+    lv_obj_align(btn_bad, LV_ALIGN_CENTER, 68, 12);
+    lv_obj_add_event_cb(btn_bad, on_sensitive_parent_btn, LV_EVENT_ALL, (void *)(intptr_t)HOLD_APPROVE_BAD);
 
-    lv_obj_t *btn_skip = create_pill_btn(s_p_approve_box, 110, 32, C_CARD_SOFT, "Bỏ qua", C_MUTED);
-    lv_obj_align(btn_skip, LV_ALIGN_BOTTOM_MID, 0, -4);
+    lv_obj_t *btn_skip = create_pill_btn(s_p_approve_box, 112, 34, C_CARD_SOFT, "Bỏ qua", C_MUTED);
+    lv_obj_align(btn_skip, LV_ALIGN_BOTTOM_MID, 0, -2);
     lv_obj_add_event_cb(btn_skip, on_parent_approve_cancel, LV_EVENT_CLICKED, nullptr);
 
     /* Sub-panel B: Running task controls */
     s_p_active_box = lv_obj_create(s_ptab_missions);
     lv_obj_remove_style_all(s_p_active_box);
-    lv_obj_set_size(s_p_active_box, 244, 172);
+    lv_obj_set_size(s_p_active_box, 276, 174);
     lv_obj_add_flag(s_p_active_box, LV_OBJ_FLAG_HIDDEN);
 
     s_p_active_lbl = lv_label_create(s_p_active_box);
     lv_label_set_text(s_p_active_lbl, "");
-    lv_obj_set_width(s_p_active_lbl, 236);
+    lv_obj_set_width(s_p_active_lbl, 260);
     lv_obj_set_style_text_align(s_p_active_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_p_active_lbl, &f20, 0);
     lv_obj_set_style_text_color(s_p_active_lbl, C_CREAM, 0);
-    lv_obj_align(s_p_active_lbl, LV_ALIGN_TOP_MID, 0, 14);
+    lv_obj_align(s_p_active_lbl, LV_ALIGN_TOP_MID, 0, 12);
 
-    lv_obj_t *btn_af = create_pill_btn(s_p_active_box, 114, 46, C_MINT, "Xong sớm", C_BG);
-    lv_obj_align(btn_af, LV_ALIGN_BOTTOM_LEFT, 2, -18);
+    lv_obj_t *btn_af = create_pill_btn(s_p_active_box, 126, 48, C_MINT, "Xong sớm", C_BG);
+    lv_obj_align(btn_af, LV_ALIGN_BOTTOM_LEFT, 6, -16);
     lv_obj_add_event_cb(btn_af, on_parent_finish_active, LV_EVENT_CLICKED, nullptr);
 
-    lv_obj_t *btn_ac = create_pill_btn(s_p_active_box, 114, 46, C_CORAL, "Hủy", C_BG);
-    lv_obj_align(btn_ac, LV_ALIGN_BOTTOM_RIGHT, -2, -18);
+    lv_obj_t *btn_ac = create_pill_btn(s_p_active_box, 126, 48, C_CORAL, "Hủy", C_BG);
+    lv_obj_align(btn_ac, LV_ALIGN_BOTTOM_RIGHT, -6, -16);
     lv_obj_add_event_cb(btn_ac, on_parent_cancel_active, LV_EVENT_CLICKED, nullptr);
 
     /* Sub-panel C: 2x2 Task Launcher Grid */
     s_p_launch_box = lv_obj_create(s_ptab_missions);
     lv_obj_remove_style_all(s_p_launch_box);
-    lv_obj_set_size(s_p_launch_box, 244, 172);
+    lv_obj_set_size(s_p_launch_box, 276, 174);
 
     lv_obj_t *l_hint = lv_label_create(s_p_launch_box);
     lv_label_set_text(l_hint, "Chạm để bắt đầu nhiệm vụ:");
     lv_obj_set_style_text_font(l_hint, &f16, 0);
     lv_obj_set_style_text_color(l_hint, C_MUTED, 0);
-    lv_obj_align(l_hint, LV_ALIGN_TOP_MID, 0, 2);
+    lv_obj_align(l_hint, LV_ALIGN_TOP_MID, 0, 0);
 
-    const int gx[4] = {-61, 61, -61, 61};
-    const int gy[4] = {-16, -16, 48, 48};
+    const int gx[4] = {-68, 68, -68, 68};
+    const int gy[4] = {-18, -18, 48, 48};
     const lv_color_t gc[4] = {C_PEACH, C_SKY, C_MINT, C_LAVENDER};
     for (int i = 0; i < MAX_MISSION_TASKS; i++) {
-        s_p_launch_btns[i] = create_pill_btn(s_p_launch_box, 116, 54, gc[i], "", C_BG, &s_p_launch_lbls[i]);
-        lv_obj_set_style_radius(s_p_launch_btns[i], 14, 0);
-        lv_obj_set_width(s_p_launch_lbls[i], 106);
+        s_p_launch_btns[i] = create_pill_btn(s_p_launch_box, 128, 56, gc[i], "", C_BG, &s_p_launch_lbls[i]);
+        lv_obj_set_style_radius(s_p_launch_btns[i], 16, 0);
+        lv_obj_set_width(s_p_launch_lbls[i], 116);
         lv_label_set_long_mode(s_p_launch_lbls[i], LV_LABEL_LONG_WRAP);
         lv_obj_set_style_text_align(s_p_launch_lbls[i], LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_align(s_p_launch_btns[i], LV_ALIGN_CENTER, gx[i], gy[i]);
         lv_obj_add_event_cb(s_p_launch_btns[i], on_parent_start_task, LV_EVENT_CLICKED, (void *)(intptr_t)i);
     }
 
-    /* ---- Tab 1: Wallet (+/-) ---- */
-    s_ptab_wallet = make_tab_body(s_parent_modal);
+    /* ---- Tab 1: Wallet (+/- require press-and-hold) ---- */
+    s_ptab_wallet = make_tab_body(s_view_parent);
     lv_obj_add_flag(s_ptab_wallet, LV_OBJ_FLAG_HIDDEN);
 
     s_p_wallet_info = lv_label_create(s_ptab_wallet);
     lv_label_set_text(s_p_wallet_info, "");
-    lv_obj_set_width(s_p_wallet_info, 236);
+    lv_obj_set_width(s_p_wallet_info, 264);
+    lv_obj_set_style_text_align(s_p_wallet_info, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_p_wallet_info, &f16, 0);
     lv_obj_set_style_text_color(s_p_wallet_info, C_CREAM, 0);
-    lv_obj_align(s_p_wallet_info, LV_ALIGN_TOP_LEFT, 4, 6);
+    lv_obj_align(s_p_wallet_info, LV_ALIGN_TOP_MID, 0, 10);
 
-    lv_obj_t *btn_wp = create_pill_btn(s_ptab_wallet, 114, 46, C_MINT, "+1 Cà rốt", C_BG);
-    lv_obj_align(btn_wp, LV_ALIGN_BOTTOM_LEFT, 2, -10);
-    lv_obj_add_event_cb(btn_wp, on_parent_wallet_plus, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *btn_wp = create_pill_btn(s_ptab_wallet, 126, 52, C_MINT, "+1 Cà rốt", C_BG);
+    lv_obj_align(btn_wp, LV_ALIGN_BOTTOM_LEFT, 6, -12);
+    lv_obj_add_event_cb(btn_wp, on_sensitive_parent_btn, LV_EVENT_ALL, (void *)(intptr_t)HOLD_WALLET_PLUS);
 
-    lv_obj_t *btn_wm = create_pill_btn(s_ptab_wallet, 114, 46, C_CORAL, "-1 Cà rốt", C_BG);
-    lv_obj_align(btn_wm, LV_ALIGN_BOTTOM_RIGHT, -2, -10);
-    lv_obj_add_event_cb(btn_wm, on_parent_wallet_minus, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *btn_wm = create_pill_btn(s_ptab_wallet, 126, 52, C_CORAL, "-1 Cà rốt", C_BG);
+    lv_obj_align(btn_wm, LV_ALIGN_BOTTOM_RIGHT, -6, -12);
+    lv_obj_add_event_cb(btn_wm, on_sensitive_parent_btn, LV_EVENT_ALL, (void *)(intptr_t)HOLD_WALLET_MINUS);
 
     /* ---- Tab 2: System & OTA ---- */
-    s_ptab_system = make_tab_body(s_parent_modal);
+    s_ptab_system = make_tab_body(s_view_parent);
     lv_obj_add_flag(s_ptab_system, LV_OBJ_FLAG_HIDDEN);
 
     s_parent_info = lv_label_create(s_ptab_system);
     lv_label_set_text(s_parent_info, "");
-    lv_obj_set_width(s_parent_info, 236);
+    lv_obj_set_width(s_parent_info, 260);
     lv_label_set_long_mode(s_parent_info, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(s_parent_info, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_parent_info, &f16, 0);
     lv_obj_set_style_text_color(s_parent_info, C_CREAM, 0);
-    lv_obj_align(s_parent_info, LV_ALIGN_TOP_LEFT, 4, 4);
+    lv_obj_align(s_parent_info, LV_ALIGN_TOP_MID, 0, 6);
 
-    lv_obj_t *btn_ota = create_pill_btn(s_ptab_system, 160, 40, C_PEACH, "Kiểm tra OTA", C_BG);
+    lv_obj_t *btn_ota = create_pill_btn(s_ptab_system, 168, 42, C_PEACH, "Kiểm tra OTA", C_BG);
     lv_obj_align(btn_ota, LV_ALIGN_BOTTOM_MID, 0, -6);
     lv_obj_add_event_cb(btn_ota, on_parent_check_ota, LV_EVENT_CLICKED, nullptr);
 
-    /* ---- Bottom Tab Bar + Close ---- */
+    /* ---- Bottom 3 Tab Buttons + Page Dots (page 1 active) ---- */
     const char *tab_names[3] = {"Việc", "Ví", "Máy"};
-    const int tab_x[3] = {-92, -32, 28};
+    const int tab_x[3] = {-74, 0, 74};
     for (int i = 0; i < 3; i++) {
-        s_pbtn_tab[i] = create_pill_btn(s_parent_modal, 56, 36, C_CARD_SOFT, tab_names[i], C_CREAM);
-        lv_obj_set_style_radius(s_pbtn_tab[i], 12, 0);
-        lv_obj_align(s_pbtn_tab[i], LV_ALIGN_BOTTOM_MID, tab_x[i], 0);
+        s_pbtn_tab[i] = create_pill_btn(s_view_parent, 66, 36, C_CARD_SOFT, tab_names[i], C_CREAM);
+        lv_obj_set_style_radius(s_pbtn_tab[i], 14, 0);
+        lv_obj_align(s_pbtn_tab[i], LV_ALIGN_BOTTOM_MID, tab_x[i], -34);
         lv_obj_add_event_cb(s_pbtn_tab[i], on_parent_tab_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
     }
 
-    lv_obj_t *btn_close = create_pill_btn(s_parent_modal, 56, 36, C_CARD_SOFT, "Đóng", C_CORAL);
-    lv_obj_set_style_radius(btn_close, 12, 0);
-    lv_obj_align(btn_close, LV_ALIGN_BOTTOM_MID, 90, 0);
-    lv_obj_add_event_cb(btn_close, on_parent_close, LV_EVENT_CLICKED, nullptr);
+    build_page_dots(s_view_parent, 1, 12);
+    select_parent_tab(0);
 }
 
 void update_bunny_animation(const app_state_snapshot_t &snap, day_slot_t slot)
@@ -1314,6 +1422,100 @@ void update_wallet_pills(const wallet_state_t &w)
     lv_label_set_text(s_sleep_wallet_stars, sbuf);
 }
 
+/* Fast 30ms LVGL timer for smooth horizontal swipe detection and 1.5s hold filling ring */
+void gesture_hold_tick_cb(lv_timer_t *)
+{
+    int64_t now = esp_timer_get_time();
+
+    /* 1. Pointer swipe detector (works over any child widget without blocking taps) */
+    lv_indev_t *indev = lv_indev_get_next(nullptr);
+    while (indev && lv_indev_get_type(indev) != LV_INDEV_TYPE_POINTER) {
+        indev = lv_indev_get_next(indev);
+    }
+    if (indev) {
+        lv_indev_state_t st = lv_indev_get_state(indev);
+        lv_point_t pt = {};
+        lv_indev_get_point(indev, &pt);
+
+        if (st == LV_INDEV_STATE_PRESSED) {
+            if (!s_touch_down) {
+                s_touch_down = true;
+                s_swipe_handled = false;
+                s_touch_start_x = pt.x;
+                s_touch_start_y = pt.y;
+            } else if (!s_swipe_handled) {
+                int32_t dx = pt.x - s_touch_start_x;
+                int32_t dy = pt.y - s_touch_start_y;
+                int32_t adx = abs(dx);
+                int32_t ady = abs(dy);
+
+                if (adx >= kSwipeSuppressDx && adx > ady) {
+                    s_swipe_suppress_until_us = now + kSwipeSuppressUs;
+                    if (s_hold_action != HOLD_NONE) {
+                        cancel_parent_hold();
+                    }
+                }
+
+                if (adx >= kSwipeMinDx && adx * 10 > ady * 13) {
+                    s_swipe_handled = true;
+                    s_swipe_suppress_until_us = now + kSwipeSuppressUs;
+                    wake_brightness();
+                    app_mode_t cur = app_state_get_mode();
+                    if (dx < 0) {
+                        /* Swipe LEFT -> open Parent screen */
+                        if (cur == APP_MODE_IDLE || cur == APP_MODE_SLEEP ||
+                            cur == APP_MODE_TASK_PENDING || cur == APP_MODE_TASK_ACTIVE ||
+                            cur == APP_MODE_NO_CARROTS || cur == APP_MODE_REJECT) {
+                            open_parent_screen(cur);
+                        }
+                    } else {
+                        /* Swipe RIGHT -> return from Parent screen */
+                        if (cur == APP_MODE_PARENT_HOME) {
+                            close_parent_screen();
+                        }
+                    }
+                }
+            }
+        } else {
+            s_touch_down = false;
+            s_swipe_handled = false;
+        }
+    }
+
+    /* 2. Press-and-hold filling confirmation ring on Parent screen */
+    if (s_hold_action != HOLD_NONE && !s_hold_fired) {
+        if (app_state_get_mode() != APP_MODE_PARENT_HOME) {
+            cancel_parent_hold();
+            return;
+        }
+        device_config_t cfg;
+        app_state_get_config(&cfg);
+        int hold_ms = cfg.parent_confirm_hold_ms > 0 ? cfg.parent_confirm_hold_ms : 1500;
+        int64_t elapsed_ms = (now - s_hold_start_us) / 1000LL;
+        int pct = (int)((elapsed_ms * 100LL) / hold_ms);
+        if (pct > 100) pct = 100;
+
+        bool positive = (s_hold_action == HOLD_APPROVE_GOOD || s_hold_action == HOLD_WALLET_PLUS);
+        lv_obj_set_style_arc_width(s_ring_arc, 12, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(s_ring_arc, positive ? C_MINT : C_CORAL, LV_PART_INDICATOR);
+        int sweep = (pct * 360) / 100;
+        if (sweep < 8) sweep = 8;
+        lv_arc_set_angles(s_ring_arc, 270, (270 + sweep) % 360);
+
+        char hbuf[48];
+        snprintf(hbuf, sizeof(hbuf), "Đang giữ xác nhận... %d%%", pct);
+        lv_label_set_text(s_parent_hold_hint, hbuf);
+        lv_obj_set_style_text_color(s_parent_hold_hint, positive ? C_MINT : C_CORAL, 0);
+
+        if (elapsed_ms >= hold_ms) {
+            HoldAction act = s_hold_action;
+            s_hold_fired = true;
+            cancel_parent_hold();
+            execute_hold_action(act);
+        }
+    }
+}
+
 void ui_tick_cb(lv_timer_t *)
 {
     static app_state_snapshot_t snap;
@@ -1324,17 +1526,6 @@ void ui_tick_cb(lv_timer_t *)
     int loc_h = -1, loc_m = -1;
     day_slot_t slot = time_of_day_current_slot(&snap.cfg.day_slots, &loc_h, &loc_m);
     const day_slot_info_t *sinfo = time_of_day_slot_info(slot);
-
-    /* Hidden 3-second top-edge press check */
-    if (s_parent_pressing && (now - s_parent_press_us) >= kParentHoldUs) {
-        s_parent_pressing = false;
-        open_parent_modal(snap);
-    }
-
-    /* Refresh parent modal live while open */
-    if (!lv_obj_has_flag(s_parent_modal, LV_OBJ_FLAG_HIDDEN) && (s_anim_tick % 6 == 0)) {
-        refresh_parent_modal_content(snap);
-    }
 
     /* Story-switch confirmation overlay */
     if (snap.mode == APP_MODE_PLAYING && snap.story_turn.switch_confirm_open) {
@@ -1372,6 +1563,9 @@ void ui_tick_cb(lv_timer_t *)
         s_last_sleep_slot = (day_slot_t)-1;
         s_last_idle_slot = (day_slot_t)-1;
         s_last_clock_hm = -2;
+        if (snap.mode != APP_MODE_PARENT_HOME) {
+            cancel_parent_hold();
+        }
         switch (snap.mode) {
         case APP_MODE_IDLE:         show_only_view(s_view_idle); break;
         case APP_MODE_LISTENING:    show_only_view(s_view_listen); break;
@@ -1384,10 +1578,10 @@ void ui_tick_cb(lv_timer_t *)
         case APP_MODE_TASK_PENDING: show_only_view(s_view_task_pending); break;
         case APP_MODE_TASK_RESULT:  show_only_view(s_view_task_result); break;
         case APP_MODE_NO_CARROTS:   show_only_view(s_view_no_carrots); break;
-        }
-        lv_obj_move_foreground(s_parent_zone);
-        if (!lv_obj_has_flag(s_parent_modal, LV_OBJ_FLAG_HIDDEN)) {
-            lv_obj_move_foreground(s_parent_modal);
+        case APP_MODE_PARENT_HOME:
+            show_only_view(s_view_parent);
+            refresh_parent_screen_content(snap);
+            break;
         }
     }
 
@@ -1590,6 +1784,17 @@ void ui_tick_cb(lv_timer_t *)
                      snap.wallet.suggested_task_reward > 0 ? snap.wallet.suggested_task_reward : 1);
             lv_label_set_text(s_nc_suggest, sug);
         }
+    } else if (snap.mode == APP_MODE_PARENT_HOME) {
+        apply_brightness(kBrightNormal);
+        apply_screen_bg(0x1D2144);
+        if (s_hold_action == HOLD_NONE) {
+            lv_obj_set_style_arc_width(s_ring_arc, 8, LV_PART_INDICATOR);
+            lv_obj_set_style_arc_color(s_ring_arc, C_LAVENDER, LV_PART_INDICATOR);
+            lv_arc_set_angles(s_ring_arc, 0, 0);
+        }
+        if (s_anim_tick % 5 == 0) {
+            refresh_parent_screen_content(snap);
+        }
     }
 }
 
@@ -1609,7 +1814,7 @@ void ui_init(void)
     lv_obj_set_style_bg_opa(scr, LV_OPA_COVER, 0);
     lv_obj_clear_flag(scr, LV_OBJ_FLAG_SCROLLABLE);
 
-    /* 360-degree outer progress / countdown / waveform arc */
+    /* 360-degree outer progress / countdown / hold-confirm / waveform arc */
     s_ring_arc = lv_arc_create(scr);
     lv_obj_set_size(s_ring_arc, 348, 348);
     lv_obj_center(s_ring_arc);
@@ -1644,8 +1849,8 @@ void ui_init(void)
     build_task_pending_view(scr);
     build_task_result_view(scr);
     build_no_carrots_view(scr);
+    build_parent_view(scr);
     build_switch_confirm_modal(scr);
-    build_parent_overlay(scr);
 
     /* Floating notice pill */
     s_notice_pill = lv_obj_create(scr);
@@ -1668,4 +1873,5 @@ void ui_init(void)
     show_only_view(s_view_idle);
     apply_brightness(kBrightNormal);
     lv_timer_create(ui_tick_cb, 80, nullptr);
+    lv_timer_create(gesture_hold_tick_cb, 30, nullptr);
 }

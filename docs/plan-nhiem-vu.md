@@ -21,7 +21,7 @@ Source of truth: PRD `prd-be-tho-nhiem-vu.md` + owner-locked decisions (29/11/20
   - Passing `30` s commits `1` turn (`-1` carrot, `+1` daily turn).
   - Switching after `30` s (or after exhausting `3` previews) pauses playback and prompts: *"Bé muốn đổi truyện khác à? Sẽ tốn 1 củ cà rốt đó!"* with **`Đổi`** and **`Nghe tiếp`**.
   - All numeric thresholds and task definitions are configurable in the Parent Web UI.
-- **Approval v1**: On the ESP32 (behind 3-second top-edge parent long-press) AND in the Parent Web UI (no Orca integration in v1).
+- **Approval v1**: On the ESP32 (reached via horizontal swipe left from Home/Idle with page dots; sensitive actions `Tốt` / `Chưa tốt` / `+1` / `-1` guarded by a configurable `1.5 s` press-and-hold with a filling confirmation ring) AND in the Parent Web UI (no Orca integration in v1).
 
 ---
 
@@ -44,7 +44,7 @@ Single source of truth stored in existing `story_pal.db` using strictly paramete
 5. `daily_counters`:
    - `local_date TEXT PRIMARY KEY`, `turns_used INTEGER`, `carrots_deducted INTEGER`, `stories_completed INTEGER`
 6. `ParentSettings` (extended JSON in `settings` table, backwards-compatible defaults):
-   - `preview_free_sec` (30), `max_previews_per_turn` (3), `stars_per_carrot` (5), `daily_listening_cap` (6), `max_daily_deduction` (2), `onboarding_days` (7), `onboarding_start_carrots` (5), `streak_bonus_days` (3), `streak_bonus_carrots` (1).
+   - `preview_free_sec` (30), `max_previews_per_turn` (3), `stars_per_carrot` (5), `daily_listening_cap` (6), `max_daily_deduction` (2), `onboarding_days` (7), `onboarding_start_carrots` (5), `streak_bonus_days` (3), `streak_bonus_carrots` (1), `parent_confirm_hold_ms` (1500, `0` = instant tap).
 
 ### Firmware Local Cache (NVS + RAM)
 - Cached `mission_state_t` in `app_state` + persisted snapshot in NVS (`mission` namespace: `carrots`, `stars`, `turns_used_today`, `daily_cap`, `last_result_id`) so short Wi-Fi drops keep wallet display and active task countdowns running smoothly, then reconcile on reconnect.
@@ -90,10 +90,10 @@ Single source of truth stored in existing `story_pal.db` using strictly paramete
   - `APP_MODE_TASK_PENDING`: bell chime played on transition; shows *"Chờ bố mẹ duyệt"* with task name and `"Về màn chính"` button (task stays `pending_approval` in backend and Parent Menu).
   - `APP_MODE_TASK_RESULT`: shows `CELEBRATE` (fireworks + happy melody + `+X` carrots / streak badge) or `ENCOURAGE` (*"Lần sau mình cố nhé!"* + gentle chime), auto-returns to `IDLE` after 8 s or tap.
   - `APP_MODE_NO_CARROTS`: shows *"Hết cà rốt rồi! Làm nhiệm vụ để có thêm nhé"* + suggested task pill (or *"Hôm nay nghe đủ lượt rồi!"* on daily cap).
+  - `APP_MODE_PARENT_HOME`: full-screen Parent screen reached by **swiping left** from Home/Idle (or Pending/Active/Sleep/No-Carrots), with **swipe right** to go back and discoverable **page dots** at the bottom of Home & Parent screens. Includes 3 tabs — **Việc** (approve pending `Tốt / Chưa tốt`, manage running, or start any of the 4 tasks), **Ví** (`+1 / -1` carrots + summary), **Máy** (version/Wi-Fi/IP/volume + `Kiểm tra OTA`). To prevent accidental child self-approval, `Tốt`, `Chưa tốt`, `+1`, and `-1` require a `1.5 s` press-and-hold with a visible filling confirmation ring (configurable via `parent_confirm_hold_ms` in Parent Web UI; `0` disables hold).
 - Overlays:
   - **Story-Switch Confirm Modal** (over `PLAYING`): pauses audio, asks *"Bé muốn đổi truyện khác à? Sẽ tốn 1 củ cà rốt đó!"*, buttons **`Đổi`** / **`Nghe tiếp`**.
-  - **Parent Menu Modal** (3-second top-edge long press): 3 tabs — **Nhiệm vụ** (approve pending `Tốt / Chưa tốt`, manage running, or start any of the 4 tasks), **Ví** (`+1 / -1` carrots + summary), **Hệ thống** (version/Wi-Fi/IP/volume + `Kiểm tra OTA`).
-- **Home (`IDLE`) & Time-of-Day (`SLEEP`)**: keep all 5 day slots + neutral screen intact, adding a compact `[carrot_icon] N  [star_icon] S/5` wallet pill.
+- **Home (`IDLE`) & Time-of-Day (`SLEEP`)**: keep all 5 day slots + neutral screen intact, adding a compact `[carrot_icon] N  [star_icon] S/5` wallet pill and subtle bottom page dots (`● ○`) indicating swipe-left access to Parent screen.
 
 ---
 

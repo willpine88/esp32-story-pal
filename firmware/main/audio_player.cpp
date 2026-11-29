@@ -516,7 +516,8 @@ void player_task(void *)
             app_mode_t cur_m = app_state_get_mode();
             if (cur_m != APP_MODE_SLEEP && cur_m != APP_MODE_OTA &&
                 cur_m != APP_MODE_NO_CARROTS && cur_m != APP_MODE_TASK_ACTIVE &&
-                cur_m != APP_MODE_TASK_PENDING && cur_m != APP_MODE_TASK_RESULT) {
+                cur_m != APP_MODE_TASK_PENDING && cur_m != APP_MODE_TASK_RESULT &&
+                cur_m != APP_MODE_PARENT_HOME) {
                 app_state_set_mode(APP_MODE_IDLE);
             }
         }

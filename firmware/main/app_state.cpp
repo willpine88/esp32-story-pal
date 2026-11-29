@@ -115,6 +115,7 @@ void app_state_init(void)
     s_state.cfg.max_previews_per_turn = 3;
     s_state.cfg.stars_per_carrot = 5;
     s_state.cfg.daily_listening_cap = 6;
+    s_state.cfg.parent_confirm_hold_ms = 1500;
     utf8_copy(s_state.cfg.active_skill, sizeof(s_state.cfg.active_skill), "fairy_tale");
     day_slot_config_defaults(&s_state.cfg.day_slots);
     utf8_copy(s_state.backend_host, sizeof(s_state.backend_host), CONFIG_STORY_PAL_SERVER_HOST);
@@ -201,6 +202,7 @@ void app_state_set_config(const device_config_t *cfg)
     s_state.cfg.max_previews_per_turn = clamp_int(s_state.cfg.max_previews_per_turn, 0, 10);
     s_state.cfg.stars_per_carrot = clamp_int(s_state.cfg.stars_per_carrot, 1, 20);
     s_state.cfg.daily_listening_cap = clamp_int(s_state.cfg.daily_listening_cap, 1, 30);
+    s_state.cfg.parent_confirm_hold_ms = clamp_int(s_state.cfg.parent_confirm_hold_ms, 0, 5000);
     if (!day_slot_config_is_valid(&s_state.cfg.day_slots)) {
         day_slot_config_defaults(&s_state.cfg.day_slots);
     }

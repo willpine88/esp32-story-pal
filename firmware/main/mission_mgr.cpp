@@ -222,10 +222,12 @@ void do_sync_once(char *http_buf, size_t buf_cap)
         const cJSON *r_maxp = cJSON_GetObjectItemCaseSensitive(jrules, "max_previews_per_turn");
         const cJSON *r_spc = cJSON_GetObjectItemCaseSensitive(jrules, "stars_per_carrot");
         const cJSON *r_cap = cJSON_GetObjectItemCaseSensitive(jrules, "daily_listening_cap");
+        const cJSON *r_hold = cJSON_GetObjectItemCaseSensitive(jrules, "parent_confirm_hold_ms");
         if (cJSON_IsNumber(r_prev)) cfg.preview_free_sec = r_prev->valueint;
         if (cJSON_IsNumber(r_maxp)) cfg.max_previews_per_turn = r_maxp->valueint;
         if (cJSON_IsNumber(r_spc)) cfg.stars_per_carrot = r_spc->valueint;
         if (cJSON_IsNumber(r_cap)) cfg.daily_listening_cap = r_cap->valueint;
+        if (cJSON_IsNumber(r_hold)) cfg.parent_confirm_hold_ms = r_hold->valueint;
         app_state_set_config(&cfg);
     }
 
@@ -304,8 +306,8 @@ void do_sync_once(char *http_buf, size_t buf_cap)
             play_chime_now(MISSION_CHIME_BELL);
         }
         app_state_set_active_run(&act_run);
-        if (app_state_get_mode() != APP_MODE_TASK_ACTIVE &&
-            app_state_get_mode() != APP_MODE_OTA) {
+        app_mode_t now_m = app_state_get_mode();
+        if (now_m != APP_MODE_TASK_ACTIVE && now_m != APP_MODE_OTA && now_m != APP_MODE_PARENT_HOME) {
             audio_player_stop_sync();
             app_state_set_mode(APP_MODE_TASK_ACTIVE);
         }

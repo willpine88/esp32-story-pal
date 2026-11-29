@@ -522,7 +522,8 @@ void voice_vad_trigger(void)
         return;
     }
     if (mode == APP_MODE_THINKING || mode == APP_MODE_OTA ||
-        mode == APP_MODE_TASK_ACTIVE || mode == APP_MODE_TASK_PENDING || s_busy.load()) {
+        mode == APP_MODE_TASK_ACTIVE || mode == APP_MODE_TASK_PENDING ||
+        mode == APP_MODE_PARENT_HOME || s_busy.load()) {
         return;
     }
     if (mode == APP_MODE_IDLE || mode == APP_MODE_SLEEP || mode == APP_MODE_REJECT) {

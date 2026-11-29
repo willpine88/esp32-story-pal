@@ -948,14 +948,25 @@ def render_mission_tile(kind: str, caption: str) -> Image.Image:
 
     ring_cap_col = (255, 180, 123, 255)
 
+    def draw_dots(active_idx: int) -> None:
+        # 2 discoverable page dots at bottom (page 0 = Home, page 1 = Parent)
+        y0 = scr_sz - 19
+        if active_idx == 0:
+            draw.rounded_rectangle([162, y0, 178, y0 + 7], radius=4, fill=(255, 180, 123, 255))
+            draw.ellipse([191, y0, 198, y0 + 7], fill=(165, 180, 252, 130))
+        else:
+            draw.ellipse([162, y0, 169, y0 + 7], fill=(165, 180, 252, 130))
+            draw.rounded_rectangle([182, y0, 198, y0 + 7], radius=4, fill=(255, 180, 123, 255))
+
     if kind == "HOME_WALLET":
         base_round((34, 48, 86, 255), (253, 186, 116, 255), 0)
-        _draw_wallet_pill(tile, draw, 5, 2, 5, 30)
-        paste_bunny("MORNING", 0, -44, 4)
-        center_text("Chào buổi sáng!", 194, f20b, (255, 247, 237, 255))
-        center_text("Chạm vào Bé Thỏ để nghe truyện nhé", 222, f16, (199, 210, 254, 255), 236)
-        draw.ellipse([148, 274, 212, 338], fill=(255, 180, 123, 255))
-        center_text("Nói", 296, f16b, (26, 29, 58, 255))
+        _draw_wallet_pill(tile, draw, 5, 2, 5, 28)
+        paste_bunny("MORNING", 0, -48, 4)
+        center_text("Chào buổi sáng!", 190, f20b, (255, 247, 237, 255))
+        center_text("Chạm vào Bé Thỏ để nghe truyện nhé", 218, f16, (199, 210, 254, 255), 236)
+        draw.ellipse([149, 266, 211, 328], fill=(255, 180, 123, 255))
+        center_text("Nói", 287, f16b, (26, 29, 58, 255))
+        draw_dots(0)
 
     elif kind == "TASK_EAT":
         ring_cap_col = (110, 231, 183, 255)
@@ -988,31 +999,29 @@ def render_mission_tile(kind: str, caption: str) -> Image.Image:
         center_text("Xong rồi!", 296, f16b, (26, 29, 58, 255))
 
     elif kind == "PARENT_APPROVE":
-        ring_cap_col = (196, 181, 253, 255)
-        base_round((26, 29, 58, 255), ring_cap_col, 360)
-        draw.rounded_rectangle([44, 46, 316, 314], radius=26, fill=(38, 43, 82, 255), outline=(255, 180, 123, 255), width=2)
-        center_text("Phụ Huynh • Nhiệm Vụ", 58, f16b, (255, 180, 123, 255))
-        center_text("Chờ duyệt: Ăn cơm", 92, f20b, (255, 247, 237, 255))
-        center_text("Ngồi ăn ngoan, tự xúc", 122, f16, (165, 180, 252, 255), 230)
-        draw.rounded_rectangle([58, 154, 174, 202], radius=24, fill=(110, 231, 183, 255))
+        ring_cap_col = (110, 231, 183, 255)
+        base_round((29, 33, 68, 255), ring_cap_col, 245)
+        # Thicker 12px filling confirmation ring (68% of 1.5s hold)
+        draw.arc([4, 4, scr_sz - 4, scr_sz - 4], start=-90, end=-90 + 245, fill=ring_cap_col, width=10)
+        center_text("Phụ Huynh • Nhiệm Vụ", 34, f20b, (255, 180, 123, 255))
+        center_text("Đang giữ xác nhận... 68%", 64, f16b, (110, 231, 183, 255))
+        center_text("Chờ duyệt: Ăn cơm", 104, f20b, (255, 247, 237, 255))
+        draw.rounded_rectangle([49, 154, 175, 206], radius=26, fill=(110, 231, 183, 255))
         bb1 = draw.textbbox((0, 0), "Tốt (+1)", font=f16b)
-        draw.text((116 - (bb1[2] - bb1[0]) // 2, 168), "Tốt (+1)", fill=(26, 29, 58, 255), font=f16b)
-        draw.rounded_rectangle([186, 154, 302, 202], radius=24, fill=(252, 165, 165, 255))
+        draw.text((112 - (bb1[2] - bb1[0]) // 2, 170), "Tốt (+1)", fill=(26, 29, 58, 255), font=f16b)
+        draw.rounded_rectangle([185, 154, 311, 206], radius=26, fill=(252, 165, 165, 255))
         bb2 = draw.textbbox((0, 0), "Chưa tốt", font=f16b)
-        draw.text((244 - (bb2[2] - bb2[0]) // 2, 168), "Chưa tốt", fill=(26, 29, 58, 255), font=f16b)
-        draw.rounded_rectangle([125, 214, 235, 246], radius=16, fill=(49, 55, 102, 255))
-        center_text("Bỏ qua", 220, f16, (165, 180, 252, 255))
-        f_tab = load_font(13, bold=True)
-        for lbl, x0, active, tcol in [
-            ("Việc", 58, True, (26, 29, 58, 255)),
-            ("Ví", 120, False, (255, 247, 237, 255)),
-            ("Máy", 182, False, (255, 247, 237, 255)),
-            ("Đóng", 244, False, (252, 165, 165, 255)),
-        ]:
+        draw.text((248 - (bb2[2] - bb2[0]) // 2, 170), "Chưa tốt", fill=(26, 29, 58, 255), font=f16b)
+        draw.rounded_rectangle([124, 222, 236, 256], radius=17, fill=(49, 55, 102, 255))
+        center_text("Bỏ qua", 229, f16, (165, 180, 252, 255))
+        f_tab = load_font(14, bold=True)
+        for lbl, cx_t, active in [("Việc", 106, True), ("Ví", 180, False), ("Máy", 254, False)]:
             col = (255, 180, 123, 255) if active else (49, 55, 102, 255)
-            draw.rounded_rectangle([x0, 266, x0 + 56, 300], radius=12, fill=col)
+            tcol = (26, 29, 58, 255) if active else (255, 247, 237, 255)
+            draw.rounded_rectangle([cx_t - 33, 286, cx_t + 33, 322], radius=14, fill=col)
             bb = draw.textbbox((0, 0), lbl, font=f_tab)
-            draw.text((x0 + (56 - (bb[2] - bb[0])) // 2, 274), lbl, fill=tcol, font=f_tab)
+            draw.text((cx_t - (bb[2] - bb[0]) // 2, 295), lbl, fill=tcol, font=f_tab)
+        draw_dots(1)
 
     elif kind == "CELEBRATE":
         ring_cap_col = (255, 210, 63, 255)
@@ -1071,7 +1080,7 @@ def render_missions_sheet() -> None:
         ("TASK_EAT", "2. Nhiệm vụ: Ăn cơm (30p)"),
         ("TASK_BRUSH", "3. Nhiệm vụ: Đánh răng (2p)"),
         ("TASK_TIDY_WARN", "4. Dọn đồ chơi (nhắc < 5p)"),
-        ("PARENT_APPROVE", "5. Duyệt phụ huynh (giữ 3s)"),
+        ("PARENT_APPROVE", "5. Quẹt trái: Duyệt (giữ 1.5s)"),
         ("CELEBRATE", "6. Kết quả: Tốt (pháo hoa)"),
         ("ENCOURAGE", "7. Kết quả: Chưa tốt (động viên)"),
         ("SWITCH_CONFIRM", "8. Xác nhận đổi truyện (>30s)"),
@@ -1087,7 +1096,7 @@ def render_missions_sheet() -> None:
     sheet = Image.new("RGBA", (sheet_w, sheet_h), (14, 16, 34, 255))
     draw = ImageDraw.Draw(sheet)
     title_font = load_font(26, bold=True)
-    title_text = "Nhiệm Vụ Của Bé Thỏ — 360×360 Round LCD Screens (v0.4.0)"
+    title_text = "Nhiệm Vụ Của Bé Thỏ — 360×360 Round LCD Screens (v0.4.1)"
     tb = draw.textbbox((0, 0), title_text, font=title_font)
     draw.text(((sheet_w - (tb[2] - tb[0])) // 2, 20), title_text, fill=(255, 180, 123, 255), font=title_font)
 

@@ -297,6 +297,7 @@ static const char *mode_short_name(app_mode_t m)
     case APP_MODE_TASK_PENDING: return "pending";
     case APP_MODE_TASK_RESULT:  return "result";
     case APP_MODE_NO_CARROTS:   return "nocarrot";
+    case APP_MODE_PARENT_HOME:  return "parent";
     default:                    return "other";
     }
 }
@@ -391,6 +392,7 @@ bool net_client_fetch_config(void)
     const cJSON *j_maxp = cJSON_GetObjectItemCaseSensitive(root, "max_previews_per_turn");
     const cJSON *j_stars = cJSON_GetObjectItemCaseSensitive(root, "stars_per_carrot");
     const cJSON *j_cap = cJSON_GetObjectItemCaseSensitive(root, "daily_listening_cap");
+    const cJSON *j_hold = cJSON_GetObjectItemCaseSensitive(root, "parent_confirm_hold_ms");
 
     if (cJSON_IsNumber(j_vol)) cfg.max_volume = j_vol->valueint;
     if (cJSON_IsNumber(j_sleep)) cfg.sleep_timer_minutes = j_sleep->valueint;
@@ -402,6 +404,7 @@ bool net_client_fetch_config(void)
     if (cJSON_IsNumber(j_maxp)) cfg.max_previews_per_turn = j_maxp->valueint;
     if (cJSON_IsNumber(j_stars)) cfg.stars_per_carrot = j_stars->valueint;
     if (cJSON_IsNumber(j_cap)) cfg.daily_listening_cap = j_cap->valueint;
+    if (cJSON_IsNumber(j_hold)) cfg.parent_confirm_hold_ms = j_hold->valueint;
 
     /* Optional configurable day-slot boundaries from backend (falls back to Kconfig defaults) */
     const cJSON *j_sm = cJSON_GetObjectItemCaseSensitive(root, "slot_morning_start");

@@ -132,6 +132,7 @@ class ParentSettings(BaseModel):
     onboarding_start_carrots: int = Field(default=5, ge=0, le=20)
     streak_bonus_days: int = Field(default=3, ge=2, le=14)
     streak_bonus_carrots: int = Field(default=1, ge=0, le=5)
+    parent_confirm_hold_ms: int = Field(default=1500, ge=0, le=5000)
 
     @model_validator(mode="after")
     def validate_slot_order(self) -> "ParentSettings":
@@ -171,6 +172,7 @@ class ParentSettingsUpdate(BaseModel):
     onboarding_start_carrots: Optional[int] = Field(default=None, ge=0, le=20)
     streak_bonus_days: Optional[int] = Field(default=None, ge=2, le=14)
     streak_bonus_carrots: Optional[int] = Field(default=None, ge=0, le=5)
+    parent_confirm_hold_ms: Optional[int] = Field(default=None, ge=0, le=5000)
 
 
 class CachedStoryItem(BaseModel):
@@ -226,6 +228,7 @@ class DeviceConfigResponse(BaseModel):
     max_previews_per_turn: int = 3
     stars_per_carrot: int = 5
     daily_listening_cap: int = 6
+    parent_confirm_hold_ms: int = 1500
 
 
 class HealthResponse(BaseModel):
@@ -365,6 +368,7 @@ class MissionRules(BaseModel):
     max_previews_per_turn: int = 3
     stars_per_carrot: int = 5
     daily_listening_cap: int = 6
+    parent_confirm_hold_ms: int = 1500
     max_daily_deduction: int = 2
     onboarding_days: int = 7
     streak_bonus_days: int = 3

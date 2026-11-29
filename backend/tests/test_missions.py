@@ -353,6 +353,7 @@ def test_configurable_settings_and_device_endpoints_require_token(tmp_path: Path
             "onboarding_start_carrots": 6,
             "streak_bonus_days": 4,
             "streak_bonus_carrots": 2,
+            "parent_confirm_hold_ms": 0,
         },
     )
     assert upd.status_code == 200
@@ -361,6 +362,7 @@ def test_configurable_settings_and_device_endpoints_require_token(tmp_path: Path
     assert data["max_previews_per_turn"] == 4
     assert data["stars_per_carrot"] == 3
     assert data["daily_listening_cap"] == 8
+    assert data["parent_confirm_hold_ms"] == 0
 
     # Update task definition
     t_upd = client.post(
@@ -371,11 +373,15 @@ def test_configurable_settings_and_device_endpoints_require_token(tmp_path: Path
     assert t_upd.json()["duration_min"] == 25
     assert t_upd.json()["reward_carrots"] == 2
 
-    # Device config reflects updated rules
+    # Device config & mission sync reflect updated rules
     dcfg = client.get("/api/device/config", headers={"X-Device-Token": "dev-tok"}).json()
     assert dcfg["preview_free_sec"] == 45
     assert dcfg["stars_per_carrot"] == 3
     assert dcfg["daily_listening_cap"] == 8
+    assert dcfg["parent_confirm_hold_ms"] == 0
+
+    dsync = client.get("/api/device/missions/sync", headers={"X-Device-Token": "dev-tok"}).json()
+    assert dsync["rules"]["parent_confirm_hold_ms"] == 0
 
     # Device start + approve works end-to-end
     drun = client.post(

@@ -27,7 +27,7 @@ class AppConfig:
     tts_voice: str = "vi-VN-HoaiMyNeural"
     max_voice_bytes: int = 10 * 1024 * 1024
     max_ota_bytes: int = 16 * 1024 * 1024
-    app_version: str = "1.1.0"
+    app_version: str = "1.1.1"
     tz_offset_hours: int = 7
 
     @property
