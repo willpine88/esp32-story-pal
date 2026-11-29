@@ -42,6 +42,7 @@
   const vadSilenceInput = document.getElementById("vad-silence");
   const vadThresholdInput = document.getElementById("vad-threshold");
   const activeSkillSelect = document.getElementById("active-skill");
+  const maxEpisodesPerSeriesInput = document.getElementById("max-episodes-per-series");
   const strictAllowlistInput = document.getElementById("strict-allowlist");
   const allowedChannelsInput = document.getElementById("allowed-channels");
   const blockedKeywordsInput = document.getElementById("blocked-keywords");
@@ -645,6 +646,7 @@
     vadSilenceInput.value = String(settings.vad_silence_ms);
     vadThresholdInput.value = String(settings.vad_threshold);
     strictAllowlistInput.checked = Boolean(settings.strict_allowlist_only);
+    maxEpisodesPerSeriesInput.value = String(settings.max_episodes_per_series ?? 3);
     activeSkillSelect.value = settings.active_skill;
     allowedChannelsInput.value = (settings.allowed_channels || []).join("\n");
     blockedKeywordsInput.value = (settings.blocked_keywords || []).join("\n");
@@ -889,6 +891,7 @@
       vad_silence_ms: Number(vadSilenceInput.value),
       vad_threshold: Number(vadThresholdInput.value),
       strict_allowlist_only: strictAllowlistInput.checked,
+      max_episodes_per_series: Number(maxEpisodesPerSeriesInput.value),
       active_skill: activeSkillSelect.value,
       allowed_channels: parseLines(allowedChannelsInput.value),
       blocked_keywords: parseLines(blockedKeywordsInput.value),
@@ -905,7 +908,7 @@
         body: JSON.stringify(payload),
       });
       showToast("Đã lưu cài đặt phụ huynh thành công!", false);
-      await Promise.all([loadHealth(), loadMissionsOverview(false)]);
+      await Promise.all([loadHealth(), loadMissionsOverview(false), loadStories()]);
     } catch (err) {
       showToast(err.message, true);
     }

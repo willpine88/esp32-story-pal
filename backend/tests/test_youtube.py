@@ -246,3 +246,153 @@ def test_import_channel_helpers_and_precached_upsert(tmp_path: Path) -> None:
     assert saved.play_count == 0
     assert saved.last_played_at is None
     storage.close()
+
+
+def test_resolve_story_enforces_series_cap_on_future_downloads(tmp_path: Path) -> None:
+    import asyncio
+
+    storage = Storage(tmp_path / "cap.db")
+    audio_dir = tmp_path / "audio"
+    audio_dir.mkdir()
+
+    # Seed 3 cached episodes of Wolf & 7 Goats (at cap=3)
+    for idx, (sid, title, plays) in enumerate(
+        [
+            ("yt_wolf01", "Sói và bảy chú dê con - Trang trại | KONDOSAN", 7),
+            ("yt_wolf02", "Sói và bảy chú dê con - Ai Cập | KONDOSAN", 5),
+            ("yt_wolf03", "Sói và bảy chú dê con - New York | KONDOSAN", 2),
+        ]
+    ):
+        mp3 = audio_dir / f"{sid}.mp3"
+        mp3.write_bytes(b"ID3" + b"\x00" * 512)
+        storage.upsert_story(
+            story_id=sid,
+            youtube_id=sid[3:],
+            title=title,
+            channel="KONDOSAN Vietnamese - Truyện cổ tích",
+            duration_sec=600,
+            query_hint=title,
+            file_path=str(mp3),
+            size_bytes=mp3.stat().st_size,
+            mark_played=False,
+        )
+        with storage._lock:
+            storage._conn.execute("UPDATE stories SET play_count = ? WHERE id = ?", (plays, sid))
+            storage._conn.commit()
+
+    resolver = YouTubeSafeResolver(
+        storage=storage,
+        audio_dir=audio_dir,
+        stories_meta_dir=tmp_path / "stories",
+        tmp_dir=tmp_path / "tmp",
+    )
+    settings = ParentSettings(max_episodes_per_series=3)
+
+    # Explicit request "kể chuyện Sói và dê" matches Tier-1 cache directly
+    hit = resolver.find_in_cache("kể chuyện Sói và dê", settings)
+    assert hit is not None
+    assert hit.id in {"yt_wolf01", "yt_wolf02", "yt_wolf03"}
+
+    # Request that misses Tier-1 cache and hits Tier-2 YouTube returning a 4th Wolf episode
+    # must NOT trigger a new download when Wolf series is already at cap!
+    search_called = False
+    transcode_called = False
+
+    async def fake_search(_query: str):
+        nonlocal search_called
+        search_called = True
+        return [
+            {
+                "id": "wolf04XXXX",
+                "title": "Sói và bảy chú dê con - Chuyến phiêu lưu Dubai | KONDOSAN",
+                "channel": "KONDOSAN Vietnamese - Truyện cổ tích",
+                "uploader": "KONDOSAN Vietnamese - Truyện cổ tích",
+                "duration": 620,
+                "is_live": False,
+                "live_status": "not_live",
+                "age_limit": 0,
+            }
+        ]
+
+    async def fail_if_called(*_args, **_kwargs):
+        nonlocal transcode_called
+        transcode_called = True
+        raise AssertionError("Should never download a 4th episode when series is at cap!")
+
+    resolver._search_youtube = fake_search  # type: ignore[method-assign]
+    resolver._fetch_video_info = fail_if_called  # type: ignore[method-assign]
+    resolver._start_progressive_transcode = fail_if_called  # type: ignore[method-assign]
+
+    # With allow_series_fallback=True, serves least-played cached episode without downloading
+    res = asyncio.run(
+        resolver.resolve_story(
+            query="Chuyến phiêu lưu thành phố Dubai sa mạc",
+            settings=settings,
+            allow_series_fallback=True,
+        )
+    )
+    assert search_called is True
+    assert transcode_called is False
+    assert res is not None
+    assert res.cached is True
+    assert res.id == "yt_wolf03"  # least played (plays=2)
+
+    # With allow_series_fallback=False, returns None without downloading
+    res_strict = asyncio.run(
+        resolver.resolve_story(
+            query="Chuyến phiêu lưu thành phố Dubai sa mạc",
+            settings=settings,
+            allow_series_fallback=False,
+        )
+    )
+    assert transcode_called is False
+    assert res_strict is None
+    storage.close()
+
+
+def test_import_channel_dry_run_and_seed_helpers(tmp_path: Path, monkeypatch) -> None:
+    import asyncio
+    from app.config import AppConfig
+    from scripts import import_channel as ic
+    from scripts import seed_stories as ss
+
+    assert ss._is_compilation_title("Tuyển tập 10 truyện cổ tích hay nhất") is True
+    assert ss._is_compilation_title("Cổ tích Sọ Dừa | Kể Bé Nghe") is False
+    assert ss._title_matches_query("Truyện cổ tích Sơn Tinh Thủy Tinh cho bé", "Sơn Tinh Thủy Tinh") is True
+    assert ss._title_matches_query("Truyện cổ tích Tấm Cám", "Sơn Tinh Thủy Tinh") is False
+
+    fake_playlist = {
+        "channel": "KONDOSAN Vietnamese - Truyện cổ tích",
+        "uploader_id": "@kondosanvietnamese",
+        "entries": [
+            {
+                "id": f"wolfVid{i:04d}",
+                "title": f"Sói và bảy chú dê con - Tập {i} | KONDOSAN",
+                "duration": 600,
+                "view_count": 10000 - i,
+            }
+            for i in range(8)
+        ]
+        + [
+            {"id": "soloVid0001", "title": "Rùa và Thỏ | KONDOSAN", "duration": 500, "view_count": 5000},
+            {"id": "soloVid0002", "title": "Ba Chú Heo Con | KONDOSAN", "duration": 500, "view_count": 4000},
+        ],
+    }
+
+    async def fake_fetch(_url: str, timeout_sec: float = 120.0):
+        return fake_playlist
+
+    monkeypatch.setattr(ic, "fetch_channel_playlist", fake_fetch)
+
+    cfg = AppConfig(data_dir=tmp_path / "data")
+    summary = asyncio.run(
+        ic.import_channel(
+            channel_url="https://www.youtube.com/@kondosanvietnamese",
+            config=cfg,
+            limit=20,
+            max_per_series=3,
+            dry_run=True,
+        )
+    )
+    assert len(summary.sample_titles) == 5  # 3 wolf + 2 solo
+    assert summary.skipped_series_cap == 5

@@ -37,6 +37,8 @@ from .models import (
     ParentMissionOverviewResponse,
     ParentSettings,
     ParentSettingsUpdate,
+    SeriesCapPruneRemovedItem,
+    SeriesCapPruneResponse,
     StoryInfo,
     TaskApproveRequest,
     TaskDefinition,
@@ -50,7 +52,12 @@ from .models import (
 from .ota import OTAManager
 from .skills import FairyTaleSkill, SkillDependencies, SkillRegistry
 from .storage import Storage
-from .story_selector import select_next_story
+from .story_selector import (
+    count_series_episodes,
+    extract_story_series_key,
+    plan_series_cap_pruning,
+    select_next_story,
+)
 from .streaming import (
     SAFE_ID_RE,
     build_progressive_response,
@@ -153,10 +160,92 @@ def create_app(
 
     limiter = SlidingWindowRateLimiter(max_requests=360, window_sec=60.0)
 
+    def _unlink_story_files(story_id: str) -> int:
+        freed = 0
+        for base_dir, ext in (
+            (cfg.audio_cache_dir, ".mp3"),
+            (cfg.audio_cache_dir, ".mp3.part"),
+            (cfg.stories_meta_dir, ".json"),
+        ):
+            resolved_base = base_dir.resolve()
+            target = (resolved_base / f"{story_id}{ext}").resolve()
+            if str(target).startswith(str(resolved_base) + os.sep) and target.is_file():
+                try:
+                    if ext == ".mp3":
+                        freed += target.stat().st_size
+                    target.unlink()
+                except OSError:
+                    pass
+        return freed
+
+    def _enforce_series_cap_impl(max_per_series: Optional[int] = None) -> SeriesCapPruneResponse:
+        cap = (
+            int(max_per_series)
+            if max_per_series is not None
+            else int(storage.get_settings().max_episodes_per_series)
+        )
+        all_stories = storage.list_stories()
+        series_before = count_series_episodes(all_stories)
+        kept, to_remove = plan_series_cap_pruning(all_stories, cap)
+        removed_items: list[SeriesCapPruneRemovedItem] = []
+        bytes_freed = 0
+        for item in to_remove:
+            if hasattr(yt, "cancel_job"):
+                yt.cancel_job(item.id)
+            deleted = storage.delete_story(item.id)
+            disk_freed = _unlink_story_files(item.id)
+            freed = disk_freed if disk_freed > 0 else int(item.size_bytes)
+            if deleted is not None:
+                bytes_freed += freed
+                skey = extract_story_series_key(item.title, channel=item.channel) or item.id
+                removed_items.append(
+                    SeriesCapPruneRemovedItem(
+                        id=item.id,
+                        title=item.title,
+                        series_key=skey,
+                        play_count=item.play_count,
+                        created_at=item.created_at,
+                        size_bytes=freed,
+                    )
+                )
+                logger.info(
+                    "Series cap (%d) removed %s [series=%s, plays=%d, created=%s, bytes=%d]: %s",
+                    cap,
+                    item.id,
+                    skey,
+                    item.play_count,
+                    item.created_at,
+                    freed,
+                    item.title,
+                )
+        remaining = storage.list_stories()
+        series_after = count_series_episodes(remaining)
+        if removed_items:
+            logger.info(
+                "Series cap enforcement (cap=%d) removed %d episode(s), freed %.2f MB (%d -> %d cached)",
+                cap,
+                len(removed_items),
+                bytes_freed / (1024 * 1024),
+                len(all_stories),
+                len(remaining),
+            )
+        return SeriesCapPruneResponse(
+            ok=True,
+            max_episodes_per_series=cap,
+            removed_count=len(removed_items),
+            bytes_freed=bytes_freed,
+            total_cached_before=len(all_stories),
+            total_cached_after=len(remaining),
+            series_before=series_before,
+            series_after=series_after,
+            removed=removed_items,
+        )
+
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
         if hasattr(yt, "cleanup_orphan_parts"):
             yt.cleanup_orphan_parts()
+        _enforce_series_cap_impl()
         prewarm_task: Optional[asyncio.Task[Any]] = None
         if should_prewarm and hasattr(tts, "prewarm"):
             phrases = build_prewarm_phrases(CURATED_FAIRY_TALES)
@@ -681,9 +770,12 @@ def create_app(
             if patch.active_skill not in valid_ids:
                 raise HTTPException(status_code=400, detail="Unknown active_skill")
         try:
-            return storage.update_settings(patch)
+            updated = storage.update_settings(patch)
         except ValidationError as exc:
             raise HTTPException(status_code=400, detail=str(exc.errors()[0].get("msg", "Invalid settings")))
+        if patch.max_episodes_per_series is not None and updated.max_episodes_per_series > 0:
+            _enforce_series_cap_impl(updated.max_episodes_per_series)
+        return updated
 
     @app.get("/api/parent/history", response_model=list[HistoryEntry])
     async def parent_list_history(limit: int = Query(default=50, ge=1, le=200)) -> list[HistoryEntry]:
@@ -758,20 +850,12 @@ def create_app(
         if not removed:
             raise HTTPException(status_code=404, detail="Story not found")
 
-        # Safely unlink cached MP3, in-progress .part, & metadata within cache directories
-        for base_dir, ext in (
-            (cfg.audio_cache_dir, ".mp3"),
-            (cfg.audio_cache_dir, ".mp3.part"),
-            (cfg.stories_meta_dir, ".json"),
-        ):
-            resolved_base = base_dir.resolve()
-            target = (resolved_base / f"{story_id}{ext}").resolve()
-            if str(target).startswith(str(resolved_base) + os.sep) and target.is_file():
-                try:
-                    target.unlink()
-                except OSError:
-                    pass
+        _unlink_story_files(story_id)
         return {"ok": True, "deleted_id": story_id}
+
+    @app.post("/api/parent/stories/enforce-series-cap", response_model=SeriesCapPruneResponse)
+    async def parent_enforce_series_cap() -> SeriesCapPruneResponse:
+        return _enforce_series_cap_impl()
 
     @app.post("/api/parent/stories/{story_id}/delete")
     async def parent_delete_story_post(story_id: str) -> dict[str, Any]:

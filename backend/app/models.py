@@ -135,6 +135,7 @@ class ParentSettings(BaseModel):
     streak_bonus_carrots: int = Field(default=1, ge=0, le=5)
     parent_confirm_hold_ms: int = Field(default=1500, ge=0, le=5000)
     screen_rotation: ScreenRotation = 90
+    max_episodes_per_series: int = Field(default=3, ge=0, le=50)
 
     @model_validator(mode="after")
     def validate_slot_order(self) -> "ParentSettings":
@@ -176,6 +177,7 @@ class ParentSettingsUpdate(BaseModel):
     streak_bonus_carrots: Optional[int] = Field(default=None, ge=0, le=5)
     parent_confirm_hold_ms: Optional[int] = Field(default=None, ge=0, le=5000)
     screen_rotation: Optional[ScreenRotation] = None
+    max_episodes_per_series: Optional[int] = Field(default=None, ge=0, le=50)
 
 
 class CachedStoryItem(BaseModel):
@@ -190,6 +192,27 @@ class CachedStoryItem(BaseModel):
     created_at: str
     last_played_at: Optional[str] = None
     play_count: int = 0
+
+
+class SeriesCapPruneRemovedItem(BaseModel):
+    id: str
+    title: str
+    series_key: str
+    play_count: int = 0
+    created_at: str = ""
+    size_bytes: int = 0
+
+
+class SeriesCapPruneResponse(BaseModel):
+    ok: bool = True
+    max_episodes_per_series: int
+    removed_count: int = 0
+    bytes_freed: int = 0
+    total_cached_before: int = 0
+    total_cached_after: int = 0
+    series_before: dict[str, int] = Field(default_factory=dict)
+    series_after: dict[str, int] = Field(default_factory=dict)
+    removed: list[SeriesCapPruneRemovedItem] = Field(default_factory=list)
 
 
 class HistoryEntry(BaseModel):

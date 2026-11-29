@@ -344,6 +344,20 @@ class YouTubeSafeResolver:
             return job.part_path.stat().st_size >= self.ready_bytes
         return False
 
+    def _cached_episodes_for_series(self, series_key: str) -> list[CachedStoryItem]:
+        """Return playable cached episodes belonging to ``series_key``."""
+        if not series_key:
+            return []
+        from .story_selector import extract_story_series_key
+
+        matched: list[CachedStoryItem] = []
+        for item in self.storage.list_stories():
+            if not self._has_playable_audio(item.id):
+                continue
+            if extract_story_series_key(item.title, channel=item.channel) == series_key:
+                matched.append(item)
+        return matched
+
     def find_in_cache(
         self,
         query: str,
@@ -920,8 +934,11 @@ class YouTubeSafeResolver:
         *,
         query: str,
         settings: ParentSettings,
+        allow_series_fallback: bool = True,
     ) -> Optional[StoryInfo]:
         """Resolve a fairy tale via Tier 1 local cache or Tier 2 safe progressive YouTube stream."""
+        from .story_selector import extract_story_series_key
+
         clean_query = " ".join(query.strip().split())
         if not clean_query:
             return None
@@ -956,8 +973,10 @@ class YouTubeSafeResolver:
             safe_ranked.append((score_candidate(entry, clean_query, is_allowlisted), entry))
 
         safe_ranked.sort(key=lambda pair: pair[0], reverse=True)
+        max_per_series = max(0, int(getattr(settings, "max_episodes_per_series", 3)))
+        capped_fallback_episodes: list[CachedStoryItem] = []
 
-        for _, candidate in safe_ranked[:3]:
+        for _, candidate in safe_ranked[:5]:
             video_id = str(candidate["id"]).strip()
             story_id = f"yt_{video_id}"
 
@@ -974,6 +993,25 @@ class YouTubeSafeResolver:
                     cached=True,
                     size_bytes=updated.size_bytes,
                 )
+
+            # Enforce per-series episode cap before fetching/downloading new episodes
+            cand_title = str(candidate.get("title") or "")
+            cand_channel = str(candidate.get("channel") or candidate.get("uploader") or "")
+            cand_series = extract_story_series_key(cand_title, channel=cand_channel)
+            if max_per_series > 0 and cand_series:
+                existing_eps = self._cached_episodes_for_series(cand_series)
+                if len(existing_eps) >= max_per_series:
+                    logger.info(
+                        "Skipping download %s (%s): series %r already at cap (%d/%d)",
+                        video_id,
+                        cand_title[:80],
+                        cand_series,
+                        len(existing_eps),
+                        max_per_series,
+                    )
+                    if not capped_fallback_episodes:
+                        capped_fallback_episodes = existing_eps
+                    continue
 
             # Single-video deep metadata + direct audio URL fetch
             full_info = await self._fetch_video_info(video_id)
@@ -996,6 +1034,24 @@ class YouTubeSafeResolver:
                 or candidate.get("uploader")
                 or ""
             )
+
+            # Re-verify series cap using full metadata title/channel before transcoding
+            final_series = extract_story_series_key(title, channel=channel)
+            if max_per_series > 0 and final_series:
+                existing_eps = self._cached_episodes_for_series(final_series)
+                if len(existing_eps) >= max_per_series:
+                    logger.info(
+                        "Skipping download %s (%s) after deep check: series %r already at cap (%d/%d)",
+                        video_id,
+                        title[:80],
+                        final_series,
+                        len(existing_eps),
+                        max_per_series,
+                    )
+                    if not capped_fallback_episodes:
+                        capped_fallback_episodes = existing_eps
+                    continue
+
             duration_sec = int(meta_to_check.get("duration") or candidate.get("duration") or 0)
             direct_url = str((full_info or {}).get("url") or "")
             http_headers = (full_info or {}).get("http_headers")
@@ -1066,5 +1122,31 @@ class YouTubeSafeResolver:
                 cached=False,
                 size_bytes=saved.size_bytes,
             )
+
+        # If all matching candidates belonged to a series already at cap, serve an
+        # existing cached episode (least-played first) for explicit requests instead of failing.
+        if allow_series_fallback and capped_fallback_episodes:
+            eligible: list[CachedStoryItem] = []
+            for ep in capped_fallback_episodes:
+                if settings.strict_allowlist_only and not matches_allowlist(
+                    ep.channel, "", settings.allowed_channels
+                ):
+                    continue
+                tl = f"{ep.title} {ep.channel}".lower()
+                if _contains_blocked_keyword(tl, fold_vietnamese(tl), settings.blocked_keywords):
+                    continue
+                eligible.append(ep)
+            if eligible:
+                eligible.sort(key=lambda s: (s.play_count, s.last_played_at or "", s.id))
+                chosen = self.storage.mark_story_played(eligible[0].id) or eligible[0]
+                return StoryInfo(
+                    id=chosen.id,
+                    title=chosen.title,
+                    channel=chosen.channel,
+                    duration_sec=chosen.duration_sec,
+                    audio_url=chosen.audio_url,
+                    cached=True,
+                    size_bytes=chosen.size_bytes,
+                )
 
         return None

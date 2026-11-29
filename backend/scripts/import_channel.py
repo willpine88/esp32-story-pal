@@ -29,6 +29,7 @@ if str(BACKEND_ROOT) not in sys.path:
 from app.config import AppConfig
 from app.models import ParentSettingsUpdate
 from app.storage import Storage
+from app.story_selector import count_series_episodes, extract_story_series_key
 from app.youtube import (
     MAX_DURATION_SEC,
     MIN_DURATION_SEC,
@@ -124,6 +125,7 @@ class ImportSummary:
     remaining_candidates: int = 0
     downloaded: int = 0
     skipped_existing: int = 0
+    skipped_series_cap: int = 0
     rejected_deep: int = 0
     failed: int = 0
     flat_rejected_reasons: dict[str, int] = field(default_factory=dict)
@@ -158,6 +160,7 @@ async def import_channel(
     channel_url: str,
     config: AppConfig,
     limit: Optional[int] = None,
+    max_per_series: Optional[int] = None,
     sort_mode: str = "popular",
     concurrency: int = 2,
     delay_sec: float = 1.5,
@@ -265,16 +268,34 @@ async def import_channel(
             sort_mode,
         )
 
+        effective_cap = (
+            max(0, int(max_per_series))
+            if max_per_series is not None
+            else max(0, int(settings.max_episodes_per_series))
+        )
+        series_counts: Counter[str] = Counter(count_series_episodes(storage.list_stories()))
+
         if dry_run:
-            for entry in ordered_entries[:target_limit]:
+            dry_counts = Counter(series_counts)
+            for entry in ordered_entries:
+                if len(summary.sample_titles) >= target_limit:
+                    break
                 title = unicodedata.normalize("NFC", str(entry.get("title") or ""))
+                ch = str(entry.get("channel") or entry.get("uploader") or channel_name or "")
+                skey = extract_story_series_key(title, channel=ch) or str(entry.get("id") or "")
+                if effective_cap > 0 and dry_counts[skey] >= effective_cap:
+                    summary.skipped_series_cap += 1
+                    continue
+                dry_counts[skey] += 1
                 summary.sample_titles.append(title)
-            summary.remaining_candidates = max(0, summary.safe_candidates - target_limit)
+            summary.remaining_candidates = max(
+                0, summary.safe_candidates - len(summary.sample_titles) - summary.skipped_series_cap
+            )
             return summary
 
         # Phase 1: Walk ordered candidates and separate already-cached vs to-download
-        # We pull slightly more candidates than needed only if deep-check rejects some.
-        queue: list[dict[str, Any]] = []
+        # Enforce per-series episode cap while queuing so one series cannot flood the cache.
+        queue: list[tuple[dict[str, Any], str]] = []
         cursor = 0
         while cursor < len(ordered_entries) and (summary.skipped_existing + len(queue)) < target_limit:
             candidate = ordered_entries[cursor]
@@ -288,7 +309,14 @@ async def import_channel(
                 if len(summary.sample_titles) < 12:
                     summary.sample_titles.append(existing.title)
                 continue
-            queue.append(candidate)
+            cand_title = unicodedata.normalize("NFC", str(candidate.get("title") or video_id))
+            cand_ch = str(candidate.get("channel") or candidate.get("uploader") or channel_name or "")
+            skey = extract_story_series_key(cand_title, channel=cand_ch) or story_id
+            if effective_cap > 0 and series_counts[skey] >= effective_cap:
+                summary.skipped_series_cap += 1
+                continue
+            series_counts[skey] += 1
+            queue.append((candidate, skey))
 
         # Keep overflow entries handy in case deep check rejects any queued item
         overflow = ordered_entries[cursor:]
@@ -297,7 +325,7 @@ async def import_channel(
         sem = asyncio.Semaphore(max(1, concurrency))
         deep_reasons: Counter[str] = Counter()
 
-        async def pop_overflow() -> Optional[dict[str, Any]]:
+        async def pop_overflow() -> Optional[tuple[dict[str, Any], str]]:
             async with overflow_lock:
                 while overflow:
                     cand = overflow.pop(0)
@@ -309,12 +337,26 @@ async def import_channel(
                         async with stats_lock:
                             summary.skipped_existing += 1
                         continue
-                    return cand
+                    ctitle = unicodedata.normalize("NFC", str(cand.get("title") or vid))
+                    cch = str(cand.get("channel") or cand.get("uploader") or channel_name or "")
+                    cskey = extract_story_series_key(ctitle, channel=cch) or sid
+                    if effective_cap > 0 and series_counts[cskey] >= effective_cap:
+                        async with stats_lock:
+                            summary.skipped_series_cap += 1
+                        continue
+                    series_counts[cskey] += 1
+                    return cand, cskey
                 return None
 
-        async def process_slot(initial_candidate: dict[str, Any], slot_num: int) -> None:
-            candidate: Optional[dict[str, Any]] = initial_candidate
-            while candidate is not None:
+        async def release_series_slot(skey: str) -> None:
+            async with overflow_lock:
+                if series_counts[skey] > 0:
+                    series_counts[skey] -= 1
+
+        async def process_slot(initial_pair: tuple[dict[str, Any], str], slot_num: int) -> None:
+            current: Optional[tuple[dict[str, Any], str]] = initial_pair
+            while current is not None:
+                candidate, reserved_skey = current
                 video_id = str(candidate["id"]).strip()
                 story_id = f"yt_{video_id}"
 
@@ -339,13 +381,40 @@ async def import_channel(
                                     reason,
                                     candidate.get("title"),
                                 )
+                                await release_series_slot(reserved_skey)
                                 async with stats_lock:
                                     summary.rejected_deep += 1
                                     deep_reasons[reason.split(":")[0]] += 1
                                 if delay_sec > 0:
                                     await asyncio.sleep(min(delay_sec, 1.0))
-                                candidate = await pop_overflow()
+                                current = await pop_overflow()
                                 continue
+
+                            full_title = unicodedata.normalize(
+                                "NFC", str(full_info.get("title") or candidate.get("title") or video_id)
+                            )
+                            full_ch = str(
+                                full_info.get("channel")
+                                or full_info.get("uploader")
+                                or channel_name
+                                or ""
+                            )
+                            full_skey = extract_story_series_key(full_title, channel=full_ch) or story_id
+                            if full_skey != reserved_skey and effective_cap > 0:
+                                async with overflow_lock:
+                                    if series_counts[reserved_skey] > 0:
+                                        series_counts[reserved_skey] -= 1
+                                    if series_counts[full_skey] >= effective_cap:
+                                        capped_after_deep = True
+                                    else:
+                                        series_counts[full_skey] += 1
+                                        reserved_skey = full_skey
+                                        capped_after_deep = False
+                                if capped_after_deep:
+                                    async with stats_lock:
+                                        summary.skipped_series_cap += 1
+                                    current = await pop_overflow()
+                                    continue
 
                     last_err: Optional[Exception] = None
                     mp3_path: Optional[Path] = None
@@ -370,6 +439,7 @@ async def import_channel(
                                 await asyncio.sleep(max(2.0, delay_sec * 2))
 
                     if mp3_path is None:
+                        await release_series_slot(reserved_skey)
                         async with stats_lock:
                             summary.failed += 1
                             summary.failed_ids.append(video_id)
@@ -453,8 +523,8 @@ async def import_channel(
                     return
 
         tasks = [
-            asyncio.create_task(process_slot(cand, i + 1))
-            for i, cand in enumerate(queue)
+            asyncio.create_task(process_slot(pair, i + 1))
+            for i, pair in enumerate(queue)
         ]
         if tasks:
             await asyncio.gather(*tasks)
@@ -465,6 +535,7 @@ async def import_channel(
             summary.safe_candidates
             - summary.downloaded
             - summary.skipped_existing
+            - summary.skipped_series_cap
             - summary.rejected_deep
             - summary.failed,
         )
@@ -486,6 +557,12 @@ def build_parser() -> argparse.ArgumentParser:
         type=int,
         default=None,
         help="Max stories to cache (default: all if <=100 safe videos, else 60; 0 = unlimited)",
+    )
+    parser.add_argument(
+        "--max-per-series",
+        type=int,
+        default=None,
+        help="Max cached episodes per series (default: ParentSettings.max_episodes_per_series; 0 = unlimited)",
     )
     parser.add_argument(
         "--sort",
@@ -536,6 +613,7 @@ def main(argv: Optional[list[str]] = None) -> int:
             channel_url=args.channel_url,
             config=config,
             limit=args.limit,
+            max_per_series=args.max_per_series,
             sort_mode=args.sort,
             concurrency=max(1, min(args.concurrency, 4)),
             delay_sec=max(0.0, args.delay),
@@ -558,6 +636,7 @@ def main(argv: Optional[list[str]] = None) -> int:
         print(
             f"Results:          downloaded={summary.downloaded}, "
             f"skipped_existing={summary.skipped_existing}, "
+            f"skipped_series_cap={summary.skipped_series_cap}, "
             f"rejected_deep={summary.rejected_deep}, "
             f"failed={summary.failed}"
         )
