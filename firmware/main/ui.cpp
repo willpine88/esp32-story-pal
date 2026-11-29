@@ -169,6 +169,7 @@ int64_t s_touch_gaze_until_us = 0;
 float s_touch_gaze_x = 0.0f;
 float s_touch_gaze_y = 0.0f;
 int64_t s_play_bar_until_us = 0;
+int s_applied_rotation = -1;
 
 /* Sensitive Parent action press-and-hold (default 1.5s, configurable) */
 enum HoldAction {
@@ -1036,13 +1037,14 @@ void refresh_parent_screen_content(const app_state_snapshot_t &snap)
     snprintf(sbuf, sizeof(sbuf),
              "v%s (%s) • %s\n"
              "IP: %s (%d dBm)\n"
-             "Âm lượng: %d%% • %s",
+             "Âm lượng: %d%% • Xoay: %d° • %s",
              STORY_PAL_APP_VERSION,
              snap.ota_valid_marked ? "OTA OK" : "Chờ",
              tline,
              snap.wifi_connected ? snap.ip_str : "—",
              snap.rssi,
              snap.current_volume,
+             snap.cfg.screen_rotation,
              snap.backend_ok ? "Sẵn sàng" : "Mất kết nối");
     lv_label_set_text(s_parent_info, sbuf);
 
@@ -1212,6 +1214,17 @@ void ui_tick_cb(lv_timer_t *)
     app_state_get(&snap);
     int64_t now = esp_timer_get_time();
     s_anim_tick++;
+
+    /* Apply live hardware display + touch rotation whenever config changes */
+    if (snap.cfg.screen_rotation != s_applied_rotation) {
+        if (bsp_display_set_rotation_deg(snap.cfg.screen_rotation) == ESP_OK) {
+            s_applied_rotation = snap.cfg.screen_rotation;
+            s_touch_down = false;
+            s_swipe_handled = false;
+            s_touch_gaze_until_us = 0;
+            if (s_hold_action != HOLD_NONE) cancel_parent_hold();
+        }
+    }
 
     int loc_h = -1, loc_m = -1;
     day_slot_t slot = time_of_day_current_slot(&snap.cfg.day_slots, &loc_h, &loc_m);
@@ -1730,6 +1743,13 @@ void ui_init(void)
     lv_label_set_text(s_notice_lbl, "");
     lv_obj_set_style_text_font(s_notice_lbl, &f16, 0);
     lv_obj_set_style_text_color(s_notice_lbl, C_CREAM, 0);
+
+    /* Apply saved/default hardware display + touch rotation before backlight turns on */
+    device_config_t init_cfg;
+    app_state_get_config(&init_cfg);
+    if (bsp_display_set_rotation_deg(init_cfg.screen_rotation) == ESP_OK) {
+        s_applied_rotation = init_cfg.screen_rotation;
+    }
 
     apply_brightness(kBrightNormal);
     lv_timer_create(ui_tick_cb, 40, nullptr);          /* 25 FPS smooth face animation */

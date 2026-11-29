@@ -34,6 +34,7 @@ TaskIcon = Literal["eat", "brush", "tidy", "bedtime", "star"]
 TaskRunStatus = Literal["running", "pending_approval", "approved_good", "approved_bad", "cancelled"]
 ApprovalOutcome = Literal["good", "bad", "cancel"]
 ListeningBlockedReason = Literal["", "no_carrots", "daily_cap"]
+ScreenRotation = Literal[0, 90, 180, 270]
 
 
 class StoryInfo(BaseModel):
@@ -133,6 +134,7 @@ class ParentSettings(BaseModel):
     streak_bonus_days: int = Field(default=3, ge=2, le=14)
     streak_bonus_carrots: int = Field(default=1, ge=0, le=5)
     parent_confirm_hold_ms: int = Field(default=1500, ge=0, le=5000)
+    screen_rotation: ScreenRotation = 90
 
     @model_validator(mode="after")
     def validate_slot_order(self) -> "ParentSettings":
@@ -173,6 +175,7 @@ class ParentSettingsUpdate(BaseModel):
     streak_bonus_days: Optional[int] = Field(default=None, ge=2, le=14)
     streak_bonus_carrots: Optional[int] = Field(default=None, ge=0, le=5)
     parent_confirm_hold_ms: Optional[int] = Field(default=None, ge=0, le=5000)
+    screen_rotation: Optional[ScreenRotation] = None
 
 
 class CachedStoryItem(BaseModel):
@@ -229,6 +232,7 @@ class DeviceConfigResponse(BaseModel):
     stars_per_carrot: int = 5
     daily_listening_cap: int = 6
     parent_confirm_hold_ms: int = 1500
+    screen_rotation: ScreenRotation = 90
 
 
 class HealthResponse(BaseModel):
@@ -369,6 +373,7 @@ class MissionRules(BaseModel):
     stars_per_carrot: int = 5
     daily_listening_cap: int = 6
     parent_confirm_hold_ms: int = 1500
+    screen_rotation: ScreenRotation = 90
     max_daily_deduction: int = 2
     onboarding_days: int = 7
     streak_bonus_days: int = 3

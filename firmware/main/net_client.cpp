@@ -393,6 +393,7 @@ bool net_client_fetch_config(void)
     const cJSON *j_stars = cJSON_GetObjectItemCaseSensitive(root, "stars_per_carrot");
     const cJSON *j_cap = cJSON_GetObjectItemCaseSensitive(root, "daily_listening_cap");
     const cJSON *j_hold = cJSON_GetObjectItemCaseSensitive(root, "parent_confirm_hold_ms");
+    const cJSON *j_rot = cJSON_GetObjectItemCaseSensitive(root, "screen_rotation");
 
     if (cJSON_IsNumber(j_vol)) cfg.max_volume = j_vol->valueint;
     if (cJSON_IsNumber(j_sleep)) cfg.sleep_timer_minutes = j_sleep->valueint;
@@ -405,6 +406,10 @@ bool net_client_fetch_config(void)
     if (cJSON_IsNumber(j_stars)) cfg.stars_per_carrot = j_stars->valueint;
     if (cJSON_IsNumber(j_cap)) cfg.daily_listening_cap = j_cap->valueint;
     if (cJSON_IsNumber(j_hold)) cfg.parent_confirm_hold_ms = j_hold->valueint;
+    if (cJSON_IsNumber(j_rot)) {
+        int r = j_rot->valueint;
+        if (r == 0 || r == 90 || r == 180 || r == 270) cfg.screen_rotation = r;
+    }
 
     /* Optional configurable day-slot boundaries from backend (falls back to Kconfig defaults) */
     const cJSON *j_sm = cJSON_GetObjectItemCaseSensitive(root, "slot_morning_start");

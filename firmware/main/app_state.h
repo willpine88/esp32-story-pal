@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define STORY_PAL_APP_VERSION "0.5.0"
+#define STORY_PAL_APP_VERSION "0.5.1"
 #define MAX_MISSION_TASKS 4
 
 typedef enum {
@@ -49,6 +49,7 @@ typedef struct {
     int stars_per_carrot;
     int daily_listening_cap;
     int parent_confirm_hold_ms;
+    int screen_rotation;
 } device_config_t;
 
 typedef struct {

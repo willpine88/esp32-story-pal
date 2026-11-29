@@ -340,6 +340,16 @@ def test_configurable_settings_and_device_endpoints_require_token(tmp_path: Path
     assert client.get("/api/device/missions/sync").status_code == 401
     assert client.post("/api/device/tasks/start", json={"task_id": "eat"}).status_code == 401
 
+    # Default screen_rotation is 90 deg CW
+    init_settings = client.get("/api/parent/settings").json()
+    assert init_settings["screen_rotation"] == 90
+    init_dcfg = client.get("/api/device/config", headers={"X-Device-Token": "dev-tok"}).json()
+    assert init_dcfg["screen_rotation"] == 90
+
+    # Invalid screen_rotation is rejected (only 0, 90, 180, 270 allowed)
+    bad_rot = client.post("/api/parent/settings", json={"screen_rotation": 45})
+    assert bad_rot.status_code == 422
+
     # Update all configurable numbers via Parent Settings
     upd = client.post(
         "/api/parent/settings",
@@ -354,6 +364,7 @@ def test_configurable_settings_and_device_endpoints_require_token(tmp_path: Path
             "streak_bonus_days": 4,
             "streak_bonus_carrots": 2,
             "parent_confirm_hold_ms": 0,
+            "screen_rotation": 270,
         },
     )
     assert upd.status_code == 200
@@ -363,6 +374,7 @@ def test_configurable_settings_and_device_endpoints_require_token(tmp_path: Path
     assert data["stars_per_carrot"] == 3
     assert data["daily_listening_cap"] == 8
     assert data["parent_confirm_hold_ms"] == 0
+    assert data["screen_rotation"] == 270
 
     # Update task definition
     t_upd = client.post(
@@ -379,9 +391,17 @@ def test_configurable_settings_and_device_endpoints_require_token(tmp_path: Path
     assert dcfg["stars_per_carrot"] == 3
     assert dcfg["daily_listening_cap"] == 8
     assert dcfg["parent_confirm_hold_ms"] == 0
+    assert dcfg["screen_rotation"] == 270
 
     dsync = client.get("/api/device/missions/sync", headers={"X-Device-Token": "dev-tok"}).json()
     assert dsync["rules"]["parent_confirm_hold_ms"] == 0
+    assert dsync["rules"]["screen_rotation"] == 270
+
+    # Verify all 4 valid orientations are accepted
+    for angle in (0, 90, 180, 270):
+        r = client.post("/api/parent/settings", json={"screen_rotation": angle})
+        assert r.status_code == 200
+        assert r.json()["screen_rotation"] == angle
 
     # Device start + approve works end-to-end
     drun = client.post(

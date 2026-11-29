@@ -37,6 +37,7 @@
 
   const maxVolInput = document.getElementById("max-volume");
   const maxVolVal = document.getElementById("max-volume-val");
+  const screenRotationSelect = document.getElementById("screen-rotation");
   const sleepTimerInput = document.getElementById("sleep-timer");
   const vadSilenceInput = document.getElementById("vad-silence");
   const vadThresholdInput = document.getElementById("vad-threshold");
@@ -639,6 +640,7 @@
 
     maxVolInput.value = String(settings.max_volume);
     maxVolVal.textContent = String(settings.max_volume);
+    screenRotationSelect.value = String(settings.screen_rotation ?? 90);
     sleepTimerInput.value = String(settings.sleep_timer_minutes);
     vadSilenceInput.value = String(settings.vad_silence_ms);
     vadThresholdInput.value = String(settings.vad_threshold);
@@ -881,6 +883,7 @@
       streak_bonus_days: Number(streakBonusDaysInput.value),
       streak_bonus_carrots: Number(streakBonusCarrotsInput.value),
       parent_confirm_hold_ms: Number(parentConfirmHoldMsInput.value),
+      screen_rotation: Number(screenRotationSelect.value),
       max_volume: Number(maxVolInput.value),
       sleep_timer_minutes: Number(sleepTimerInput.value),
       vad_silence_ms: Number(vadSilenceInput.value),

@@ -264,6 +264,7 @@ def create_app(
             stars_per_carrot=settings.stars_per_carrot,
             daily_listening_cap=settings.daily_listening_cap,
             parent_confirm_hold_ms=settings.parent_confirm_hold_ms,
+            screen_rotation=settings.screen_rotation,
         )
 
     async def _synthesize_best_effort(text: str) -> str:

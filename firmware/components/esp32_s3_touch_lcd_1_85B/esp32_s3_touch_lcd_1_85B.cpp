@@ -24,6 +24,7 @@ static lv_indev_t *input;
 static bool backlight_ready, display_started, port_initialized;
 static bool backlight_released;
 static int brightness = CONFIG_BSP_LCD_BRIGHTNESS;
+static int display_rotation_deg = 0;
 static SemaphoreHandle_t sd_mutex;
 static sdmmc_card_t *sdcard;
 static unsigned sd_leases;
@@ -1384,9 +1385,86 @@ failed:
 lv_display_t *bsp_display_get(void) { return display; }
 lv_indev_t *bsp_display_get_input_dev(void) { return input; }
 esp_lcd_touch_handle_t bsp_touch_get_handle(void) { return touch; }
+esp_err_t bsp_display_set_rotation_deg(int degrees)
+{
+    bool swap_xy = false;
+    bool mirror_x = false;
+    bool mirror_y = false;
+    switch (degrees) {
+    case 0:
+        swap_xy = false;
+        mirror_x = false;
+        mirror_y = false;
+        break;
+    case 90:
+        /* 90 deg CW: X_phys = (W-1) - y_L, Y_phys = x_L (MADCTL MV|MX = 0x60) */
+        swap_xy = true;
+        mirror_x = true;
+        mirror_y = false;
+        break;
+    case 180:
+        /* 180 deg: X_phys = (W-1) - x_L, Y_phys = (H-1) - y_L (MADCTL MX|MY = 0xC0) */
+        swap_xy = false;
+        mirror_x = true;
+        mirror_y = true;
+        break;
+    case 270:
+        /* 270 deg CW (90 deg CCW): X_phys = y_L, Y_phys = (H-1) - x_L (MADCTL MV|MY = 0xA0) */
+        swap_xy = true;
+        mirror_x = false;
+        mirror_y = true;
+        break;
+    default:
+        return ESP_ERR_INVALID_ARG;
+    }
+
+    if (!panel || !lcd_io) return ESP_ERR_INVALID_STATE;
+
+    /* Drain any in-flight QSPI DMA transfer before switching ST77916 MADCTL. */
+    esp_err_t ret = esp_lcd_panel_io_tx_param(lcd_io, -1, nullptr, 0);
+    if (ret != ESP_OK) return ret;
+
+    ret = esp_lcd_panel_swap_xy(panel, swap_xy);
+    if (ret != ESP_OK) return ret;
+    ret = esp_lcd_panel_mirror(panel, mirror_x, mirror_y);
+    if (ret != ESP_OK) return ret;
+
+    /* Apply the exact inverse touch mapping in esp_lcd_touch (which mirrors
+     * before swapping, so the same swap_xy/mirror_x/mirror_y tuple maps raw
+     * CST816S physical coordinates directly into logical display coordinates). */
+    if (touch) {
+        esp_lcd_touch_set_swap_xy(touch, swap_xy);
+        esp_lcd_touch_set_mirror_x(touch, mirror_x);
+        esp_lcd_touch_set_mirror_y(touch, mirror_y);
+    }
+
+    display_rotation_deg = degrees;
+    if (display) {
+        lv_obj_t *scr = lv_display_get_screen_active(display);
+        if (scr) lv_obj_invalidate(scr);
+    }
+
+    ESP_LOGI(TAG, "Hardware display & touch rotation set to %d deg CW (swap_xy=%d mirror_x=%d mirror_y=%d)",
+             degrees, (int)swap_xy, (int)mirror_x, (int)mirror_y);
+    return ESP_OK;
+}
+
+int bsp_display_get_rotation_deg(void)
+{
+    return display_rotation_deg;
+}
+
 void bsp_display_rotate(lv_display_t *disp, lv_disp_rotation_t rotation)
 {
-    lv_display_set_rotation(disp, rotation);
+    (void)disp;
+    int deg = 0;
+    switch (rotation) {
+    case LV_DISPLAY_ROTATION_90:  deg = 90; break;
+    case LV_DISPLAY_ROTATION_180: deg = 180; break;
+    case LV_DISPLAY_ROTATION_270: deg = 270; break;
+    default:                      deg = 0; break;
+    }
+    bsp_display_set_rotation_deg(deg);
 }
 bool bsp_display_lock(uint32_t timeout_ms)
 {

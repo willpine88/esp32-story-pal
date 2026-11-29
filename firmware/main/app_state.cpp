@@ -22,6 +22,12 @@ int clamp_int(int v, int lo, int hi)
     return v;
 }
 
+int normalize_screen_rotation(int deg)
+{
+    if (deg == 0 || deg == 90 || deg == 180 || deg == 270) return deg;
+    return 90;
+}
+
 void seed_default_tasks_locked(void)
 {
     s_state.task_count = 4;
@@ -65,6 +71,10 @@ void load_wallet_nvs_locked(void)
     if (nvs_get_i32(h, "turns", &v) == ESP_OK && v >= 0 && v <= 50) {
         s_state.wallet.turns_used_today = (int)v;
     }
+    if (nvs_get_i32(h, "screen_rot", &v) == ESP_OK &&
+        (v == 0 || v == 90 || v == 180 || v == 270)) {
+        s_state.cfg.screen_rotation = (int)v;
+    }
     nvs_close(h);
 }
 
@@ -75,6 +85,15 @@ void save_wallet_nvs_values(int carrots, int stars, int turns)
     nvs_set_i32(h, "carrots", carrots);
     nvs_set_i32(h, "stars", stars);
     nvs_set_i32(h, "turns", turns);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void save_screen_rotation_nvs(int degrees)
+{
+    nvs_handle_t h = 0;
+    if (nvs_open("mission", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_i32(h, "screen_rot", degrees);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -118,6 +137,7 @@ void app_state_init(void)
     s_state.cfg.stars_per_carrot = 5;
     s_state.cfg.daily_listening_cap = 6;
     s_state.cfg.parent_confirm_hold_ms = 1500;
+    s_state.cfg.screen_rotation = 90;
     utf8_copy(s_state.cfg.active_skill, sizeof(s_state.cfg.active_skill), "fairy_tale");
     day_slot_config_defaults(&s_state.cfg.day_slots);
     utf8_copy(s_state.backend_host, sizeof(s_state.backend_host), CONFIG_STORY_PAL_SERVER_HOST);
@@ -196,7 +216,10 @@ void app_state_set_backend(const char *host, bool ok)
 void app_state_set_config(const device_config_t *cfg)
 {
     if (!cfg || !s_lock) return;
+    bool rot_changed = false;
+    int new_rot = 90;
     xSemaphoreTake(s_lock, portMAX_DELAY);
+    int prev_rot = s_state.cfg.screen_rotation;
     s_state.cfg = *cfg;
     s_state.cfg.max_volume = clamp_int(s_state.cfg.max_volume, 10, 100);
     s_state.cfg.vad_silence_ms = clamp_int(s_state.cfg.vad_silence_ms, 500, 5000);
@@ -205,6 +228,11 @@ void app_state_set_config(const device_config_t *cfg)
     s_state.cfg.stars_per_carrot = clamp_int(s_state.cfg.stars_per_carrot, 1, 20);
     s_state.cfg.daily_listening_cap = clamp_int(s_state.cfg.daily_listening_cap, 1, 30);
     s_state.cfg.parent_confirm_hold_ms = clamp_int(s_state.cfg.parent_confirm_hold_ms, 0, 5000);
+    s_state.cfg.screen_rotation = normalize_screen_rotation(s_state.cfg.screen_rotation);
+    if (s_state.cfg.screen_rotation != prev_rot) {
+        rot_changed = true;
+        new_rot = s_state.cfg.screen_rotation;
+    }
     if (!day_slot_config_is_valid(&s_state.cfg.day_slots)) {
         day_slot_config_defaults(&s_state.cfg.day_slots);
     }
@@ -212,6 +240,9 @@ void app_state_set_config(const device_config_t *cfg)
         s_state.current_volume = s_state.cfg.max_volume;
     }
     xSemaphoreGive(s_lock);
+    if (rot_changed) {
+        save_screen_rotation_nvs(new_rot);
+    }
 }
 
 void app_state_get_config(device_config_t *out)
