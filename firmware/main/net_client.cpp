@@ -140,29 +140,44 @@ void on_wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
         s_wifi_up = true;
         app_state_set_wifi(true, ip_buf, rssi);
         ESP_LOGI(TAG, "Wi-Fi connected! IP=%s RSSI=%d dBm", ip_buf, rssi);
-        time_of_day_start_sntp();
     }
 }
 
 void net_bootstrap_task(void *)
 {
     bool resolved_once = false;
+    bool reported_synced_time = false;
     while (true) {
         if (s_wifi_up) {
             wifi_ap_record_t ap = {};
             if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
-                app_state_snapshot_t snap;
-                app_state_get(&snap);
-                app_state_set_wifi(true, snap.ip_str, ap.rssi);
+                auto *snap = (app_state_snapshot_t *)heap_caps_malloc(
+                    sizeof(app_state_snapshot_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                if (snap) {
+                    app_state_get(snap);
+                    app_state_set_wifi(true, snap->ip_str, ap.rssi);
+                    heap_caps_free(snap);
+                }
             }
             if (!resolved_once) {
                 resolve_backend_host();
                 resolved_once = true;
             }
-            if (!net_client_fetch_config()) {
+            bool had_time = time_of_day_is_synced();
+            bool cfg_ok = net_client_fetch_config();
+            if (!cfg_ok) {
                 /* Retry mDNS / fallback resolution if backend unreachable */
                 resolve_backend_host();
-                net_client_fetch_config();
+                cfg_ok = net_client_fetch_config();
+            }
+            if (cfg_ok) {
+                /* Start SNTP safely from net_sync task (never inside 2KB sys_evt callback). */
+                time_of_day_start_sntp();
+                if (!had_time && !reported_synced_time && time_of_day_is_synced()) {
+                    reported_synced_time = true;
+                    vTaskDelay(pdMS_TO_TICKS(2000));
+                    continue;
+                }
             }
             vTaskDelay(pdMS_TO_TICKS(s_ota_marked_valid ? 60000 : 4000));
         } else {
@@ -240,7 +255,7 @@ void net_client_start(void)
     esp_wifi_set_ps(WIFI_PS_NONE); /* Low latency for voice POST & audio streaming */
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    xTaskCreatePinnedToCore(net_bootstrap_task, "net_sync", 6144, nullptr, 4, nullptr, 1);
+    xTaskCreatePinnedToCore(net_bootstrap_task, "net_sync", 8192, nullptr, 4, nullptr, 1);
 }
 
 bool net_client_is_wifi_ready(void)
@@ -285,13 +300,16 @@ static const char *mode_short_name(app_mode_t m)
 bool net_client_fetch_config(void)
 {
     if (!s_wifi_up) return false;
-    char body[1536];
+    constexpr size_t kBodyCap = 1536;
+    auto *body = (char *)heap_caps_malloc(kBodyCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!body) return false;
     int status = 0;
 
-    app_state_snapshot_t snap;
-    app_state_get(&snap);
+    device_config_t cfg;
+    app_state_get_config(&cfg);
+    app_mode_t cur_mode = app_state_get_mode();
     int loc_h = -1, loc_m = -1;
-    day_slot_t slot = time_of_day_current_slot(&snap.cfg.day_slots, &loc_h, &loc_m);
+    day_slot_t slot = time_of_day_current_slot(&cfg.day_slots, &loc_h, &loc_m);
     const day_slot_info_t *sinfo = time_of_day_slot_info(slot);
     char time_buf[24];
     if (loc_h >= 0 && loc_h <= 23 && loc_m >= 0 && loc_m <= 59) {
@@ -301,21 +319,22 @@ bool net_client_fetch_config(void)
     }
     char path[160];
     snprintf(path, sizeof(path), "/api/device/config?fw=%s&mode=%s&slot=%s&time=%s",
-             STORY_PAL_APP_VERSION, mode_short_name(snap.mode), sinfo->key, time_buf);
+             STORY_PAL_APP_VERSION, mode_short_name(cur_mode), sinfo->key, time_buf);
 
-    if (!http_get_json(path, true, 5000, body, sizeof(body), &status)) {
+    if (!http_get_json(path, true, 5000, body, kBodyCap, &status)) {
         ESP_LOGW(TAG, "GET /api/device/config failed (HTTP %d)", status);
+        heap_caps_free(body);
         app_state_set_backend(s_resolved_label, false);
         return false;
     }
 
     cJSON *root = cJSON_Parse(body);
+    heap_caps_free(body);
     if (!root || !cJSON_IsObject(root)) {
         cJSON_Delete(root);
         return false;
     }
 
-    device_config_t cfg;
     app_state_get_config(&cfg);
     const cJSON *j_vol = cJSON_GetObjectItemCaseSensitive(root, "max_volume");
     const cJSON *j_sleep = cJSON_GetObjectItemCaseSensitive(root, "sleep_timer_minutes");

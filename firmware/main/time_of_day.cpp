@@ -23,28 +23,12 @@ std::atomic<bool> s_sntp_started{false};
 std::atomic<bool> s_sntp_synced{false};
 std::atomic<bool> s_time_synced{false};
 
-void log_current_local_time(const char *source)
-{
-    time_t now = time(nullptr);
-    struct tm tm_loc = {};
-    localtime_r(&now, &tm_loc);
-    day_slot_config_t def_cfg;
-    day_slot_config_defaults(&def_cfg);
-    day_slot_t slot = time_of_day_classify(tm_loc.tm_hour, tm_loc.tm_min, &def_cfg);
-    const day_slot_info_t *info = time_of_day_slot_info(slot);
-    ESP_LOGI(TAG, "Time synced (%s): %04d-%02d-%02d %02d:%02d:%02d local -> slot=%s (%s)",
-             source,
-             tm_loc.tm_year + 1900, tm_loc.tm_mon + 1, tm_loc.tm_mday,
-             tm_loc.tm_hour, tm_loc.tm_min, tm_loc.tm_sec,
-             info->key, info->vn_label);
-}
-
 void on_sntp_sync(struct timeval *tv)
 {
+    /* Runs inside LwIP tcpip_thread (limited stack): only set atomic flags here. */
     if (tv && tv->tv_sec >= kMinValidEpoch) {
         s_sntp_synced.store(true);
         s_time_synced.store(true);
-        log_current_local_time("SNTP");
     }
 }
 
@@ -187,6 +171,7 @@ void time_of_day_start_sntp(void)
         cfg.servers[1] = secondary;
     }
 #endif
+    cfg.wait_for_sync = false;
     cfg.sync_cb = on_sntp_sync;
     esp_err_t err = esp_netif_sntp_init(&cfg);
     if (err == ESP_OK) {
@@ -220,16 +205,14 @@ bool time_of_day_sync_from_http_date(const char *http_date)
     int64_t epoch = days * 86400LL + (int64_t)hour * 3600LL + (int64_t)min * 60LL + (int64_t)sec;
     if (epoch < (int64_t)kMinValidEpoch) return false;
 
-    /* Prefer SNTP once SNTP has synced; otherwise apply backend HTTP Date immediately */
+    /* Prefer SNTP once SNTP has synced; otherwise apply backend HTTP Date immediately.
+     * Keep this callback stack-minimal (called from esp_http_client header handler). */
     if (!s_sntp_synced.load()) {
         struct timeval tv = {};
         tv.tv_sec = (time_t)epoch;
         tv.tv_usec = 0;
         if (settimeofday(&tv, nullptr) == 0) {
-            bool first = !s_time_synced.exchange(true);
-            if (first) {
-                log_current_local_time("HTTP Date");
-            }
+            s_time_synced.store(true);
         }
     }
     return true;

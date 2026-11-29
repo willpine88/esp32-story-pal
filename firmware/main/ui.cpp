@@ -687,7 +687,7 @@ void update_bunny_animation(app_mode_t mode, day_slot_t slot, bool paused)
 
 void ui_tick_cb(lv_timer_t *)
 {
-    app_state_snapshot_t snap;
+    static app_state_snapshot_t snap;
     app_state_get(&snap);
     int64_t now = esp_timer_get_time();
     s_anim_tick++;
