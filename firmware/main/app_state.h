@@ -4,12 +4,13 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include "time_of_day.h"
 
 #ifdef __cplusplus
 extern "C" {
 #endif
 
-#define STORY_PAL_APP_VERSION "0.2.0"
+#define STORY_PAL_APP_VERSION "0.3.0"
 
 typedef enum {
     APP_MODE_IDLE = 0,
@@ -28,6 +29,7 @@ typedef struct {
     float vad_threshold;
     char active_skill[32];
     char ota_version[48];
+    day_slot_config_t day_slots;
 } device_config_t;
 
 typedef struct {

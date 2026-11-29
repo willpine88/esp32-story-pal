@@ -54,6 +54,7 @@ void app_state_init(void)
     s_state.cfg.vad_silence_ms = 1500;
     s_state.cfg.vad_threshold = 0.025f;
     utf8_copy(s_state.cfg.active_skill, sizeof(s_state.cfg.active_skill), "fairy_tale");
+    day_slot_config_defaults(&s_state.cfg.day_slots);
     utf8_copy(s_state.backend_host, sizeof(s_state.backend_host), CONFIG_STORY_PAL_SERVER_HOST);
     s_state.current_volume = 90;
     s_state.last_touch_us = esp_timer_get_time();
@@ -117,6 +118,9 @@ void app_state_set_config(const device_config_t *cfg)
     s_state.cfg = *cfg;
     s_state.cfg.max_volume = clamp_int(s_state.cfg.max_volume, 10, 100);
     s_state.cfg.vad_silence_ms = clamp_int(s_state.cfg.vad_silence_ms, 500, 5000);
+    if (!day_slot_config_is_valid(&s_state.cfg.day_slots)) {
+        day_slot_config_defaults(&s_state.cfg.day_slots);
+    }
     if (s_state.current_volume > s_state.cfg.max_volume) {
         s_state.current_volume = s_state.cfg.max_volume;
     }

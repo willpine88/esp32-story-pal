@@ -11,6 +11,7 @@
 #include "net_client.h"
 #include "nvs_flash.h"
 #include "ota_updater.h"
+#include "time_of_day.h"
 #include "ui.h"
 #include "voice_vad.h"
 
@@ -37,6 +38,7 @@ extern "C" void app_main(void)
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
 
     app_state_init();
+    time_of_day_init();
     audio_hw_init();
     audio_hw_mic_selftest();
     audio_player_init();

@@ -4,6 +4,7 @@
 
 #include <stdio.h>
 #include <string.h>
+#include <strings.h>
 #include "app_state.h"
 #include "cJSON.h"
 #include "esp_event.h"
@@ -19,6 +20,7 @@
 #include "lwip/inet.h"
 #include "mdns.h"
 #include "sdkconfig.h"
+#include "time_of_day.h"
 
 static const char *TAG = "net_client";
 
@@ -41,7 +43,11 @@ esp_err_t http_buf_event_handler(esp_http_client_event_t *evt)
 {
     auto *hb = (HttpBuf *)evt->user_data;
     if (!hb) return ESP_OK;
-    if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data && evt->data_len > 0) {
+    if (evt->event_id == HTTP_EVENT_ON_HEADER && evt->header_key && evt->header_value) {
+        if (strcasecmp(evt->header_key, "Date") == 0) {
+            time_of_day_sync_from_http_date(evt->header_value);
+        }
+    } else if (evt->event_id == HTTP_EVENT_ON_DATA && evt->data && evt->data_len > 0) {
         size_t avail = hb->cap > hb->len + 1 ? hb->cap - hb->len - 1 : 0;
         size_t take = (size_t)evt->data_len < avail ? (size_t)evt->data_len : avail;
         if (take > 0) {
@@ -134,6 +140,7 @@ void on_wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
         s_wifi_up = true;
         app_state_set_wifi(true, ip_buf, rssi);
         ESP_LOGI(TAG, "Wi-Fi connected! IP=%s RSSI=%d dBm", ip_buf, rssi);
+        time_of_day_start_sntp();
     }
 }
 
@@ -261,12 +268,42 @@ void net_client_build_url(const char *path, char *out_buf, size_t cap)
              host, CONFIG_STORY_PAL_SERVER_PORT, slash, path ? path : "");
 }
 
+static const char *mode_short_name(app_mode_t m)
+{
+    switch (m) {
+    case APP_MODE_IDLE:      return "idle";
+    case APP_MODE_LISTENING: return "listen";
+    case APP_MODE_THINKING:  return "think";
+    case APP_MODE_PLAYING:   return "play";
+    case APP_MODE_REJECT:    return "reject";
+    case APP_MODE_SLEEP:     return "sleep";
+    case APP_MODE_OTA:       return "ota";
+    default:                 return "other";
+    }
+}
+
 bool net_client_fetch_config(void)
 {
     if (!s_wifi_up) return false;
-    char body[1024];
+    char body[1536];
     int status = 0;
-    if (!http_get_json("/api/device/config", true, 5000, body, sizeof(body), &status)) {
+
+    app_state_snapshot_t snap;
+    app_state_get(&snap);
+    int loc_h = -1, loc_m = -1;
+    day_slot_t slot = time_of_day_current_slot(&snap.cfg.day_slots, &loc_h, &loc_m);
+    const day_slot_info_t *sinfo = time_of_day_slot_info(slot);
+    char time_buf[24];
+    if (loc_h >= 0 && loc_h <= 23 && loc_m >= 0 && loc_m <= 59) {
+        snprintf(time_buf, sizeof(time_buf), "%02d:%02d", loc_h, loc_m);
+    } else {
+        snprintf(time_buf, sizeof(time_buf), "unsynced");
+    }
+    char path[160];
+    snprintf(path, sizeof(path), "/api/device/config?fw=%s&mode=%s&slot=%s&time=%s",
+             STORY_PAL_APP_VERSION, mode_short_name(snap.mode), sinfo->key, time_buf);
+
+    if (!http_get_json(path, true, 5000, body, sizeof(body), &status)) {
         ESP_LOGW(TAG, "GET /api/device/config failed (HTTP %d)", status);
         app_state_set_backend(s_resolved_label, false);
         return false;
@@ -293,6 +330,33 @@ bool net_client_fetch_config(void)
     if (cJSON_IsNumber(j_thr)) cfg.vad_threshold = (float)j_thr->valuedouble;
     if (cJSON_IsString(j_skill)) utf8_copy(cfg.active_skill, sizeof(cfg.active_skill), j_skill->valuestring);
     if (cJSON_IsString(j_ota)) utf8_copy(cfg.ota_version, sizeof(cfg.ota_version), j_ota->valuestring);
+
+    /* Optional configurable day-slot boundaries from backend (falls back to Kconfig defaults) */
+    const cJSON *j_sm = cJSON_GetObjectItemCaseSensitive(root, "slot_morning_start");
+    const cJSON *j_sn = cJSON_GetObjectItemCaseSensitive(root, "slot_noon_start");
+    const cJSON *j_sa = cJSON_GetObjectItemCaseSensitive(root, "slot_afternoon_start");
+    const cJSON *j_se = cJSON_GetObjectItemCaseSensitive(root, "slot_evening_start");
+    const cJSON *j_sni = cJSON_GetObjectItemCaseSensitive(root, "slot_night_start");
+    day_slot_config_t cand_slots = cfg.day_slots;
+    bool got_any_slot = false;
+    auto apply_slot = [&](const cJSON *item, uint16_t *dst) {
+        if (cJSON_IsString(item) && item->valuestring) {
+            int parsed = day_slot_parse_hhmm(item->valuestring);
+            if (parsed >= 0) {
+                *dst = (uint16_t)parsed;
+                got_any_slot = true;
+            }
+        }
+    };
+    apply_slot(j_sm, &cand_slots.morning_min);
+    apply_slot(j_sn, &cand_slots.noon_min);
+    apply_slot(j_sa, &cand_slots.afternoon_min);
+    apply_slot(j_se, &cand_slots.evening_min);
+    apply_slot(j_sni, &cand_slots.night_min);
+    if (got_any_slot && day_slot_config_is_valid(&cand_slots)) {
+        cfg.day_slots = cand_slots;
+    }
+
     cJSON_Delete(root);
 
     app_state_set_config(&cfg);

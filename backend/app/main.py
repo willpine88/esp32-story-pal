@@ -15,6 +15,7 @@ from typing import Any, Optional
 
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
+from pydantic import ValidationError
 
 from .ai_client import AIClient, AIClientError
 from .config import AppConfig
@@ -235,6 +236,11 @@ def create_app(
             vad_threshold=settings.vad_threshold,
             active_skill=settings.active_skill,
             ota_version=ota_meta.version if ota_meta.available else "",
+            slot_morning_start=settings.slot_morning_start,
+            slot_noon_start=settings.slot_noon_start,
+            slot_afternoon_start=settings.slot_afternoon_start,
+            slot_evening_start=settings.slot_evening_start,
+            slot_night_start=settings.slot_night_start,
         )
 
     @app.post(
@@ -501,7 +507,10 @@ def create_app(
             valid_ids = {s["id"] for s in registry.list_skills()}
             if patch.active_skill not in valid_ids:
                 raise HTTPException(status_code=400, detail="Unknown active_skill")
-        return storage.update_settings(patch)
+        try:
+            return storage.update_settings(patch)
+        except ValidationError as exc:
+            raise HTTPException(status_code=400, detail=str(exc.errors()[0].get("msg", "Invalid settings")))
 
     @app.get("/api/parent/history", response_model=list[HistoryEntry])
     async def parent_list_history(limit: int = Query(default=50, ge=1, le=200)) -> list[HistoryEntry]:

@@ -286,6 +286,36 @@ def test_parent_ui_and_settings_crud(tmp_path: Path) -> None:
     assert updated["sleep_timer_minutes"] == 30
     assert updated["strict_allowlist_only"] is True
     assert "quái vật" in updated["blocked_keywords"]
+    assert updated["slot_morning_start"] == "05:00"
+    assert updated["slot_night_start"] == "20:30"
+
+    # Update configurable time-slot boundaries and verify /api/device/config propagates them
+    r_slots = client.post(
+        "/api/parent/settings",
+        json={
+            "slot_morning_start": "05:30",
+            "slot_noon_start": "11:30",
+            "slot_afternoon_start": "14:30",
+            "slot_evening_start": "18:15",
+            "slot_night_start": "21:00",
+        },
+    )
+    assert r_slots.status_code == 200
+    r_cfg = client.get(
+        "/api/device/config?fw=0.3.0&mode=sleep&slot=noon&time=12:00",
+        headers={"X-Device-Token": "secret-device-token"},
+    )
+    assert r_cfg.status_code == 200
+    cfg_body = r_cfg.json()
+    assert cfg_body["slot_morning_start"] == "05:30"
+    assert cfg_body["slot_night_start"] == "21:00"
+
+    # Out-of-order slot boundaries are rejected cleanly (400)
+    r_bad_slots = client.post(
+        "/api/parent/settings",
+        json={"slot_evening_start": "21:30", "slot_night_start": "20:30"},
+    )
+    assert r_bad_slots.status_code == 400
     app.state.storage.close()
 
 

@@ -17,6 +17,11 @@
   const strictAllowlistInput = document.getElementById("strict-allowlist");
   const allowedChannelsInput = document.getElementById("allowed-channels");
   const blockedKeywordsInput = document.getElementById("blocked-keywords");
+  const slotMorningInput = document.getElementById("slot-morning");
+  const slotNoonInput = document.getElementById("slot-noon");
+  const slotAfternoonInput = document.getElementById("slot-afternoon");
+  const slotEveningInput = document.getElementById("slot-evening");
+  const slotNightInput = document.getElementById("slot-night");
 
   const storiesList = document.getElementById("stories-list");
   const historyList = document.getElementById("history-list");
@@ -104,6 +109,11 @@
     activeSkillSelect.value = settings.active_skill;
     allowedChannelsInput.value = (settings.allowed_channels || []).join("\n");
     blockedKeywordsInput.value = (settings.blocked_keywords || []).join("\n");
+    slotMorningInput.value = settings.slot_morning_start || "05:00";
+    slotNoonInput.value = settings.slot_noon_start || "11:00";
+    slotAfternoonInput.value = settings.slot_afternoon_start || "14:00";
+    slotEveningInput.value = settings.slot_evening_start || "18:00";
+    slotNightInput.value = settings.slot_night_start || "20:30";
   }
 
   async function loadStories() {
@@ -283,6 +293,11 @@
       active_skill: activeSkillSelect.value,
       allowed_channels: parseLines(allowedChannelsInput.value),
       blocked_keywords: parseLines(blockedKeywordsInput.value),
+      slot_morning_start: slotMorningInput.value,
+      slot_noon_start: slotNoonInput.value,
+      slot_afternoon_start: slotAfternoonInput.value,
+      slot_evening_start: slotEveningInput.value,
+      slot_night_start: slotNightInput.value,
     };
     try {
       await apiJson("/api/parent/settings", {

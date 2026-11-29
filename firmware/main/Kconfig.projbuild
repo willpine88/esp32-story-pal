@@ -33,4 +33,48 @@ menu "ESP32 Story Pal"
         default "story-pal"
         help
             Board hostname on LAN (story-pal.local).
+
+    config STORY_PAL_TZ
+        string "POSIX timezone string"
+        default "ICT-7"
+        help
+            POSIX TZ string for local time (Asia/Ho_Chi_Minh = ICT-7).
+
+    config STORY_PAL_NTP_SERVER
+        string "Primary SNTP server"
+        default "pool.ntp.org"
+
+    config STORY_PAL_NTP_SERVER_2
+        string "Secondary SNTP server"
+        default "time.google.com"
+
+    config STORY_PAL_SLOT_MORNING_START
+        string "Morning slot start (HH:MM)"
+        default "05:00"
+        help
+            Start time for morning greeting & sunrise scene (default 05:00-10:59).
+
+    config STORY_PAL_SLOT_NOON_START
+        string "Noon slot start (HH:MM)"
+        default "11:00"
+        help
+            Start time for midday nap/sun scene (default 11:00-13:59).
+
+    config STORY_PAL_SLOT_AFTERNOON_START
+        string "Afternoon slot start (HH:MM)"
+        default "14:00"
+        help
+            Start time for afternoon sun scene (default 14:00-17:59).
+
+    config STORY_PAL_SLOT_EVENING_START
+        string "Evening slot start (HH:MM)"
+        default "18:00"
+        help
+            Start time for evening sunset/lamp scene (default 18:00-20:29).
+
+    config STORY_PAL_SLOT_NIGHT_START
+        string "Night slot start (HH:MM)"
+        default "20:30"
+        help
+            Start time for nighttime sleeping Bé Thỏ & moon/stars scene (default 20:30-04:59).
 endmenu

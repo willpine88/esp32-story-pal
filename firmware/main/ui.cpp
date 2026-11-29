@@ -1,6 +1,5 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Round 360x360 LVGL 9 UI with animated Bé Thỏ Pixel Art sprites (v0.2.0).
- * Pastel night-sky theme (#1A1D3A), 6 animated states + OTA + volume controls + Parent Menu. */
+ * Round 360x360 LVGL 9 UI with animated Bé Thỏ Pixel Art sprites & time-of-day scenes (v0.3.0). */
 #include "ui.h"
 
 #include <stdio.h>
@@ -15,6 +14,7 @@
 #include "lvgl.h"
 #include "ota_updater.h"
 #include "sdkconfig.h"
+#include "time_of_day.h"
 #include "voice_vad.h"
 
 LV_FONT_DECLARE(font_vn_16);
@@ -27,7 +27,6 @@ namespace {
 constexpr int kScreen = 360;
 constexpr int kBrightNormal = 88;
 constexpr int kBrightDimPlay = 20;
-constexpr int kBrightSleep = 12;
 constexpr int64_t kAutoDimAfterUs = 25LL * 1000000LL;
 constexpr int64_t kParentHoldUs = 3LL * 1000000LL;
 
@@ -78,7 +77,11 @@ lv_obj_t *s_img_play = nullptr;
 lv_obj_t *s_img_reject = nullptr;
 lv_obj_t *s_img_sleep = nullptr;
 
+lv_obj_t *s_idle_title = nullptr;
 lv_obj_t *s_idle_sub = nullptr;
+lv_obj_t *s_sleep_clock = nullptr;
+lv_obj_t *s_sleep_title = nullptr;
+lv_obj_t *s_sleep_sub = nullptr;
 lv_obj_t *s_listen_pulse = nullptr;
 lv_obj_t *s_think_lbl = nullptr;
 lv_obj_t *s_play_title = nullptr;
@@ -97,9 +100,16 @@ bool s_parent_pressing = false;
 int64_t s_parent_press_us = 0;
 
 app_mode_t s_last_mode = (app_mode_t)-1;
+day_slot_t s_last_sleep_slot = (day_slot_t)-1;
+day_slot_t s_last_idle_slot = (day_slot_t)-1;
+bool s_last_idle_backend_ok = false;
+bool s_last_idle_wifi_ok = false;
+int s_last_clock_hm = -2;
+uint32_t s_last_bg_hex = 0x1A1D3A;
 int s_last_brightness = -1;
 int s_anim_tick = 0;
 int s_last_sprite_frame = -1;
+int s_last_bunny_state = -1;
 
 bool expand_sprite_frame(const uint8_t *src_px, int scale, lv_image_dsc_t *dst)
 {
@@ -163,6 +173,13 @@ void apply_brightness(int pct)
     if (pct == s_last_brightness) return;
     s_last_brightness = pct;
     bsp_display_brightness_set(pct);
+}
+
+void apply_screen_bg(uint32_t hex)
+{
+    if (hex == s_last_bg_hex) return;
+    s_last_bg_hex = hex;
+    lv_obj_set_style_bg_color(lv_screen_active(), lv_color_hex(hex), 0);
 }
 
 void wake_brightness(void)
@@ -277,9 +294,20 @@ void on_parent_close(lv_event_t *)
 
 void open_parent_modal(const app_state_snapshot_t &snap)
 {
-    char buf[340];
+    int loc_h = -1, loc_m = -1;
+    day_slot_t slot = time_of_day_current_slot(&snap.cfg.day_slots, &loc_h, &loc_m);
+    const day_slot_info_t *sinfo = time_of_day_slot_info(slot);
+    char time_line[48];
+    if (loc_h >= 0 && loc_m >= 0) {
+        snprintf(time_line, sizeof(time_line), "%02d:%02d (%s)", loc_h, loc_m, sinfo->vn_label);
+    } else {
+        snprintf(time_line, sizeof(time_line), "Chưa đồng bộ");
+    }
+
+    char buf[384];
     snprintf(buf, sizeof(buf),
              "Phiên bản: v%s (%s)\n"
+             "Giờ: %s\n"
              "IP thiết bị: %s\n"
              "Wi-Fi: %s (%d dBm)\n"
              "Âm lượng: %d%% (tối đa %d%%)\n"
@@ -287,6 +315,7 @@ void open_parent_modal(const app_state_snapshot_t &snap)
              "Trạng thái: %s",
              STORY_PAL_APP_VERSION,
              snap.ota_valid_marked ? "OTA OK" : "Chờ xác nhận",
+             time_line,
              snap.wifi_connected ? snap.ip_str : "Chưa có IP",
              snap.wifi_connected ? "Đã kết nối" : "Đang kết nối",
              snap.rssi,
@@ -318,23 +347,29 @@ void build_idle_view(lv_obj_t *scr)
     lv_obj_add_flag(s_view_idle, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_view_idle, on_tap_to_talk, LV_EVENT_CLICKED, nullptr);
 
-    s_img_idle = create_bunny_image(s_view_idle, &s_bunny_large[BUNNY_STATE_IDLE][0], -76);
+    s_img_idle = create_bunny_image(s_view_idle, &s_bunny_large[BUNNY_STATE_IDLE][0], -74);
 
-    lv_obj_t *title = lv_label_create(s_view_idle);
-    lv_label_set_text(title, "Bé Thỏ Kể Chuyện");
-    lv_obj_set_style_text_font(title, &f20, 0);
-    lv_obj_set_style_text_color(title, C_CREAM, 0);
-    lv_obj_align(title, LV_ALIGN_CENTER, 0, 4);
+    s_idle_title = lv_label_create(s_view_idle);
+    lv_label_set_text(s_idle_title, "Bé Thỏ Kể Chuyện");
+    lv_obj_set_width(s_idle_title, 260);
+    lv_label_set_long_mode(s_idle_title, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(s_idle_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_idle_title, &f20, 0);
+    lv_obj_set_style_text_color(s_idle_title, C_CREAM, 0);
+    lv_obj_align(s_idle_title, LV_ALIGN_CENTER, 0, 4);
 
     s_idle_sub = lv_label_create(s_view_idle);
-    lv_label_set_text(s_idle_sub, "Chạm để nghe cổ tích");
+    lv_label_set_text(s_idle_sub, "Chạm vào Bé Thỏ để nghe truyện nhé");
+    lv_obj_set_width(s_idle_sub, 248);
+    lv_label_set_long_mode(s_idle_sub, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(s_idle_sub, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_idle_sub, &f16, 0);
     lv_obj_set_style_text_color(s_idle_sub, C_MUTED, 0);
-    lv_obj_align(s_idle_sub, LV_ALIGN_CENTER, 0, 30);
+    lv_obj_align(s_idle_sub, LV_ALIGN_CENTER, 0, 38);
 
     lv_obj_t *mic_btn = create_circle_btn(
-        s_view_idle, 82, C_PEACH, LV_SYMBOL_AUDIO, C_BG, &lv_font_montserrat_28);
-    lv_obj_align(mic_btn, LV_ALIGN_BOTTOM_MID, 0, -34);
+        s_view_idle, 76, C_PEACH, LV_SYMBOL_AUDIO, C_BG, &lv_font_montserrat_28);
+    lv_obj_align(mic_btn, LV_ALIGN_BOTTOM_MID, 0, -28);
     lv_obj_add_event_cb(mic_btn, on_tap_to_talk, LV_EVENT_CLICKED, nullptr);
 }
 
@@ -482,23 +517,39 @@ void build_reject_view(lv_obj_t *scr)
 
 void build_sleep_view(lv_obj_t *scr)
 {
+    const day_slot_info_t *neutral = time_of_day_slot_info(DAY_SLOT_UNKNOWN);
+
     s_view_sleep = make_fullscreen_layer(scr);
     lv_obj_add_flag(s_view_sleep, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_event_cb(s_view_sleep, on_wake_from_sleep, LV_EVENT_CLICKED, nullptr);
 
-    s_img_sleep = create_bunny_image(s_view_sleep, &s_bunny_large[BUNNY_STATE_SLEEP][0], -46);
+    s_sleep_clock = lv_label_create(s_view_sleep);
+    lv_label_set_text(s_sleep_clock, "");
+    lv_obj_set_style_text_font(s_sleep_clock, &f16, 0);
+    lv_obj_set_style_text_color(s_sleep_clock, C_MUTED, 0);
+    lv_obj_align(s_sleep_clock, LV_ALIGN_TOP_MID, 0, 30);
+    lv_obj_add_flag(s_sleep_clock, LV_OBJ_FLAG_HIDDEN);
 
-    lv_obj_t *lbl = lv_label_create(s_view_sleep);
-    lv_label_set_text(lbl, "Chúc bé ngủ ngon...");
-    lv_obj_set_style_text_font(lbl, &f20, 0);
-    lv_obj_set_style_text_color(lbl, C_CREAM, 0);
-    lv_obj_align(lbl, LV_ALIGN_CENTER, 0, 48);
+    /* Start neutral (awake idle bunny, no Zzz) until real local time is synced */
+    s_img_sleep = create_bunny_image(s_view_sleep, &s_bunny_large[neutral->sleep_bunny_state][0], -48);
 
-    lv_obj_t *hint = lv_label_create(s_view_sleep);
-    lv_label_set_text(hint, "Chạm để đánh thức Thỏ");
-    lv_obj_set_style_text_font(hint, &f16, 0);
-    lv_obj_set_style_text_color(hint, C_MUTED, 0);
-    lv_obj_align(hint, LV_ALIGN_CENTER, 0, 78);
+    s_sleep_title = lv_label_create(s_view_sleep);
+    lv_label_set_text(s_sleep_title, neutral->headline);
+    lv_obj_set_width(s_sleep_title, 264);
+    lv_label_set_long_mode(s_sleep_title, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(s_sleep_title, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_sleep_title, &f20, 0);
+    lv_obj_set_style_text_color(s_sleep_title, C_CREAM, 0);
+    lv_obj_align(s_sleep_title, LV_ALIGN_CENTER, 0, 40);
+
+    s_sleep_sub = lv_label_create(s_view_sleep);
+    lv_label_set_text(s_sleep_sub, neutral->sleep_subtitle);
+    lv_obj_set_width(s_sleep_sub, 246);
+    lv_label_set_long_mode(s_sleep_sub, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(s_sleep_sub, LV_TEXT_ALIGN_CENTER, 0);
+    lv_obj_set_style_text_font(s_sleep_sub, &f16, 0);
+    lv_obj_set_style_text_color(s_sleep_sub, C_MUTED, 0);
+    lv_obj_align(s_sleep_sub, LV_ALIGN_CENTER, 0, 82);
 }
 
 void build_ota_view(lv_obj_t *scr)
@@ -535,7 +586,7 @@ void build_parent_overlay(lv_obj_t *scr)
     lv_obj_add_event_cb(s_parent_zone, on_parent_zone_event, LV_EVENT_ALL, nullptr);
 
     s_parent_modal = lv_obj_create(scr);
-    lv_obj_set_size(s_parent_modal, 286, 266);
+    lv_obj_set_size(s_parent_modal, 286, 276);
     lv_obj_center(s_parent_modal);
     lv_obj_set_style_radius(s_parent_modal, 24, 0);
     lv_obj_set_style_bg_color(s_parent_modal, C_CARD, 0);
@@ -585,17 +636,34 @@ void build_parent_overlay(lv_obj_t *scr)
     lv_obj_center(cls_lbl);
 }
 
-void update_bunny_animation(app_mode_t mode, bool paused)
+void update_bunny_animation(app_mode_t mode, day_slot_t slot, bool paused)
 {
     if (!s_sprites_ready) return;
-    int speed_div = (mode == APP_MODE_SLEEP) ? 6 : 4;
+    const day_slot_info_t *sinfo = time_of_day_slot_info(slot);
+    bool sleeping_anim = (mode == APP_MODE_SLEEP && sinfo->is_sleeping_anim);
+    int speed_div = sleeping_anim ? 6 : 4;
     int frame = paused ? 0 : ((s_anim_tick / speed_div) % BUNNY_FRAMES_PER_STATE);
-    if (frame == s_last_sprite_frame && mode == s_last_mode) return;
+
+    bunny_state_t target_state = BUNNY_STATE_IDLE;
+    switch (mode) {
+    case APP_MODE_IDLE:      target_state = sinfo->idle_bunny_state; break;
+    case APP_MODE_LISTENING: target_state = BUNNY_STATE_LISTENING; break;
+    case APP_MODE_THINKING:  target_state = BUNNY_STATE_THINKING; break;
+    case APP_MODE_PLAYING:   target_state = BUNNY_STATE_PLAYING; break;
+    case APP_MODE_REJECT:    target_state = BUNNY_STATE_REJECT; break;
+    case APP_MODE_SLEEP:     target_state = sinfo->sleep_bunny_state; break;
+    default:                 return;
+    }
+
+    if (frame == s_last_sprite_frame && (int)target_state == s_last_bunny_state && mode == s_last_mode) {
+        return;
+    }
     s_last_sprite_frame = frame;
+    s_last_bunny_state = (int)target_state;
 
     switch (mode) {
     case APP_MODE_IDLE:
-        lv_image_set_src(s_img_idle, &s_bunny_large[BUNNY_STATE_IDLE][frame]);
+        lv_image_set_src(s_img_idle, &s_bunny_large[target_state][frame]);
         break;
     case APP_MODE_LISTENING:
         lv_image_set_src(s_img_listen, &s_bunny_large[BUNNY_STATE_LISTENING][frame]);
@@ -610,7 +678,7 @@ void update_bunny_animation(app_mode_t mode, bool paused)
         lv_image_set_src(s_img_reject, &s_bunny_large[BUNNY_STATE_REJECT][frame]);
         break;
     case APP_MODE_SLEEP:
-        lv_image_set_src(s_img_sleep, &s_bunny_large[BUNNY_STATE_SLEEP][frame]);
+        lv_image_set_src(s_img_sleep, &s_bunny_large[target_state][frame]);
         break;
     default:
         break;
@@ -623,6 +691,10 @@ void ui_tick_cb(lv_timer_t *)
     app_state_get(&snap);
     int64_t now = esp_timer_get_time();
     s_anim_tick++;
+
+    int loc_h = -1, loc_m = -1;
+    day_slot_t slot = time_of_day_current_slot(&snap.cfg.day_slots, &loc_h, &loc_m);
+    const day_slot_info_t *sinfo = time_of_day_slot_info(slot);
 
     /* Hidden 3-second top-edge press check */
     if (s_parent_pressing && (now - s_parent_press_us) >= kParentHoldUs) {
@@ -647,6 +719,10 @@ void ui_tick_cb(lv_timer_t *)
     if (snap.mode != s_last_mode) {
         s_last_mode = snap.mode;
         s_last_sprite_frame = -1;
+        s_last_bunny_state = -1;
+        s_last_sleep_slot = (day_slot_t)-1;
+        s_last_idle_slot = (day_slot_t)-1;
+        s_last_clock_hm = -2;
         switch (snap.mode) {
         case APP_MODE_IDLE:      show_only_view(s_view_idle); break;
         case APP_MODE_LISTENING: show_only_view(s_view_listen); break;
@@ -662,19 +738,32 @@ void ui_tick_cb(lv_timer_t *)
         }
     }
 
-    update_bunny_animation(snap.mode, snap.mode == APP_MODE_PLAYING && snap.play_paused);
+    update_bunny_animation(snap.mode, slot, snap.mode == APP_MODE_PLAYING && snap.play_paused);
 
-    /* Mode-specific ring animation, labels, and backlight dimming */
+    /* Mode-specific ring animation, labels, backdrop, and backlight dimming */
     if (snap.mode == APP_MODE_IDLE) {
         apply_brightness(kBrightNormal);
+        apply_screen_bg(sinfo->bg_hex);
         lv_arc_set_bg_angles(s_ring_arc, 0, 360);
         lv_arc_set_angles(s_ring_arc, 0, 0);
-        lv_label_set_text(s_idle_sub,
-                          snap.backend_ok
-                              ? "Chạm để nghe cổ tích"
-                              : (snap.wifi_connected ? "Đang tìm máy chủ truyện..." : "Đang kết nối Wi-Fi..."));
+        if (slot != s_last_idle_slot || snap.backend_ok != s_last_idle_backend_ok ||
+            snap.wifi_connected != s_last_idle_wifi_ok) {
+            s_last_idle_slot = slot;
+            s_last_idle_backend_ok = snap.backend_ok;
+            s_last_idle_wifi_ok = snap.wifi_connected;
+            const char *idle_head = (snap.backend_ok && slot != DAY_SLOT_NIGHT)
+                                        ? sinfo->headline
+                                        : "Bé Thỏ Kể Chuyện";
+            const char *idle_sub = snap.backend_ok
+                                       ? sinfo->idle_subtitle
+                                       : (snap.wifi_connected ? "Đang tìm máy chủ truyện..."
+                                                              : "Đang kết nối Wi-Fi...");
+            lv_label_set_text(s_idle_title, idle_head);
+            lv_label_set_text(s_idle_sub, idle_sub);
+        }
     } else if (snap.mode == APP_MODE_LISTENING) {
         apply_brightness(kBrightNormal);
+        apply_screen_bg(0x1A1D3A);
         int sweep = 28 + (int)snap.mic_level * 332 / 100;
         int start = (270 - sweep / 2 + 360) % 360;
         static const lv_color_t kWaveColors[4] = {C_MINT, C_SKY, C_LAVENDER, C_PINK};
@@ -684,6 +773,7 @@ void ui_tick_cb(lv_timer_t *)
         lv_obj_set_size(s_listen_pulse, pulse_sz, pulse_sz);
     } else if (snap.mode == APP_MODE_THINKING) {
         apply_brightness(kBrightNormal);
+        apply_screen_bg(0x1A1D3A);
         int ang = (s_anim_tick * 14) % 360;
         lv_obj_set_style_arc_color(s_ring_arc, C_LAVENDER, LV_PART_INDICATOR);
         lv_arc_set_angles(s_ring_arc, ang, (ang + 115) % 360);
@@ -698,6 +788,7 @@ void ui_tick_cb(lv_timer_t *)
         bool dim = !snap.play_paused && (now - snap.last_touch_us) >= kAutoDimAfterUs &&
                    (now - snap.play_started_us) >= kAutoDimAfterUs;
         apply_brightness(dim ? kBrightDimPlay : kBrightNormal);
+        apply_screen_bg(0x1A1D3A);
 
         lv_obj_set_style_arc_color(s_ring_arc, C_PEACH, LV_PART_INDICATOR);
         int sweep = (int)snap.play_progress_pct * 360 / 100;
@@ -708,15 +799,36 @@ void ui_tick_cb(lv_timer_t *)
         lv_label_set_text(s_play_pause_cap, snap.play_paused ? "Phát" : "Dừng");
     } else if (snap.mode == APP_MODE_REJECT) {
         apply_brightness(kBrightNormal);
+        apply_screen_bg(0x1A1D3A);
         lv_obj_set_style_arc_color(s_ring_arc, C_CORAL, LV_PART_INDICATOR);
         lv_arc_set_angles(s_ring_arc, 0, 360);
         lv_label_set_text(s_reject_lbl,
                           snap.reply_text[0] ? snap.reply_text : "Thỏ chỉ kể chuyện cổ tích thôi nè!");
     } else if (snap.mode == APP_MODE_SLEEP) {
-        apply_brightness(kBrightSleep);
-        lv_arc_set_angles(s_ring_arc, 0, 0);
+        apply_brightness(sinfo->sleep_brightness);
+        apply_screen_bg(sinfo->bg_hex);
+        if (slot != s_last_sleep_slot) {
+            s_last_sleep_slot = slot;
+            lv_obj_set_style_arc_color(s_ring_arc, lv_color_hex(sinfo->ring_hex), LV_PART_INDICATOR);
+            lv_arc_set_angles(s_ring_arc, 0, 360);
+            lv_label_set_text(s_sleep_title, sinfo->headline);
+            lv_label_set_text(s_sleep_sub, sinfo->sleep_subtitle);
+        }
+        int hm = (loc_h >= 0 && loc_m >= 0) ? (loc_h * 60 + loc_m) : -1;
+        if (hm != s_last_clock_hm) {
+            s_last_clock_hm = hm;
+            if (hm >= 0) {
+                char clk[12];
+                snprintf(clk, sizeof(clk), "%02d:%02d", loc_h, loc_m);
+                lv_label_set_text(s_sleep_clock, clk);
+                lv_obj_clear_flag(s_sleep_clock, LV_OBJ_FLAG_HIDDEN);
+            } else {
+                lv_obj_add_flag(s_sleep_clock, LV_OBJ_FLAG_HIDDEN);
+            }
+        }
     } else if (snap.mode == APP_MODE_OTA) {
         apply_brightness(kBrightNormal);
+        apply_screen_bg(0x1A1D3A);
         lv_obj_set_style_arc_color(s_ring_arc, C_SKY, LV_PART_INDICATOR);
         int sweep = (int)snap.ota_progress_pct * 360 / 100;
         lv_arc_set_angles(s_ring_arc, 270, (270 + (sweep > 0 ? sweep : 4)) % 360);

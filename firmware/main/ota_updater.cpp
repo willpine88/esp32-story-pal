@@ -209,7 +209,9 @@ void ota_task(void *)
         if (!net_client_is_wifi_ready()) continue;
 
         bool should_check = manual;
-        if (!should_check && app_state_get_mode() == APP_MODE_IDLE) {
+        app_mode_t cur_mode = app_state_get_mode();
+        bool is_resting = (cur_mode == APP_MODE_IDLE || cur_mode == APP_MODE_SLEEP);
+        if (!should_check && is_resting) {
             idle_ticks_sec += 5;
             if ((!first_auto_done && idle_ticks_sec >= 25) || idle_ticks_sec >= 120) {
                 should_check = true;
@@ -219,7 +221,8 @@ void ota_task(void *)
         }
 
         if (!should_check) continue;
-        if (!manual && app_state_get_mode() != APP_MODE_IDLE) continue;
+        cur_mode = app_state_get_mode();
+        if (!manual && cur_mode != APP_MODE_IDLE && cur_mode != APP_MODE_SLEEP) continue;
 
         ota_latest_info_t info = {};
         if (!net_client_fetch_ota_latest(&info)) {

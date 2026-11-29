@@ -29,6 +29,8 @@ PAL = {
     "v": (196, 181, 253, 255),    # lavender nightcap / music note
     "y": (254, 240, 138, 255),    # pale star yellow
     "b": (254, 215, 170, 255),    # cream book page
+    "g": (255, 210, 63, 255),     # bright golden sun / warm lamp glow
+    "a": (255, 138, 76, 255),     # warm sunrise / sunset amber
 }
 
 BG_HEX = (26, 29, 58, 255)       # #1A1D3A
@@ -40,6 +42,10 @@ RING_COLORS = {
     "PLAYING": (255, 180, 123, 255),
     "REJECT": (252, 165, 165, 255),
     "SLEEP": (125, 211, 252, 255),
+    "MORNING": (253, 186, 116, 255),
+    "NOON": (254, 240, 138, 255),
+    "AFTERNOON": (255, 180, 123, 255),
+    "EVENING": (253, 186, 116, 255),
 }
 
 STATE_LABELS = [
@@ -48,7 +54,78 @@ STATE_LABELS = [
     ("THINKING", "3. THINKING — Đang tìm chuyện"),
     ("PLAYING", "4. PLAYING — Đang kể chuyện"),
     ("REJECT", "5. REJECT — Từ chối dịu dàng"),
-    ("SLEEP", "6. SLEEP — Chúc bé ngủ ngon"),
+    ("SLEEP", "6. SLEEP — Đêm: Chúc bé ngủ ngon"),
+]
+
+# Full ordered export list matching firmware bunny_state_t enum
+EXPORT_STATES = [
+    "IDLE",
+    "LISTENING",
+    "THINKING",
+    "PLAYING",
+    "REJECT",
+    "SLEEP",
+    "MORNING",
+    "NOON",
+    "AFTERNOON",
+    "EVENING",
+]
+
+DAY_SLOT_PREVIEWS = [
+    (
+        "MORNING",
+        "07:30",
+        "Chào buổi sáng!",
+        "Chạm vào Bé Thỏ để nghe truyện nhé",
+        (34, 48, 86, 255),
+        (253, 186, 116, 255),
+        "Sáng (05:00–10:59)",
+    ),
+    (
+        "NOON",
+        "12:15",
+        "Bé Thỏ nghỉ trưa một chút",
+        "Chạm để nghe truyện nha",
+        (32, 60, 98, 255),
+        (254, 240, 138, 255),
+        "Trưa (11:00–13:59)",
+    ),
+    (
+        "AFTERNOON",
+        "15:40",
+        "Bé Thỏ đang chờ bé",
+        "Chạm để nghe truyện nhé",
+        (38, 55, 92, 255),
+        (255, 180, 123, 255),
+        "Chiều (14:00–17:59)",
+    ),
+    (
+        "EVENING",
+        "19:15",
+        "Buổi tối vui vẻ!",
+        "Nghe một truyện trước khi ngủ nhé",
+        (41, 33, 69, 255),
+        (253, 186, 116, 255),
+        "Tối (18:00–20:29)",
+    ),
+    (
+        "SLEEP",
+        "21:00",
+        "Chúc bé ngủ ngon",
+        "Chạm để đánh thức Bé Thỏ",
+        (26, 29, 58, 255),
+        (125, 211, 252, 255),
+        "Đêm (20:30–04:59)",
+    ),
+    (
+        "IDLE",
+        "",
+        "Bé Thỏ Kể Chuyện",
+        "Chạm vào Bé Thỏ để nghe truyện nhé",
+        (26, 29, 58, 255),
+        (255, 180, 123, 255),
+        "Chưa có giờ (Trung tính)",
+    ),
 ]
 
 
@@ -322,6 +399,9 @@ def draw_bunny_frame(state: str, frame: int) -> Image.Image:
         # Crescent moon clearly separated at top-left
         for mx, my in ((4, 4), (3, 5), (3, 6), (3, 7), (4, 8), (5, 8), (5, 4)):
             put(g, mx, my, "y")
+        # Twinkling night stars alongside moon
+        draw_star(g, 9, 4, "y", big=(frame % 2 == 0))
+        draw_star(g, 6, 13, "k", big=(frame % 2 == 1))
         # Floating Zzz clearly separated at top-right
         z_shift = frame % 3
         zx, zy = 27, 8 - z_shift
@@ -331,6 +411,126 @@ def draw_bunny_frame(state: str, frame: int) -> Image.Image:
             for dx, dy_z in ((0, 0), (1, 0), (0, 1), (1, 1)):
                 put(g, 31 + dx, 4 - (z_shift // 2) + dy_z, "v")
 
+    elif state == "MORNING":
+        # Sun rising at top-left horizon + cheerful awake Bé Thỏ waving good morning
+        blink = frame == 3
+        bob = 1 if frame in (1, 2) else 0
+        draw_base_bunny(
+            g,
+            dy=bob,
+            left_ear_tilt=-1 if frame % 2 == 0 else 0,
+            right_ear_tilt=1 if frame % 2 == 1 else 0,
+            eyes="blink" if blink else "open",
+            mouth="smile",
+            scarf_color="c",
+            right_paw_up=(frame in (0, 2)),
+        )
+        # Rising sun (top-left) peeking over soft dawn cloud wisp
+        sy = 7 - (1 if frame in (1, 2) else 0)
+        fill_oval(g, 5.0, float(sy), 2.6, 2.4, "g")
+        fill_rect(g, 4, sy - 1, 3, 2, "y")
+        # Sunrise rays
+        ray_pts = [(5, sy - 4), (2, sy - 3), (8, sy - 3), (1, sy), (9, sy)]
+        for idx, (rx, ry) in enumerate(ray_pts):
+            if (idx + frame) % 2 == 0:
+                put(g, rx, ry, "a")
+            else:
+                put(g, rx, ry, "y")
+        # Soft rosy dawn horizon cloud beneath sun
+        fill_rect(g, 1, 10, 9, 2, "p")
+        fill_rect(g, 2, 9, 7, 1, "w")
+        # Fresh morning sparkle at top-right
+        draw_star(g, 30, 6, "y", big=(frame % 2 == 0))
+        draw_star(g, 29, 27, "k", big=False)
+
+    elif state == "NOON":
+        # Bright midday sun at top-right + drifting cloud + relaxed awake Bé Thỏ
+        blink = frame == 3
+        bob = 1 if frame in (1, 2) else 0
+        draw_base_bunny(
+            g,
+            dy=bob,
+            left_ear_tilt=0,
+            right_ear_tilt=1 if frame == 2 else 0,
+            eyes="blink" if blink else "happy",
+            mouth="smile",
+            scarf_color="m",
+        )
+        # High midday sun at top-right (cx=30, cy=5)
+        fill_oval(g, 30.0, 5.0, 2.3, 2.3, "g")
+        fill_rect(g, 29, 4, 3, 2, "y")
+        cardinal_rays = [(30, 1), (30, 9), (26, 5), (34, 5)]
+        diag_rays = [(27, 2), (33, 2), (27, 8), (33, 8)]
+        for rx, ry in (cardinal_rays if frame % 2 == 0 else diag_rays):
+            put(g, rx, ry, "y")
+        for rx, ry in (diag_rays if frame % 2 == 0 else cardinal_rays):
+            put(g, rx, ry, "a")
+        # Fluffy little daytime cloud at top-left drifting by 1px
+        cx_c = 2 + (1 if frame in (1, 2) else 0)
+        fill_rect(g, cx_c + 1, 5, 5, 2, "w")
+        fill_rect(g, cx_c, 6, 7, 2, "w")
+        fill_rect(g, cx_c + 1, 8, 5, 1, "k")
+
+    elif state == "AFTERNOON":
+        # Warm golden afternoon sun + perky awake Bé Thỏ waiting for storytime
+        blink = frame == 3
+        bob = 1 if frame in (1, 2) else 0
+        draw_base_bunny(
+            g,
+            dy=bob,
+            left_ear_tilt=-1 if frame % 2 == 0 else 1,
+            right_ear_tilt=1 if frame % 2 == 0 else 0,
+            eyes="blink" if blink else "open",
+            mouth="smile",
+            scarf_color="c",
+            left_paw_up=(frame == 1),
+        )
+        # Golden afternoon sun at top-left (cx=5, cy=5)
+        fill_oval(g, 5.0, 5.0, 2.5, 2.5, "a")
+        fill_oval(g, 5.0, 5.0, 1.6, 1.6, "g")
+        put(g, 5, 5, "y")
+        rays = [(5, 1), (5, 9), (1, 5), (9, 5), (2, 2), (8, 2), (2, 8), (8, 8)]
+        for idx, (rx, ry) in enumerate(rays):
+            if (idx + frame) % 2 == 0:
+                put(g, rx, ry, "g")
+        # Playful warm afternoon sparkles
+        draw_star(g, 30, 7, "y", big=(frame % 2 == 0))
+        draw_star(g, 30, 26, "m", big=(frame % 2 == 1))
+
+    elif state == "EVENING":
+        # Cozy sunset glow + warm glowing bedside lamp + awake Bé Thỏ ready for bedtime story
+        blink = frame == 3
+        bob = 1 if frame in (1, 2) else 0
+        draw_base_bunny(
+            g,
+            dy=bob,
+            left_ear_tilt=-1 if frame % 2 == 0 else 0,
+            right_ear_tilt=0,
+            eyes="blink" if blink else "open",
+            mouth="smile",
+            scarf_color="v",
+        )
+        # Sunset / early evening star at top-left
+        fill_oval(g, 4.5, 8.5, 2.2, 1.4, "a")
+        fill_rect(g, 2, 9, 6, 1, "c")
+        draw_star(g, 6, 4, "y", big=(frame % 2 == 0))
+        # Cozy bedside lamp on right (x=27..33, y=19..31)
+        # Lampshade
+        fill_rect(g, 28, 20, 5, 1, "a")
+        fill_rect(g, 27, 21, 7, 3, "a")
+        fill_rect(g, 28, 22, 5, 2, "g")
+        # Warm light glow under shade (gentle twinkle)
+        glow_col = "y" if frame % 2 == 0 else "g"
+        fill_rect(g, 28, 24, 5, 1, glow_col)
+        if frame % 2 == 0:
+            put(g, 26, 23, "y")
+            put(g, 34, 23, "y")
+            put(g, 30, 18, "y")
+        # Lamp stem & base
+        fill_rect(g, 30, 25, 1, 5, "d")
+        fill_rect(g, 28, 30, 5, 2, "d")
+        put(g, 29, 30, "c")
+
     img = Image.new("RGBA", (36, 36), (0, 0, 0, 0))
     px = img.load()
     for y in range(36):
@@ -339,6 +539,35 @@ def draw_bunny_frame(state: str, frame: int) -> Image.Image:
             if color is not None:
                 px[x, y] = color
     return img
+
+
+def load_font(size: int, bold: bool = False) -> ImageFont.FreeTypeFont | ImageFont.ImageFont:
+    candidates = (
+        (r"C:\Windows\Fonts\segoeuib.ttf", r"C:\Windows\Fonts\arialbd.ttf")
+        if bold
+        else (r"C:\Windows\Fonts\segoeui.ttf", r"C:\Windows\Fonts\arial.ttf")
+    )
+    for candidate in candidates:
+        if Path(candidate).is_file():
+            return ImageFont.truetype(candidate, size)
+    return ImageFont.load_default()
+
+
+def wrap_text(draw: ImageDraw.ImageDraw, text: str, font: ImageFont.ImageFont, max_width: int) -> list[str]:
+    words = text.split()
+    lines: list[str] = []
+    cur = ""
+    for w in words:
+        test = f"{cur} {w}".strip()
+        bbox = draw.textbbox((0, 0), test, font=font)
+        if bbox[2] - bbox[0] <= max_width or not cur:
+            cur = test
+        else:
+            lines.append(cur)
+            cur = w
+    if cur:
+        lines.append(cur)
+    return lines
 
 
 def render_round_tile(state: str, label: str, frame: int, tile_size: int = 260) -> Image.Image:
@@ -361,22 +590,104 @@ def render_round_tile(state: str, label: str, frame: int, tile_size: int = 260) 
     oy = (tile_size - upscaled.height) // 2
     tile.alpha_composite(upscaled, (ox, oy))
 
-    # Caption
-    font = None
-    for candidate in (
-        r"C:\Windows\Fonts\segoeui.ttf",
-        r"C:\Windows\Fonts\arial.ttf",
-    ):
-        if Path(candidate).is_file():
-            font = ImageFont.truetype(candidate, 15)
-            break
-    if font is None:
-        font = ImageFont.load_default()
-
+    font = load_font(15, bold=False)
     bbox = draw.textbbox((0, 0), label, font=font)
     tw = bbox[2] - bbox[0]
     draw.text(((tile_size - tw) // 2, tile_size + 8), label, fill=(255, 247, 237, 255), font=font)
     return tile
+
+
+def render_day_slot_screen(
+    state: str,
+    clock_str: str,
+    headline: str,
+    subtitle: str,
+    bg_rgba: tuple[int, int, int, int],
+    ring_rgba: tuple[int, int, int, int],
+    caption: str,
+    frame: int = 0,
+) -> Image.Image:
+    """Render a 1:1 360x360 round LCD rest-screen mockup matching firmware/main/ui.cpp."""
+    scr_sz = 360
+    tile = Image.new("RGBA", (scr_sz, scr_sz + 42), (14, 16, 34, 255))
+    draw = ImageDraw.Draw(tile)
+
+    # Round 360x360 display mask + outer 8px ring arc (348px diameter)
+    draw.ellipse([2, 2, scr_sz - 2, scr_sz - 2], fill=bg_rgba)
+    draw.ellipse([6, 6, scr_sz - 6, scr_sz - 6], outline=(38, 43, 82, 255), width=8)
+    draw.ellipse([6, 6, scr_sz - 6, scr_sz - 6], outline=ring_rgba, width=4)
+
+    # Top connectivity dot (mint = backend ready)
+    draw.ellipse([175, 16, 185, 26], fill=(110, 231, 183, 255))
+
+    # Optional HH:MM local time label near top
+    f_clock = load_font(16, bold=False)
+    if clock_str:
+        cb = draw.textbbox((0, 0), clock_str, font=f_clock)
+        draw.text(((scr_sz - (cb[2] - cb[0])) // 2, 30), clock_str, fill=(165, 180, 252, 255), font=f_clock)
+
+    # 144x144 pixel-art Bé Thỏ scene aligned at center y - 48
+    sprite = draw_bunny_frame(state, frame)
+    upscaled = sprite.resize((144, 144), Image.Resampling.NEAREST)
+    ox = (scr_sz - 144) // 2
+    oy = (scr_sz - 144) // 2 - 48
+    tile.alpha_composite(upscaled, (ox, oy))
+
+    # Headline (20px bold, centered at y + 40 -> y=220 center)
+    f_head = load_font(20, bold=True)
+    hb = draw.textbbox((0, 0), headline, font=f_head)
+    draw.text(
+        ((scr_sz - (hb[2] - hb[0])) // 2, 208),
+        headline,
+        fill=(255, 247, 237, 255),
+        font=f_head,
+    )
+
+    # Wrapped subtitle (16px regular, max width 246px, starting y=244)
+    f_sub = load_font(16, bold=False)
+    sub_lines = wrap_text(draw, subtitle, f_sub, 246)
+    sy = 244 if len(sub_lines) > 1 else 252
+    for line in sub_lines:
+        lb = draw.textbbox((0, 0), line, font=f_sub)
+        draw.text(((scr_sz - (lb[2] - lb[0])) // 2, sy), line, fill=(199, 210, 254, 255), font=f_sub)
+        sy += 22
+
+    # External caption below round bezel
+    f_cap = load_font(16, bold=True)
+    capb = draw.textbbox((0, 0), caption, font=f_cap)
+    draw.text(((scr_sz - (capb[2] - capb[0])) // 2, scr_sz + 10), caption, fill=ring_rgba, font=f_cap)
+    return tile
+
+
+def render_day_slots_sheet() -> None:
+    """Generate 3x2 sheet previewing all 5 time-of-day rest screens + unknown-time neutral screen."""
+    tile_w, tile_h = 360, 402
+    cols, rows = 3, 2
+    margin = 24
+    header_h = 64
+    sheet_w = cols * tile_w + (cols + 1) * margin
+    sheet_h = header_h + rows * tile_h + (rows + 1) * margin
+
+    sheet = Image.new("RGBA", (sheet_w, sheet_h), (14, 16, 34, 255))
+    draw = ImageDraw.Draw(sheet)
+    title_font = load_font(26, bold=True)
+    title_text = "Màn Nghỉ Bé Thỏ Theo Khung Giờ (360×360 Round LCD Preview — v0.3.0)"
+    tb = draw.textbbox((0, 0), title_text, font=title_font)
+    draw.text(((sheet_w - (tb[2] - tb[0])) // 2, 18), title_text, fill=(255, 180, 123, 255), font=title_font)
+
+    static_frames = {"MORNING": 0, "NOON": 0, "AFTERNOON": 1, "EVENING": 0, "SLEEP": 2, "IDLE": 0}
+    for idx, (state, clk, head, sub, bg_c, ring_c, cap) in enumerate(DAY_SLOT_PREVIEWS):
+        r, c = divmod(idx, cols)
+        tile = render_day_slot_screen(
+            state, clk, head, sub, bg_c, ring_c, cap, frame=static_frames.get(state, 0)
+        )
+        x = margin + c * (tile_w + margin)
+        y = header_h + margin + r * (tile_h + margin)
+        sheet.alpha_composite(tile, (x, y))
+
+    out_png = OUT_DIR / "preview_day_slots.png"
+    sheet.convert("RGB").save(out_png)
+    print(f"Generated: {out_png}")
 
 
 def main() -> None:
@@ -390,18 +701,9 @@ def main() -> None:
     sheet = Image.new("RGBA", (sheet_w, sheet_h), (14, 16, 34, 255))
     draw = ImageDraw.Draw(sheet)
 
-    title_font = None
-    for candidate in (
-        r"C:\Windows\Fonts\segoeuib.ttf",
-        r"C:\Windows\Fonts\arialbd.ttf",
-    ):
-        if Path(candidate).is_file():
-            title_font = ImageFont.truetype(candidate, 24)
-            break
-    if title_font is None:
-        title_font = ImageFont.load_default()
+    title_font = load_font(24, bold=True)
 
-    title_text = "Bé Thỏ Pixel Art — 6 Trạng Thái ESP32 Story Pal (M3 Preview)"
+    title_text = "Bé Thỏ Pixel Art — 6 Trạng Thái ESP32 Story Pal"
     tb = draw.textbbox((0, 0), title_text, font=title_font)
     draw.text(((sheet_w - (tb[2] - tb[0])) // 2, 16), title_text, fill=(255, 180, 123, 255), font=title_font)
 
@@ -435,6 +737,7 @@ def main() -> None:
     print(f"Generated: {states_png}")
     print(f"Generated: {gif_path}")
 
+    render_day_slots_sheet()
     export_c_header()
 
 
@@ -467,28 +770,28 @@ def export_c_header() -> None:
         "",
         "#define BUNNY_SRC_SIZE 36",
         "#define BUNNY_FRAMES_PER_STATE 4",
-        "#define BUNNY_STATE_COUNT 6",
+        f"#define BUNNY_STATE_COUNT {len(EXPORT_STATES)}",
         f"#define BUNNY_PALETTE_SIZE {len(keys)}",
         "",
         "typedef enum {",
-        "    BUNNY_STATE_IDLE = 0,",
-        "    BUNNY_STATE_LISTENING = 1,",
-        "    BUNNY_STATE_THINKING = 2,",
-        "    BUNNY_STATE_PLAYING = 3,",
-        "    BUNNY_STATE_REJECT = 4,",
-        "    BUNNY_STATE_SLEEP = 5,",
-        "} bunny_state_t;",
-        "",
-        f"static const uint16_t kBunnyPal565[{len(keys)}] = {{",
-        "    " + ", ".join(f"0x{v:04X}" for v in pal565),
-        "};",
-        "",
-        f"static const uint8_t kBunnyAlpha[{len(keys)}] = {{",
-        "    " + ", ".join(str(a) for a in alpha),
-        "};",
-        "",
-        "static const uint8_t kBunnyFrames[BUNNY_STATE_COUNT][BUNNY_FRAMES_PER_STATE][BUNNY_SRC_SIZE * BUNNY_SRC_SIZE] = {",
     ]
+    for idx, st in enumerate(EXPORT_STATES):
+        lines.append(f"    BUNNY_STATE_{st} = {idx},")
+    lines.extend(
+        [
+            "} bunny_state_t;",
+            "",
+            f"static const uint16_t kBunnyPal565[{len(keys)}] = {{",
+            "    " + ", ".join(f"0x{v:04X}" for v in pal565),
+            "};",
+            "",
+            f"static const uint8_t kBunnyAlpha[{len(keys)}] = {{",
+            "    " + ", ".join(str(a) for a in alpha),
+            "};",
+            "",
+            "static const uint8_t kBunnyFrames[BUNNY_STATE_COUNT][BUNNY_FRAMES_PER_STATE][BUNNY_SRC_SIZE * BUNNY_SRC_SIZE] = {",
+        ]
+    )
 
     # Map RGBA back to palette index cleanly using draw_bunny_frame output
     rgba_to_idx: dict[tuple[int, int, int, int], int] = {(0, 0, 0, 0): 0}
@@ -496,7 +799,7 @@ def export_c_header() -> None:
         if PAL[k] is not None:
             rgba_to_idx[PAL[k]] = i
 
-    for state, _ in STATE_LABELS:
+    for state in EXPORT_STATES:
         lines.append(f"    /* {state} */ {{")
         for f in range(4):
             img = draw_bunny_frame(state, f)

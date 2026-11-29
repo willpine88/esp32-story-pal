@@ -5,6 +5,7 @@ idf_component_register(
         "audio_hw.cpp"
         "audio_player.cpp"
         "net_client.cpp"
+        "time_of_day.cpp"
         "voice_vad.cpp"
         "ota_updater.cpp"
         "ui.cpp"

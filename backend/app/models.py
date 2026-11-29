@@ -2,9 +2,19 @@
 
 from __future__ import annotations
 
+import re
 from typing import Literal, Optional
 
-from pydantic import BaseModel, Field
+from pydantic import BaseModel, Field, model_validator
+
+HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+
+def _hhmm_to_minutes(val: str) -> int:
+    m = HHMM_RE.match(val.strip())
+    if not m:
+        raise ValueError(f"Thời gian không hợp lệ '{val}', cần định dạng HH:MM (00:00–23:59)")
+    return int(m.group(1)) * 60 + int(m.group(2))
 
 AllowedAction = Literal[
     "play_story",
@@ -82,6 +92,24 @@ class ParentSettings(BaseModel):
         ]
     )
     active_skill: str = "fairy_tale"
+    slot_morning_start: str = Field(default="05:00", pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+    slot_noon_start: str = Field(default="11:00", pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+    slot_afternoon_start: str = Field(default="14:00", pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+    slot_evening_start: str = Field(default="18:00", pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+    slot_night_start: str = Field(default="20:30", pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+    @model_validator(mode="after")
+    def validate_slot_order(self) -> "ParentSettings":
+        mins = [
+            _hhmm_to_minutes(self.slot_morning_start),
+            _hhmm_to_minutes(self.slot_noon_start),
+            _hhmm_to_minutes(self.slot_afternoon_start),
+            _hhmm_to_minutes(self.slot_evening_start),
+            _hhmm_to_minutes(self.slot_night_start),
+        ]
+        if not (mins[0] < mins[1] < mins[2] < mins[3] < mins[4]):
+            raise ValueError("Các mốc khung giờ phải tăng dần: Sáng < Trưa < Chiều < Tối < Đêm")
+        return self
 
 
 class ParentSettingsUpdate(BaseModel):
@@ -93,6 +121,11 @@ class ParentSettingsUpdate(BaseModel):
     allowed_channels: Optional[list[str]] = None
     blocked_keywords: Optional[list[str]] = None
     active_skill: Optional[str] = None
+    slot_morning_start: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+    slot_noon_start: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+    slot_afternoon_start: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+    slot_evening_start: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+    slot_night_start: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
 
 
 class CachedStoryItem(BaseModel):
@@ -139,6 +172,11 @@ class DeviceConfigResponse(BaseModel):
     vad_threshold: float
     active_skill: str
     ota_version: str = ""
+    slot_morning_start: str = "05:00"
+    slot_noon_start: str = "11:00"
+    slot_afternoon_start: str = "14:00"
+    slot_evening_start: str = "18:00"
+    slot_night_start: str = "20:30"
 
 
 class HealthResponse(BaseModel):
