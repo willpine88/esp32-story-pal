@@ -77,4 +77,12 @@ menu "ESP32 Story Pal"
         default "20:30"
         help
             Start time for nighttime sleeping Bé Thỏ & moon/stars scene (default 20:30-04:59).
+
+    config STORY_PAL_FACE_SAFE_RADIUS
+        int "Safe visible radius inside 3D-printed bunny shell (px)"
+        range 110 175
+        default 150
+        help
+            Visible radius inside the 3D-printed bunny face bezel (default 150 px = 300 px diameter).
+            All eyes, cheeks, mouth, rim arc, and captions stay inside this safe radius.
 endmenu

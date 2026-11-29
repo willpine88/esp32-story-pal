@@ -368,6 +368,7 @@ bool stream_one_mp3(const char *path_or_url, bool update_progress,
         if (audio_hw_acquire_speaker(sr, vol, 2000)) {
             int last_vol = vol;
             uint8_t last_pct = 0;
+            float env_lvl = 0.0f;
             device_config_t cfg_cached;
             app_state_get_config(&cfg_cached);
             int64_t commit_thr_ms = (int64_t)(cfg_cached.preview_free_sec > 0 ? cfg_cached.preview_free_sec : 30) * 1000LL;
@@ -383,6 +384,8 @@ bool stream_one_mp3(const char *path_or_url, bool update_progress,
                 }
 
                 if (s_paused.load()) {
+                    env_lvl = 0.0f;
+                    app_state_set_speak_level(0);
                     vTaskDelay(pdMS_TO_TICKS(40));
                     continue;
                 }
@@ -400,6 +403,23 @@ bool stream_one_mp3(const char *path_or_url, bool update_progress,
                 }
 
                 apply_soft_boost_pcm(pcm_dec, pcm_mono, (size_t)frames, ch);
+
+                /* Real-time PCM speech amplitude for Bé Thỏ lip-flap (24ms cadence) */
+                uint32_t sum_abs = 0;
+                for (size_t i = 0; i < (size_t)frames; i++) {
+                    int32_t v = pcm_mono[i];
+                    sum_abs += (uint32_t)(v < 0 ? -v : v);
+                }
+                float mean_abs = (float)sum_abs / (float)frames;
+                float raw_lvl = (mean_abs - 350.0f) * (100.0f / 5600.0f);
+                if (raw_lvl < 0.0f) raw_lvl = 0.0f;
+                if (raw_lvl > 100.0f) raw_lvl = 100.0f;
+                /* Snappy attack, gentle release so syllables open/close cleanly */
+                env_lvl = (raw_lvl > env_lvl)
+                              ? (env_lvl * 0.25f + raw_lvl * 0.75f)
+                              : (env_lvl * 0.62f + raw_lvl * 0.38f);
+                app_state_set_speak_level((uint8_t)(env_lvl + 0.5f));
+
                 audio_hw_write_pcm(pcm_mono, (size_t)frames, 1000);
 
                 if (update_progress) {
@@ -428,6 +448,7 @@ bool stream_one_mp3(const char *path_or_url, bool update_progress,
                     }
                 }
             }
+            app_state_set_speak_level(0);
             audio_hw_release_speaker(!s_stop_req.load());
         }
         drmp3_uninit(mp3);

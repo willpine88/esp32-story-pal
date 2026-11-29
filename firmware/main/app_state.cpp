@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0 */
 #include "app_state.h"
 
+#include <atomic>
 #include <string.h>
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
@@ -12,6 +13,7 @@ namespace {
 
 SemaphoreHandle_t s_lock;
 app_state_snapshot_t s_state;
+std::atomic<uint8_t> s_speak_level{0};
 
 int clamp_int(int v, int lo, int hi)
 {
@@ -251,6 +253,16 @@ void app_state_set_mic_level(uint8_t level)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_state.mic_level = level > 100 ? 100 : level;
     xSemaphoreGive(s_lock);
+}
+
+void app_state_set_speak_level(uint8_t level)
+{
+    s_speak_level.store(level > 100 ? 100 : level, std::memory_order_relaxed);
+}
+
+uint8_t app_state_get_speak_level(void)
+{
+    return s_speak_level.load(std::memory_order_relaxed);
 }
 
 void app_state_set_play_info(const char *story_id, const char *title, bool paused, uint8_t pct)

@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define STORY_PAL_APP_VERSION "0.4.1"
+#define STORY_PAL_APP_VERSION "0.5.0"
 #define MAX_MISSION_TASKS 4
 
 typedef enum {
@@ -164,6 +164,8 @@ void app_state_mark_ota_valid_flag(bool marked);
 void app_state_set_volume(int vol);
 int app_state_get_volume(void);
 void app_state_set_mic_level(uint8_t level);
+void app_state_set_speak_level(uint8_t level);
+uint8_t app_state_get_speak_level(void);
 void app_state_set_play_info(const char *story_id, const char *title, bool paused, uint8_t pct);
 void app_state_set_play_progress(uint8_t pct);
 void app_state_set_play_paused(bool paused);
