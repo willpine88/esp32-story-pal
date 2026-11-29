@@ -27,6 +27,11 @@ void audio_hw_release_mic(void);
 /* Play a short, gentle two-note tap-to-talk beep (acquires and releases I2S1 cleanly). */
 void audio_hw_play_beep(int volume_pct);
 
+/* Mission sound effects: joyful celebration, gentle encouragement, and task bell chime. */
+void audio_hw_play_chime_celebrate(int volume_pct);
+void audio_hw_play_chime_encourage(int volume_pct);
+void audio_hw_play_chime_bell(int volume_pct);
+
 /* Quick boot self-test: reads ~200 ms from ES7210 at 16 kHz and logs live DC/RMS/peak. */
 bool audio_hw_mic_selftest(void);
 

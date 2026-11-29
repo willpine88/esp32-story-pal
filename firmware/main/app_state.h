@@ -10,7 +10,8 @@
 extern "C" {
 #endif
 
-#define STORY_PAL_APP_VERSION "0.3.0"
+#define STORY_PAL_APP_VERSION "0.4.0"
+#define MAX_MISSION_TASKS 4
 
 typedef enum {
     APP_MODE_IDLE = 0,
@@ -20,7 +21,19 @@ typedef enum {
     APP_MODE_REJECT,
     APP_MODE_SLEEP,
     APP_MODE_OTA,
+    APP_MODE_TASK_ACTIVE,
+    APP_MODE_TASK_PENDING,
+    APP_MODE_TASK_RESULT,
+    APP_MODE_NO_CARROTS,
 } app_mode_t;
+
+typedef enum {
+    TASK_ICON_EAT = 0,
+    TASK_ICON_BRUSH,
+    TASK_ICON_TIDY,
+    TASK_ICON_BEDTIME,
+    TASK_ICON_STAR,
+} task_icon_t;
 
 typedef struct {
     int max_volume;
@@ -30,7 +43,75 @@ typedef struct {
     char active_skill[32];
     char ota_version[48];
     day_slot_config_t day_slots;
+    int preview_free_sec;
+    int max_previews_per_turn;
+    int stars_per_carrot;
+    int daily_listening_cap;
 } device_config_t;
+
+typedef struct {
+    char id[24];
+    char name[48];
+    char tip[96];
+    task_icon_t icon;
+    int duration_min;
+    int reward_carrots;
+    int penalty_carrots;
+    int current_streak;
+    bool enabled;
+} mission_task_def_t;
+
+typedef struct {
+    int id;
+    char task_id[24];
+    char task_name[48];
+    task_icon_t icon;
+    int duration_sec;
+    int remaining_sec;
+    int reward_carrots;
+    int penalty_carrots;
+    bool active;
+    bool pending;
+    int64_t anchor_us;
+    int anchor_remaining_sec;
+    bool warn5m_fired;
+    int last_brush_cue_sec;
+} mission_run_state_t;
+
+typedef struct {
+    int carrots;
+    int stars;
+    int stars_per_carrot;
+    int turns_used_today;
+    int daily_listening_cap;
+    int carrots_deducted_today;
+    int max_daily_deduction;
+    bool onboarding_active;
+    int onboarding_days_left;
+    bool can_listen;
+    char blocked_reason[16];
+    bool synced_once;
+    char suggested_task_name[48];
+    int suggested_task_reward;
+} wallet_state_t;
+
+typedef struct {
+    int run_id;
+    bool is_good;
+    bool is_star_bonus;
+    char task_name[48];
+    int carrots_delta;
+    int streak_bonus;
+    char note[96];
+    int64_t show_until_us;
+} mission_result_state_t;
+
+typedef struct {
+    bool turn_paid;
+    int previews_used;
+    int64_t elapsed_play_ms;
+    bool switch_confirm_open;
+} story_turn_state_t;
 
 typedef struct {
     app_mode_t mode;
@@ -56,6 +137,14 @@ typedef struct {
     int64_t sleep_deadline_us;
     int64_t play_started_us;
     int64_t last_touch_us;
+
+    wallet_state_t wallet;
+    int task_count;
+    mission_task_def_t tasks[MAX_MISSION_TASKS];
+    mission_run_state_t active_run;
+    mission_run_state_t pending_run;
+    mission_result_state_t result_view;
+    story_turn_state_t story_turn;
 } app_state_snapshot_t;
 
 void app_state_init(void);
@@ -80,7 +169,23 @@ void app_state_set_reply(const char *transcript, const char *reply_text);
 void app_state_set_notice(const char *msg, int duration_ms);
 void app_state_set_ota_progress(const char *ver, uint8_t pct);
 void app_state_set_sleep_timer_minutes(int minutes);
+int64_t app_state_get_sleep_deadline_us(void);
 void app_state_touch_activity(void);
+
+/* Mission, wallet & story-turn state helpers */
+void app_state_set_wallet(const wallet_state_t *w);
+void app_state_get_wallet(wallet_state_t *out);
+void app_state_set_tasks(const mission_task_def_t *tasks, int count);
+void app_state_set_active_run(const mission_run_state_t *run);
+void app_state_set_pending_run(const mission_run_state_t *run);
+void app_state_set_result_view(const mission_result_state_t *res);
+
+void app_state_reset_story_turn(bool turn_paid);
+void app_state_set_story_turn_paid(bool paid);
+void app_state_add_story_play_ms(int64_t delta_ms);
+void app_state_inc_story_preview(void);
+void app_state_set_switch_confirm(bool open);
+void app_state_get_story_turn(story_turn_state_t *out);
 
 void utf8_copy(char *dst, size_t cap, const char *src);
 

@@ -8,6 +8,7 @@
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_ota_ops.h"
+#include "mission_mgr.h"
 #include "net_client.h"
 #include "nvs_flash.h"
 #include "ota_updater.h"
@@ -52,6 +53,7 @@ extern "C" void app_main(void)
     ESP_ERROR_CHECK(bsp_display_show());
 
     net_client_start();
+    mission_mgr_start();
     ota_updater_init();
 
     ESP_LOGI(TAG, "Startup complete (free PSRAM=%u KB)",

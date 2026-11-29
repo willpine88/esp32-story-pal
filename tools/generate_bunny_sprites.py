@@ -30,7 +30,8 @@ PAL = {
     "y": (254, 240, 138, 255),    # pale star yellow
     "b": (254, 215, 170, 255),    # cream book page
     "g": (255, 210, 63, 255),     # bright golden sun / warm lamp glow
-    "a": (255, 138, 76, 255),     # warm sunrise / sunset amber
+    "a": (255, 138, 76, 255),     # warm sunrise / sunset amber / carrot orange
+    "n": (74, 222, 128, 255),     # bright leaf green (carrot leaf / checkmark)
 }
 
 BG_HEX = (26, 29, 58, 255)       # #1A1D3A
@@ -69,7 +70,45 @@ EXPORT_STATES = [
     "NOON",
     "AFTERNOON",
     "EVENING",
+    "TASK_EAT",
+    "TASK_BRUSH",
+    "TASK_TIDY",
+    "TASK_BEDTIME",
+    "CELEBRATE",
+    "ENCOURAGE",
 ]
+
+# Crisp 12x12 pixel icons exported into bunny_sprites.h (expanded 2x to 24x24 on ESP32)
+ICON_GRIDS: dict[str, list[str]] = {
+    "CARROT": [
+        ".......nn...",
+        "......nnnn..",
+        ".....nn.n...",
+        "....oaaao...",
+        "...oaagao...",
+        "...oaaao....",
+        "..oaagao....",
+        "..oaaao.....",
+        ".oaado......",
+        ".oaaao......",
+        ".oao........",
+        "..o.........",
+    ],
+    "STAR": [
+        ".....oo.....",
+        "....oyyo....",
+        "....oyyo....",
+        ".oooyggyo...",
+        "oyyygggyyyo.",
+        ".oyygggyyo..",
+        "..oygggyo...",
+        "..oyygyyo...",
+        ".oyyo.oyyo..",
+        ".oyo...oyo..",
+        "..o.....o...",
+        "............",
+    ],
+}
 
 DAY_SLOT_PREVIEWS = [
     (
@@ -531,6 +570,166 @@ def draw_bunny_frame(state: str, frame: int) -> Image.Image:
         fill_rect(g, 28, 30, 5, 2, "d")
         put(g, 29, 30, "c")
 
+    elif state == "TASK_EAT":
+        # Bé Thỏ eating rice bowl with spoon + warm steam
+        bob = 1 if frame % 2 == 1 else 0
+        draw_base_bunny(
+            g,
+            dy=bob,
+            left_ear_tilt=-1,
+            right_ear_tilt=1,
+            eyes="happy" if frame in (1, 3) else "open",
+            mouth="open" if frame in (0, 2) else "smile",
+            scarf_color="a",
+            right_paw_up=(frame in (0, 2)),
+        )
+        # Rice bowl held in front (x=11..23, y=24..30)
+        by = 25 + bob
+        fill_rect(g, 13, by - 2, 9, 2, "w")
+        fill_rect(g, 14, by - 3, 7, 1, "b")
+        fill_rect(g, 11, by, 13, 3, "a")
+        fill_rect(g, 12, by + 3, 11, 2, "d")
+        fill_rect(g, 13, by + 1, 9, 1, "y")
+        # Spoon moving up toward mouth
+        sy = by - 5 if frame in (0, 2) else by - 2
+        fill_rect(g, 23, sy, 3, 2, "k")
+        fill_rect(g, 25, sy + 1, 3, 1, "d")
+        # Warm rising steam wisps
+        st_y = 6 + (frame % 2)
+        for sx in (7, 28):
+            put(g, sx, st_y, "w")
+            put(g, sx + 1, st_y + 1, "w")
+            put(g, sx, st_y + 2, "k")
+        draw_star(g, 30, 9, "y", big=(frame % 2 == 0))
+
+    elif state == "TASK_BRUSH":
+        # Bé Thỏ brushing teeth with toothbrush + mint foam sparkles
+        shift = -1 if frame % 2 == 0 else 1
+        draw_base_bunny(
+            g,
+            dy=0,
+            left_ear_tilt=-1 if shift < 0 else 0,
+            right_ear_tilt=1 if shift > 0 else 0,
+            eyes="happy",
+            mouth="open",
+            scarf_color="k",
+            right_paw_up=True,
+        )
+        # Toothbrush handle + mint bristle head moving back and forth across mouth
+        bx = 16 + shift
+        fill_rect(g, bx, 18, 4, 2, "m")
+        fill_rect(g, bx + 4, 19, 8, 2, "k")
+        put(g, bx + 11, 19, "v")
+        # White/mint foam bubbles around mouth & floating upward
+        put(g, 14 + shift, 17, "w")
+        put(g, 15 + shift, 20, "m")
+        put(g, 19 + shift, 17, "w")
+        b_off = frame % 3
+        for fx, fy, col in ((6, 12 - b_off, "m"), (9, 8 + (b_off % 2), "k"), (29, 10 - b_off, "w"), (27, 6 + (b_off % 2), "m")):
+            fill_rect(g, fx, fy, 2, 2, col)
+            put(g, fx, fy, "h")
+        draw_star(g, 29, 25, "y", big=(frame % 2 == 0))
+
+    elif state == "TASK_TIDY":
+        # Bé Thỏ putting colorful blocks into a tidy toy box
+        bob = -1 if frame in (1, 2) else 0
+        draw_base_bunny(
+            g,
+            dy=bob,
+            left_ear_tilt=-2 if frame % 2 == 0 else -1,
+            right_ear_tilt=1,
+            eyes="open" if frame % 2 == 0 else "happy",
+            mouth="smile",
+            scarf_color="m",
+            left_paw_up=(frame in (1, 2)),
+            right_paw_up=(frame in (0, 3)),
+        )
+        # Toy box at bottom-right/center-front (x=19..31, y=24..32)
+        fill_rect(g, 20, 25, 11, 7, "d")
+        fill_rect(g, 21, 26, 9, 5, "c")
+        fill_rect(g, 23, 28, 5, 1, "d")
+        # Colorful toy blocks going into the box
+        block_y = 20 if frame in (1, 2) else 22
+        fill_rect(g, 22, block_y, 3, 3, "k")
+        fill_rect(g, 26, block_y + 1, 3, 3, "r")
+        fill_rect(g, 7, 27, 4, 4, "n")
+        put(g, 8, 28, "y")
+        # Clean tidy sparkles
+        draw_star(g, 6, 9, "y", big=(frame % 2 == 0))
+        draw_star(g, 29, 9, "m", big=(frame % 2 == 1))
+        draw_star(g, 25, 15, "y", big=(frame == 2))
+
+    elif state == "TASK_BEDTIME":
+        # Cozy Bé Thỏ in nightcap getting ready for bed under glowing moon
+        bob = 1 if frame in (1, 2) else 0
+        draw_base_bunny(
+            g,
+            dy=bob + 1,
+            left_ear_tilt=-1,
+            right_ear_tilt=1,
+            eyes="happy" if frame % 2 == 0 else "blink",
+            mouth="smile",
+            scarf_color="v",
+        )
+        # Cute lavender nightcap + golden pom-pom
+        fill_rect(g, 14, 8 + bob, 7, 3, "v")
+        fill_rect(g, 16, 6 + bob, 4, 2, "v")
+        put(g, 20, 6 + bob, "y")
+        # Cozy blanket edge at bottom
+        fill_rect(g, 8, 28, 20, 5, "k")
+        fill_rect(g, 8, 28, 20, 2, "v")
+        for sx in (11, 17, 23):
+            put(g, sx, 31, "y")
+        # Crescent moon + stars
+        for mx, my in ((5, 4), (4, 5), (4, 6), (4, 7), (5, 8), (6, 8), (6, 4)):
+            put(g, mx, my, "y")
+        draw_star(g, 29, 6, "y", big=(frame % 2 == 0))
+        draw_star(g, 31, 14, "k", big=(frame % 2 == 1))
+
+    elif state == "CELEBRATE":
+        # Joyful jumping Bé Thỏ with raised paws + vibrant fireworks!
+        jump = -3 if frame in (1, 3) else 0
+        draw_base_bunny(
+            g,
+            dy=jump,
+            left_ear_tilt=-2 if frame % 2 == 0 else -1,
+            right_ear_tilt=2 if frame % 2 == 0 else 1,
+            eyes="happy",
+            mouth="open" if frame in (1, 3) else "smile",
+            scarf_color="g",
+            left_paw_up=True,
+            right_paw_up=True,
+        )
+        # Animated fireworks bursts at top-left, top-right, and mid-sides
+        fw_sets = [
+            ((5, 6, "g"), (30, 7, "p"), (4, 22, "m"), (31, 20, "k")),
+            ((6, 5, "a"), (29, 6, "y"), (5, 20, "v"), (30, 22, "n")),
+        ]
+        for fx, fy, col in fw_sets[frame % 2]:
+            draw_star(g, fx, fy, col, big=True)
+        for sx, sy, col in ((10, 4, "y"), (25, 4, "m"), (3, 14, "p"), (32, 13, "g")):
+            put(g, sx, sy + (frame % 2), col)
+
+    elif state == "ENCOURAGE":
+        # Gentle caring Bé Thỏ with droopy sympathetic ear + warm comforting heart
+        bob = 1 if frame in (1, 2) else 0
+        draw_base_bunny(
+            g,
+            dy=bob,
+            left_ear_tilt=-2,
+            right_ear_tilt=0,
+            eyes="open" if frame != 3 else "blink",
+            mouth="shy",
+            scarf_color="p",
+            right_paw_up=(frame in (1, 2)),
+        )
+        # Warm floating pastel heart ("Lần sau mình cố nhé!")
+        hx, hy = 27, 8 - (frame % 2)
+        for dx, dy_h in ((-1, 0), (1, 0), (-1, 1), (0, 1), (1, 1), (0, 2)):
+            put(g, hx + dx, hy + dy_h, "r")
+        draw_star(g, 7, 10 + (frame % 2), "y", big=(frame % 2 == 0))
+        draw_star(g, 8, 25, "k", big=False)
+
     img = Image.new("RGBA", (36, 36), (0, 0, 0, 0))
     px = img.load()
     for y in range(36):
@@ -690,6 +889,220 @@ def render_day_slots_sheet() -> None:
     print(f"Generated: {out_png}")
 
 
+def draw_icon_image(name: str, scale: int = 2) -> Image.Image:
+    rows = ICON_GRIDS[name]
+    h = len(rows)
+    w = len(rows[0])
+    img = Image.new("RGBA", (w, h), (0, 0, 0, 0))
+    px = img.load()
+    for y in range(h):
+        for x in range(w):
+            col = PAL.get(rows[y][x])
+            if col is not None:
+                px[x, y] = col
+    return img.resize((w * scale, h * scale), Image.Resampling.NEAREST)
+
+
+def _draw_wallet_pill(tile: Image.Image, draw: ImageDraw.ImageDraw, carrots: int, stars: int, stars_max: int, y_top: int) -> None:
+    pw, ph = 148, 28
+    px0 = (360 - pw) // 2
+    draw.rounded_rectangle([px0, y_top, px0 + pw, y_top + ph], radius=14, fill=(49, 55, 102, 240), outline=(255, 180, 123, 180), width=1)
+    ic_carrot = draw_icon_image("CARROT", scale=2)
+    ic_star = draw_icon_image("STAR", scale=2)
+    tile.alpha_composite(ic_carrot, (px0 + 10, y_top + 2))
+    f = load_font(15, bold=True)
+    draw.text((px0 + 38, y_top + 4), str(carrots), fill=(255, 247, 237, 255), font=f)
+    tile.alpha_composite(ic_star, (px0 + 76, y_top + 2))
+    draw.text((px0 + 104, y_top + 4), f"{stars}/{stars_max}", fill=(254, 240, 138, 255), font=f)
+
+
+def render_mission_tile(kind: str, caption: str) -> Image.Image:
+    scr_sz = 360
+    tile = Image.new("RGBA", (scr_sz, scr_sz + 42), (14, 16, 34, 255))
+    draw = ImageDraw.Draw(tile)
+    f16 = load_font(15, bold=False)
+    f16b = load_font(15, bold=True)
+    f20b = load_font(19, bold=True)
+    f28b = load_font(28, bold=True)
+
+    def base_round(bg: tuple[int, int, int, int], ring: tuple[int, int, int, int], arc_deg: int = 360) -> None:
+        draw.ellipse([2, 2, scr_sz - 2, scr_sz - 2], fill=bg)
+        draw.ellipse([6, 6, scr_sz - 6, scr_sz - 6], outline=(38, 43, 82, 255), width=8)
+        if arc_deg >= 360:
+            draw.ellipse([6, 6, scr_sz - 6, scr_sz - 6], outline=ring, width=6)
+        elif arc_deg > 0:
+            draw.arc([6, 6, scr_sz - 6, scr_sz - 6], start=-90, end=-90 + arc_deg, fill=ring, width=6)
+        draw.ellipse([175, 14, 185, 24], fill=(110, 231, 183, 255))
+
+    def center_text(text: str, y: int, font: ImageFont.ImageFont, color: tuple[int, int, int, int], max_w: int = 256) -> None:
+        lines = wrap_text(draw, text, font, max_w)
+        cy = y
+        for line in lines:
+            bb = draw.textbbox((0, 0), line, font=font)
+            draw.text(((scr_sz - (bb[2] - bb[0])) // 2, cy), line, fill=color, font=font)
+            cy += (bb[3] - bb[1]) + 5
+
+    def paste_bunny(state: str, frame: int, y_offset: int, scale: int = 4) -> None:
+        spr = draw_bunny_frame(state, frame).resize((36 * scale, 36 * scale), Image.Resampling.NEAREST)
+        tile.alpha_composite(spr, ((scr_sz - spr.width) // 2, (scr_sz - spr.height) // 2 + y_offset))
+
+    ring_cap_col = (255, 180, 123, 255)
+
+    if kind == "HOME_WALLET":
+        base_round((34, 48, 86, 255), (253, 186, 116, 255), 0)
+        _draw_wallet_pill(tile, draw, 5, 2, 5, 30)
+        paste_bunny("MORNING", 0, -44, 4)
+        center_text("Chào buổi sáng!", 194, f20b, (255, 247, 237, 255))
+        center_text("Chạm vào Bé Thỏ để nghe truyện nhé", 222, f16, (199, 210, 254, 255), 236)
+        draw.ellipse([148, 274, 212, 338], fill=(255, 180, 123, 255))
+        center_text("Nói", 296, f16b, (26, 29, 58, 255))
+
+    elif kind == "TASK_EAT":
+        ring_cap_col = (110, 231, 183, 255)
+        base_round((28, 36, 68, 255), ring_cap_col, 295)
+        center_text("Ăn cơm", 34, f20b, (255, 180, 123, 255))
+        paste_bunny("TASK_EAT", 0, -32, 4)
+        center_text("24:35", 214, f28b, (255, 247, 237, 255))
+        center_text("Bé Thỏ ăn cùng bé nha!", 252, f16, (165, 180, 252, 255))
+        draw.rounded_rectangle([110, 286, 250, 326], radius=20, fill=(110, 231, 183, 255))
+        center_text("Xong rồi!", 296, f16b, (26, 29, 58, 255))
+
+    elif kind == "TASK_BRUSH":
+        ring_cap_col = (125, 211, 252, 255)
+        base_round((24, 42, 74, 255), ring_cap_col, 215)
+        center_text("Đánh răng", 34, f20b, (125, 211, 252, 255))
+        paste_bunny("TASK_BRUSH", 1, -32, 4)
+        center_text("01:12", 214, f28b, (255, 247, 237, 255))
+        center_text("Đánh đều mặt trước, mặt sau!", 252, f16, (165, 180, 252, 255))
+        draw.rounded_rectangle([110, 286, 250, 326], radius=20, fill=(110, 231, 183, 255))
+        center_text("Xong rồi!", 296, f16b, (26, 29, 58, 255))
+
+    elif kind == "TASK_TIDY_WARN":
+        ring_cap_col = (255, 180, 123, 255)
+        base_round((40, 34, 66, 255), ring_cap_col, 145)
+        center_text("Dọn đồ chơi", 34, f20b, (255, 180, 123, 255))
+        paste_bunny("TASK_TIDY", 1, -32, 4)
+        center_text("04:20", 214, f28b, (254, 240, 138, 255))
+        center_text("Còn dưới 5 phút nữa nha bé!", 252, f16b, (255, 180, 123, 255))
+        draw.rounded_rectangle([110, 286, 250, 326], radius=20, fill=(110, 231, 183, 255))
+        center_text("Xong rồi!", 296, f16b, (26, 29, 58, 255))
+
+    elif kind == "PARENT_APPROVE":
+        ring_cap_col = (196, 181, 253, 255)
+        base_round((26, 29, 58, 255), ring_cap_col, 360)
+        draw.rounded_rectangle([44, 46, 316, 314], radius=26, fill=(38, 43, 82, 255), outline=(255, 180, 123, 255), width=2)
+        center_text("Phụ Huynh • Nhiệm Vụ", 58, f16b, (255, 180, 123, 255))
+        center_text("Chờ duyệt: Ăn cơm", 92, f20b, (255, 247, 237, 255))
+        center_text("Ngồi ăn ngoan, tự xúc", 122, f16, (165, 180, 252, 255), 230)
+        draw.rounded_rectangle([58, 154, 174, 202], radius=24, fill=(110, 231, 183, 255))
+        bb1 = draw.textbbox((0, 0), "Tốt (+1)", font=f16b)
+        draw.text((116 - (bb1[2] - bb1[0]) // 2, 168), "Tốt (+1)", fill=(26, 29, 58, 255), font=f16b)
+        draw.rounded_rectangle([186, 154, 302, 202], radius=24, fill=(252, 165, 165, 255))
+        bb2 = draw.textbbox((0, 0), "Chưa tốt", font=f16b)
+        draw.text((244 - (bb2[2] - bb2[0]) // 2, 168), "Chưa tốt", fill=(26, 29, 58, 255), font=f16b)
+        draw.rounded_rectangle([125, 214, 235, 246], radius=16, fill=(49, 55, 102, 255))
+        center_text("Bỏ qua", 220, f16, (165, 180, 252, 255))
+        f_tab = load_font(13, bold=True)
+        for lbl, x0, active, tcol in [
+            ("Việc", 58, True, (26, 29, 58, 255)),
+            ("Ví", 120, False, (255, 247, 237, 255)),
+            ("Máy", 182, False, (255, 247, 237, 255)),
+            ("Đóng", 244, False, (252, 165, 165, 255)),
+        ]:
+            col = (255, 180, 123, 255) if active else (49, 55, 102, 255)
+            draw.rounded_rectangle([x0, 266, x0 + 56, 300], radius=12, fill=col)
+            bb = draw.textbbox((0, 0), lbl, font=f_tab)
+            draw.text((x0 + (56 - (bb[2] - bb[0])) // 2, 274), lbl, fill=tcol, font=f_tab)
+
+    elif kind == "CELEBRATE":
+        ring_cap_col = (255, 210, 63, 255)
+        base_round((36, 30, 74, 255), ring_cap_col, 360)
+        paste_bunny("CELEBRATE", 1, -56, 4)
+        center_text("Giỏi quá bé ơi!", 202, f20b, (254, 240, 138, 255))
+        draw.rounded_rectangle([106, 234, 254, 268], radius=16, fill=(110, 231, 183, 255))
+        tile.alpha_composite(draw_icon_image("CARROT", scale=2), (120, 239))
+        draw.text((150, 242), "+2 cà rốt!", fill=(26, 29, 58, 255), font=f16b)
+        center_text("Chuỗi 3 ngày • Ví: 7 cà rốt", 282, f16, (255, 247, 237, 255))
+
+    elif kind == "ENCOURAGE":
+        ring_cap_col = (249, 168, 212, 255)
+        base_round((34, 28, 60, 255), ring_cap_col, 360)
+        paste_bunny("ENCOURAGE", 1, -52, 4)
+        center_text("Lần sau mình cố nhé!", 204, f20b, (255, 247, 237, 255))
+        center_text("Bé Thỏ luôn cổ vũ bé!", 236, f16, (249, 168, 212, 255))
+        center_text("-1 cà rốt • Ví còn 4 cà rốt", 268, f16, (165, 180, 252, 255))
+
+    elif kind == "SWITCH_CONFIRM":
+        ring_cap_col = (255, 180, 123, 255)
+        base_round((26, 29, 58, 255), ring_cap_col, 160)
+        draw.rounded_rectangle([45, 56, 315, 304], radius=26, fill=(38, 43, 82, 255), outline=(255, 180, 123, 255), width=2)
+        center_text("Đổi truyện khác?", 70, f20b, (255, 180, 123, 255))
+        center_text("Bé muốn đổi truyện khác à?", 118, f16b, (255, 247, 237, 255), 236)
+        center_text("Sẽ tốn 1 củ cà rốt đó!", 146, f16b, (255, 180, 123, 255), 236)
+        center_text("Ví hiện có: 5 cà rốt", 184, f16, (165, 180, 252, 255))
+        draw.rounded_rectangle([59, 236, 171, 284], radius=23, fill=(255, 180, 123, 255))
+        bb1 = draw.textbbox((0, 0), "Đổi (-1)", font=f16b)
+        draw.text((115 - (bb1[2] - bb1[0]) // 2, 250), "Đổi (-1)", fill=(26, 29, 58, 255), font=f16b)
+        draw.rounded_rectangle([185, 236, 301, 284], radius=23, fill=(110, 231, 183, 255))
+        bb2 = draw.textbbox((0, 0), "Nghe tiếp", font=f16b)
+        draw.text((243 - (bb2[2] - bb2[0]) // 2, 250), "Nghe tiếp", fill=(26, 29, 58, 255), font=f16b)
+
+    elif kind == "OUT_OF_CARROTS":
+        ring_cap_col = (252, 165, 165, 255)
+        base_round((38, 28, 58, 255), ring_cap_col, 360)
+        paste_bunny("ENCOURAGE", 0, -64, 4)
+        center_text("Hết cà rốt rồi!", 194, f20b, (252, 165, 165, 255))
+        center_text("Làm nhiệm vụ để có thêm nhé", 224, f16, (255, 247, 237, 255), 240)
+        draw.rounded_rectangle([68, 254, 292, 286], radius=14, fill=(49, 55, 102, 255), outline=(255, 180, 123, 180), width=1)
+        center_text("Gợi ý: Đánh răng (+1 cà rốt)", 261, f16, (254, 240, 138, 255))
+        draw.rounded_rectangle([118, 298, 242, 334], radius=16, fill=(255, 180, 123, 255))
+        center_text("Về màn chính", 307, f16b, (26, 29, 58, 255))
+
+    f_cap = load_font(15, bold=True)
+    capb = draw.textbbox((0, 0), caption, font=f_cap)
+    draw.text(((scr_sz - (capb[2] - capb[0])) // 2, scr_sz + 10), caption, fill=ring_cap_col, font=f_cap)
+    return tile
+
+
+def render_missions_sheet() -> None:
+    """Generate 3x3 showcase PNG of all new Nhiệm vụ của Bé Thỏ screens (v0.4.0)."""
+    specs = [
+        ("HOME_WALLET", "1. Màn chính + Ví cà rốt & sao"),
+        ("TASK_EAT", "2. Nhiệm vụ: Ăn cơm (30p)"),
+        ("TASK_BRUSH", "3. Nhiệm vụ: Đánh răng (2p)"),
+        ("TASK_TIDY_WARN", "4. Dọn đồ chơi (nhắc < 5p)"),
+        ("PARENT_APPROVE", "5. Duyệt phụ huynh (giữ 3s)"),
+        ("CELEBRATE", "6. Kết quả: Tốt (pháo hoa)"),
+        ("ENCOURAGE", "7. Kết quả: Chưa tốt (động viên)"),
+        ("SWITCH_CONFIRM", "8. Xác nhận đổi truyện (>30s)"),
+        ("OUT_OF_CARROTS", "9. Hết cà rốt + gợi ý nhiệm vụ"),
+    ]
+    tile_w, tile_h = 360, 402
+    cols, rows = 3, 3
+    margin = 24
+    header_h = 68
+    sheet_w = cols * tile_w + (cols + 1) * margin
+    sheet_h = header_h + rows * tile_h + (rows + 1) * margin
+
+    sheet = Image.new("RGBA", (sheet_w, sheet_h), (14, 16, 34, 255))
+    draw = ImageDraw.Draw(sheet)
+    title_font = load_font(26, bold=True)
+    title_text = "Nhiệm Vụ Của Bé Thỏ — 360×360 Round LCD Screens (v0.4.0)"
+    tb = draw.textbbox((0, 0), title_text, font=title_font)
+    draw.text(((sheet_w - (tb[2] - tb[0])) // 2, 20), title_text, fill=(255, 180, 123, 255), font=title_font)
+
+    for idx, (kind, cap) in enumerate(specs):
+        r, c = divmod(idx, cols)
+        tile = render_mission_tile(kind, cap)
+        x = margin + c * (tile_w + margin)
+        y = header_h + margin + r * (tile_h + margin)
+        sheet.alpha_composite(tile, (x, y))
+
+    out_png = OUT_DIR / "preview_missions.png"
+    sheet.convert("RGB").save(out_png)
+    print(f"Generated: {out_png}")
+
+
 def main() -> None:
     tile_w, tile_h = 260, 300
     cols, rows = 3, 2
@@ -738,6 +1151,7 @@ def main() -> None:
     print(f"Generated: {gif_path}")
 
     render_day_slots_sheet()
+    render_missions_sheet()
     export_c_header()
 
 
@@ -812,6 +1226,35 @@ def export_c_header() -> None:
             lines.append("        },")
         lines.append("    },")
 
+    lines.append("};")
+    lines.append("")
+
+    # Export 12x12 pixel icons (carrot, star) sharing the same palette
+    icon_names = list(ICON_GRIDS.keys())
+    lines.extend(
+        [
+            "#define BUNNY_ICON_SIZE 12",
+            f"#define BUNNY_ICON_COUNT {len(icon_names)}",
+            "",
+            "typedef enum {",
+        ]
+    )
+    for idx, name in enumerate(icon_names):
+        lines.append(f"    BUNNY_ICON_{name} = {idx},")
+    lines.extend(
+        [
+            "} bunny_icon_t;",
+            "",
+            "static const uint8_t kBunnyIcons[BUNNY_ICON_COUNT][BUNNY_ICON_SIZE * BUNNY_ICON_SIZE] = {",
+        ]
+    )
+    for name in icon_names:
+        rows = ICON_GRIDS[name]
+        lines.append(f"    /* {name} */ {{")
+        for r in rows:
+            row_vals = [key_to_idx.get(ch, 0) for ch in r]
+            lines.append("        " + ",".join(str(v) for v in row_vals) + ",")
+        lines.append("    },")
     lines.append("};")
     lines.append("")
     out_header.write_text("\n".join(lines), encoding="utf-8")

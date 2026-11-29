@@ -175,6 +175,66 @@ void audio_hw_play_beep(int volume_pct)
     heap_caps_free(pcm);
 }
 
+static void play_note_sequence(const float *freqs, const float *starts, const float *durs, int count,
+                               float total_sec, float gain, int volume_pct)
+{
+    constexpr uint32_t kRate = 24000;
+    size_t n = (size_t)(kRate * total_sec);
+    if (n == 0 || n > kRate * 2) return;
+    auto *pcm = (int16_t *)heap_caps_malloc(n * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!pcm) return;
+
+    constexpr float kTwoPi = 6.28318530718f;
+    for (size_t i = 0; i < n; i++) {
+        float t = (float)i / (float)kRate;
+        float s = 0.0f;
+        for (int k = 0; k < count; k++) {
+            float lt = t - starts[k];
+            if (lt >= 0.0f && lt < durs[k]) {
+                float atk = fminf(1.0f, lt / 0.010f);
+                float rel = fminf(1.0f, (durs[k] - lt) / 0.025f);
+                float dec = expf(-lt / (durs[k] * 0.55f));
+                s += sinf(kTwoPi * freqs[k] * lt) * atk * rel * dec;
+            }
+        }
+        float out = fmaxf(-1.0f, fminf(1.0f, s * gain));
+        pcm[i] = (int16_t)(out * 28000.0f);
+    }
+
+    if (audio_hw_acquire_speaker(kRate, clamp_vol(volume_pct), 1500)) {
+        audio_hw_write_pcm(pcm, n, 1500);
+        audio_hw_release_speaker(true);
+    }
+    heap_caps_free(pcm);
+}
+
+void audio_hw_play_chime_celebrate(int volume_pct)
+{
+    /* Joyful C6 -> E6 -> G6 -> C7 ascending fanfare */
+    static const float f[4] = {1046.5f, 1318.5f, 1568.0f, 2093.0f};
+    static const float s[4] = {0.00f, 0.11f, 0.22f, 0.34f};
+    static const float d[4] = {0.16f, 0.16f, 0.18f, 0.36f};
+    play_note_sequence(f, s, d, 4, 0.72f, 0.32f, volume_pct);
+}
+
+void audio_hw_play_chime_encourage(int volume_pct)
+{
+    /* Warm gentle G5 -> E5 -> G5 comforting chime */
+    static const float f[3] = {784.0f, 659.3f, 784.0f};
+    static const float s[3] = {0.00f, 0.16f, 0.32f};
+    static const float d[3] = {0.20f, 0.20f, 0.28f};
+    play_note_sequence(f, s, d, 3, 0.62f, 0.26f, volume_pct);
+}
+
+void audio_hw_play_chime_bell(int volume_pct)
+{
+    /* Clear friendly A5 -> E6 bell chime for task finish / 5-min reminder */
+    static const float f[2] = {880.0f, 1318.5f};
+    static const float s[2] = {0.00f, 0.13f};
+    static const float d[2] = {0.22f, 0.32f};
+    play_note_sequence(f, s, d, 2, 0.48f, 0.30f, volume_pct);
+}
+
 bool audio_hw_mic_selftest(void)
 {
     constexpr uint32_t kRate = 16000;

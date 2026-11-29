@@ -15,6 +15,7 @@ void voice_vad_trigger(void);
 
 /* Called from [Chuyen khac] button: switches to another cached story, or falls back to listening. */
 void voice_vad_trigger_next_story(void);
+void voice_vad_trigger_next_story_ex(bool free_preview);
 
 #ifdef __cplusplus
 }

@@ -25,6 +25,7 @@ typedef struct {
     int story_duration_sec;
     int sleep_minutes;
     int volume_delta;
+    char blocked_reason[16];
 } voice_turn_result_t;
 
 typedef struct {
@@ -42,14 +43,20 @@ bool net_client_is_wifi_ready(void);
 /* Build full http://<resolved-host>:<port><path> URL into out_buf. */
 void net_client_build_url(const char *path, char *out_buf, size_t cap);
 
+/* Shared authenticated JSON GET/POST helpers for device APIs (uses PSRAM-safe caller buffers). */
+bool net_client_get_json(const char *path, int timeout_ms, char *out_buf, size_t out_cap, int *status_out);
+bool net_client_post_json(const char *path, const char *json_body, int timeout_ms,
+                          char *out_buf, size_t out_cap, int *status_out);
+
 /* Fetch GET /api/device/config; on first success cancels OTA rollback! */
 bool net_client_fetch_config(void);
 
-/* POST /api/voice/turn with raw audio/wav (40s timeout for cold YouTube fetch). */
-bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, voice_turn_result_t *out);
+/* POST /api/voice/turn with raw audio/wav (42s timeout for cold YouTube fetch). */
+bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, bool free_preview,
+                                voice_turn_result_t *out);
 
 /* Request next different fairy tale via POST /api/story/next (never repeats exclude_id). */
-bool net_client_post_next_story(const char *exclude_id, voice_turn_result_t *out);
+bool net_client_post_next_story(const char *exclude_id, bool free_preview, voice_turn_result_t *out);
 
 /* Fetch GET /api/ota/latest metadata. */
 bool net_client_fetch_ota_latest(ota_latest_info_t *out);

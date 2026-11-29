@@ -286,15 +286,60 @@ void net_client_build_url(const char *path, char *out_buf, size_t cap)
 static const char *mode_short_name(app_mode_t m)
 {
     switch (m) {
-    case APP_MODE_IDLE:      return "idle";
-    case APP_MODE_LISTENING: return "listen";
-    case APP_MODE_THINKING:  return "think";
-    case APP_MODE_PLAYING:   return "play";
-    case APP_MODE_REJECT:    return "reject";
-    case APP_MODE_SLEEP:     return "sleep";
-    case APP_MODE_OTA:       return "ota";
-    default:                 return "other";
+    case APP_MODE_IDLE:         return "idle";
+    case APP_MODE_LISTENING:    return "listen";
+    case APP_MODE_THINKING:     return "think";
+    case APP_MODE_PLAYING:      return "play";
+    case APP_MODE_REJECT:       return "reject";
+    case APP_MODE_SLEEP:        return "sleep";
+    case APP_MODE_OTA:          return "ota";
+    case APP_MODE_TASK_ACTIVE:  return "task";
+    case APP_MODE_TASK_PENDING: return "pending";
+    case APP_MODE_TASK_RESULT:  return "result";
+    case APP_MODE_NO_CARROTS:   return "nocarrot";
+    default:                    return "other";
     }
+}
+
+bool net_client_get_json(const char *path, int timeout_ms, char *out_buf, size_t out_cap, int *status_out)
+{
+    if (!s_wifi_up || !path || !out_buf || out_cap < 2) return false;
+    return http_get_json(path, true, timeout_ms, out_buf, out_cap, status_out);
+}
+
+bool net_client_post_json(const char *path, const char *json_body, int timeout_ms,
+                          char *out_buf, size_t out_cap, int *status_out)
+{
+    if (!s_wifi_up || !path || !out_buf || out_cap < 2) return false;
+    char url[256];
+    net_client_build_url(path, url, sizeof(url));
+
+    HttpBuf hb = {out_buf, 0, out_cap};
+    out_buf[0] = '\0';
+
+    esp_http_client_config_t cfg = {};
+    cfg.url = url;
+    cfg.method = HTTP_METHOD_POST;
+    cfg.timeout_ms = timeout_ms;
+    cfg.event_handler = http_buf_event_handler;
+    cfg.user_data = &hb;
+    cfg.buffer_size = 2048;
+
+    esp_http_client_handle_t client = esp_http_client_init(&cfg);
+    if (!client) return false;
+
+    esp_http_client_set_header(client, "Content-Type", "application/json");
+    if (CONFIG_STORY_PAL_DEVICE_TOKEN[0]) {
+        esp_http_client_set_header(client, "X-Device-Token", CONFIG_STORY_PAL_DEVICE_TOKEN);
+    }
+    const char *body_str = (json_body && json_body[0]) ? json_body : "{}";
+    esp_http_client_set_post_field(client, body_str, (int)strlen(body_str));
+
+    esp_err_t err = esp_http_client_perform(client);
+    int status = esp_http_client_get_status_code(client);
+    esp_http_client_cleanup(client);
+    if (status_out) *status_out = status;
+    return err == ESP_OK && status >= 200 && status < 300;
 }
 
 bool net_client_fetch_config(void)
@@ -342,6 +387,10 @@ bool net_client_fetch_config(void)
     const cJSON *j_thr = cJSON_GetObjectItemCaseSensitive(root, "vad_threshold");
     const cJSON *j_skill = cJSON_GetObjectItemCaseSensitive(root, "active_skill");
     const cJSON *j_ota = cJSON_GetObjectItemCaseSensitive(root, "ota_version");
+    const cJSON *j_prev = cJSON_GetObjectItemCaseSensitive(root, "preview_free_sec");
+    const cJSON *j_maxp = cJSON_GetObjectItemCaseSensitive(root, "max_previews_per_turn");
+    const cJSON *j_stars = cJSON_GetObjectItemCaseSensitive(root, "stars_per_carrot");
+    const cJSON *j_cap = cJSON_GetObjectItemCaseSensitive(root, "daily_listening_cap");
 
     if (cJSON_IsNumber(j_vol)) cfg.max_volume = j_vol->valueint;
     if (cJSON_IsNumber(j_sleep)) cfg.sleep_timer_minutes = j_sleep->valueint;
@@ -349,6 +398,10 @@ bool net_client_fetch_config(void)
     if (cJSON_IsNumber(j_thr)) cfg.vad_threshold = (float)j_thr->valuedouble;
     if (cJSON_IsString(j_skill)) utf8_copy(cfg.active_skill, sizeof(cfg.active_skill), j_skill->valuestring);
     if (cJSON_IsString(j_ota)) utf8_copy(cfg.ota_version, sizeof(cfg.ota_version), j_ota->valuestring);
+    if (cJSON_IsNumber(j_prev)) cfg.preview_free_sec = j_prev->valueint;
+    if (cJSON_IsNumber(j_maxp)) cfg.max_previews_per_turn = j_maxp->valueint;
+    if (cJSON_IsNumber(j_stars)) cfg.stars_per_carrot = j_stars->valueint;
+    if (cJSON_IsNumber(j_cap)) cfg.daily_listening_cap = j_cap->valueint;
 
     /* Optional configurable day-slot boundaries from backend (falls back to Kconfig defaults) */
     const cJSON *j_sm = cJSON_GetObjectItemCaseSensitive(root, "slot_morning_start");
@@ -387,13 +440,15 @@ bool net_client_fetch_config(void)
     return true;
 }
 
-bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, voice_turn_result_t *out)
+bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, bool free_preview,
+                                voice_turn_result_t *out)
 {
     if (!wav_buf || wav_len < 44 || !out || !s_wifi_up) return false;
     memset(out, 0, sizeof(*out));
 
     char url[256];
-    net_client_build_url("/api/voice/turn", url, sizeof(url));
+    net_client_build_url(free_preview ? "/api/voice/turn?free_preview=true" : "/api/voice/turn",
+                         url, sizeof(url));
 
     constexpr size_t kRespCap = 4096;
     auto *resp_buf = (char *)heap_caps_malloc(kRespCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
@@ -450,12 +505,14 @@ bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, voice_tu
     const cJSON *jsleep = cJSON_GetObjectItemCaseSensitive(root, "sleep_minutes");
     const cJSON *jvol = cJSON_GetObjectItemCaseSensitive(root, "volume_delta");
     const cJSON *jstory = cJSON_GetObjectItemCaseSensitive(root, "story");
+    const cJSON *jblk = cJSON_GetObjectItemCaseSensitive(root, "blocked_reason");
 
     if (cJSON_IsString(jmood)) utf8_copy(out->mood, sizeof(out->mood), jmood->valuestring);
     if (cJSON_IsString(jtr)) utf8_copy(out->transcript, sizeof(out->transcript), jtr->valuestring);
     if (cJSON_IsString(jact)) utf8_copy(out->action, sizeof(out->action), jact->valuestring);
     if (cJSON_IsString(jrep)) utf8_copy(out->reply_text, sizeof(out->reply_text), jrep->valuestring);
     if (cJSON_IsString(jtts)) utf8_copy(out->tts_url, sizeof(out->tts_url), jtts->valuestring);
+    if (cJSON_IsString(jblk)) utf8_copy(out->blocked_reason, sizeof(out->blocked_reason), jblk->valuestring);
     if (cJSON_IsNumber(jsleep)) out->sleep_minutes = jsleep->valueint;
     if (cJSON_IsNumber(jvol)) out->volume_delta = jvol->valueint;
 
@@ -477,7 +534,7 @@ bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, voice_tu
     return out->ok;
 }
 
-bool net_client_post_next_story(const char *exclude_id, voice_turn_result_t *out)
+bool net_client_post_next_story(const char *exclude_id, bool free_preview, voice_turn_result_t *out)
 {
     if (!out || !s_wifi_up) return false;
     memset(out, 0, sizeof(*out));
@@ -485,11 +542,12 @@ bool net_client_post_next_story(const char *exclude_id, voice_turn_result_t *out
     char url[256];
     net_client_build_url("/api/story/next", url, sizeof(url));
 
-    char req_body[128];
+    char req_body[160];
     if (exclude_id && exclude_id[0]) {
-        snprintf(req_body, sizeof(req_body), "{\"exclude_id\":\"%s\"}", exclude_id);
+        snprintf(req_body, sizeof(req_body), "{\"exclude_id\":\"%s\",\"free_preview\":%s}",
+                 exclude_id, free_preview ? "true" : "false");
     } else {
-        snprintf(req_body, sizeof(req_body), "{}");
+        snprintf(req_body, sizeof(req_body), "{\"free_preview\":%s}", free_preview ? "true" : "false");
     }
 
     constexpr size_t kRespCap = 4096;
@@ -542,8 +600,10 @@ bool net_client_post_next_story(const char *exclude_id, voice_turn_result_t *out
     const cJSON *jrep = cJSON_GetObjectItemCaseSensitive(root, "reply_text");
     const cJSON *jtts = cJSON_GetObjectItemCaseSensitive(root, "tts_url");
     const cJSON *jstory = cJSON_GetObjectItemCaseSensitive(root, "story");
+    const cJSON *jblk = cJSON_GetObjectItemCaseSensitive(root, "blocked_reason");
     if (cJSON_IsString(jrep)) utf8_copy(out->reply_text, sizeof(out->reply_text), jrep->valuestring);
     if (cJSON_IsString(jtts)) utf8_copy(out->tts_url, sizeof(out->tts_url), jtts->valuestring);
+    if (cJSON_IsString(jblk)) utf8_copy(out->blocked_reason, sizeof(out->blocked_reason), jblk->valuestring);
 
     if (cJSON_IsObject(jstory)) {
         const cJSON *sid = cJSON_GetObjectItemCaseSensitive(jstory, "id");
@@ -560,7 +620,7 @@ bool net_client_post_next_story(const char *exclude_id, voice_turn_result_t *out
     }
 
     cJSON_Delete(root);
-    return out->ok && out->has_story;
+    return (out->ok && out->has_story) || out->blocked_reason[0] != '\0';
 }
 
 bool net_client_fetch_ota_latest(ota_latest_info_t *out)

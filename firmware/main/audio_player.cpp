@@ -16,6 +16,7 @@
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
+#include "mission_mgr.h"
 #include "net_client.h"
 
 static const char *TAG = "audio_player";
@@ -320,7 +321,8 @@ void apply_soft_boost_pcm(const int16_t *in_pcm, int16_t *out_pcm, size_t frames
     }
 }
 
-bool stream_one_mp3(const char *path_or_url, bool update_progress)
+bool stream_one_mp3(const char *path_or_url, bool update_progress,
+                    const char *story_id = "", const char *story_title = "")
 {
     if (!path_or_url || !path_or_url[0] || s_stop_req.load()) return false;
 
@@ -366,11 +368,13 @@ bool stream_one_mp3(const char *path_or_url, bool update_progress)
         if (audio_hw_acquire_speaker(sr, vol, 2000)) {
             int last_vol = vol;
             uint8_t last_pct = 0;
+            device_config_t cfg_cached;
+            app_state_get_config(&cfg_cached);
+            int64_t commit_thr_ms = (int64_t)(cfg_cached.preview_free_sec > 0 ? cfg_cached.preview_free_sec : 30) * 1000LL;
             while (!s_stop_req.load()) {
-                /* Check sleep timer expiry */
-                app_state_snapshot_t snap;
-                app_state_get(&snap);
-                if (snap.sleep_deadline_us > 0 && esp_timer_get_time() >= snap.sleep_deadline_us) {
+                /* Check sleep timer expiry without allocating large snapshot on stack */
+                int64_t sleep_dl = app_state_get_sleep_deadline_us();
+                if (sleep_dl > 0 && esp_timer_get_time() >= sleep_dl) {
                     ESP_LOGI(TAG, "sleep timer expired -> entering SLEEP mode");
                     app_state_set_sleep_timer_minutes(0);
                     app_state_set_mode(APP_MODE_SLEEP);
@@ -399,6 +403,17 @@ bool stream_one_mp3(const char *path_or_url, bool update_progress)
                 audio_hw_write_pcm(pcm_mono, (size_t)frames, 1000);
 
                 if (update_progress) {
+                    int64_t chunk_ms = (int64_t)((frames * 1000ULL) / (sr > 0 ? sr : 24000));
+                    if (chunk_ms > 0) {
+                        app_state_add_story_play_ms(chunk_ms);
+                        story_turn_state_t st;
+                        app_state_get_story_turn(&st);
+                        if (!st.turn_paid && st.elapsed_play_ms >= commit_thr_ms) {
+                            app_state_set_story_turn_paid(true);
+                            mission_mgr_commit_turn(story_id, story_title, false);
+                        }
+                    }
+
                     xSemaphoreTake(s_ring.lock, portMAX_DELAY);
                     size_t tot = s_ring.total_file_bytes;
                     size_t done = s_ring.bytes_consumed;
@@ -472,16 +487,23 @@ void player_task(void *)
             app_state_set_mode(APP_MODE_PLAYING);
 
             /* Arm default sleep timer if configured and not already active */
-            app_state_snapshot_t snap;
-            app_state_get(&snap);
-            if (snap.sleep_deadline_us == 0 && snap.cfg.sleep_timer_minutes > 0) {
-                app_state_set_sleep_timer_minutes(snap.cfg.sleep_timer_minutes);
+            device_config_t cfg_sl;
+            app_state_get_config(&cfg_sl);
+            if (app_state_get_sleep_deadline_us() == 0 && cfg_sl.sleep_timer_minutes > 0) {
+                app_state_set_sleep_timer_minutes(cfg_sl.sleep_timer_minutes);
             }
 
-            bool finished = stream_one_mp3(job.story_url, true);
+            bool finished = stream_one_mp3(job.story_url, true, job.story_id, job.story_title);
             if (finished && !s_stop_req.load()) {
                 app_state_set_play_progress(100);
-                app_state_set_mode(APP_MODE_IDLE);
+                story_turn_state_t st_end;
+                app_state_get_story_turn(&st_end);
+                if (st_end.elapsed_play_ms >= 15000LL) {
+                    mission_mgr_complete_story(job.story_id, job.story_title);
+                }
+                if (app_state_get_mode() == APP_MODE_PLAYING) {
+                    app_state_set_mode(APP_MODE_IDLE);
+                }
             }
         } else if (!s_stop_req.load()) {
             /* TTS-only turn (reject or suggest or control) */
@@ -491,7 +513,10 @@ void player_task(void *)
                     vTaskDelay(pdMS_TO_TICKS(100));
                 }
             }
-            if (app_state_get_mode() != APP_MODE_SLEEP && app_state_get_mode() != APP_MODE_OTA) {
+            app_mode_t cur_m = app_state_get_mode();
+            if (cur_m != APP_MODE_SLEEP && cur_m != APP_MODE_OTA &&
+                cur_m != APP_MODE_NO_CARROTS && cur_m != APP_MODE_TASK_ACTIVE &&
+                cur_m != APP_MODE_TASK_PENDING && cur_m != APP_MODE_TASK_RESULT) {
                 app_state_set_mode(APP_MODE_IDLE);
             }
         }

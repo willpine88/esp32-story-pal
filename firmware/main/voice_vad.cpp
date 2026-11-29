@@ -14,6 +14,7 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
+#include "mission_mgr.h"
 #include "net_client.h"
 
 static const char *TAG = "voice_vad";
@@ -39,6 +40,8 @@ TaskHandle_t s_vad_task = nullptr;
 std::atomic<bool> s_manual_stop{false};
 std::atomic<bool> s_busy{false};
 std::atomic<bool> s_next_story_req{false};
+std::atomic<bool> s_next_free_preview{false};
+std::atomic<bool> s_was_playing_before_vad{false};
 
 char s_last_story_id[48] = {};
 char s_last_story_title[160] = {};
@@ -149,15 +152,29 @@ void remember_story(const char *id, const char *title, const char *url)
     }
 }
 
-void handle_next_story_action(const char *tts_url)
+void handle_next_story_action(const char *tts_url, bool free_preview)
 {
     voice_turn_result_t next_res = {};
-    if (net_client_post_next_story(s_last_story_id, &next_res) && next_res.has_story) {
-        remember_story(next_res.story_id, next_res.story_title, next_res.story_audio_url);
-        const char *intro_tts = (tts_url && tts_url[0]) ? tts_url : next_res.tts_url;
-        audio_player_play_sequence(
-            intro_tts, next_res.story_id, next_res.story_audio_url, next_res.story_title, false);
-    } else if (tts_url && tts_url[0]) {
+    if (net_client_post_next_story(s_last_story_id, free_preview, &next_res)) {
+        if (next_res.blocked_reason[0]) {
+            app_state_set_reply("", next_res.reply_text);
+            app_state_set_mode(APP_MODE_NO_CARROTS);
+            if (next_res.tts_url[0]) {
+                audio_player_play_sequence(next_res.tts_url, "", "", "", false);
+            } else {
+                mission_mgr_play_chime(MISSION_CHIME_ENCOURAGE);
+            }
+            return;
+        }
+        if (next_res.has_story) {
+            remember_story(next_res.story_id, next_res.story_title, next_res.story_audio_url);
+            const char *intro_tts = (tts_url && tts_url[0]) ? tts_url : next_res.tts_url;
+            audio_player_play_sequence(
+                intro_tts, next_res.story_id, next_res.story_audio_url, next_res.story_title, false);
+            return;
+        }
+    }
+    if (tts_url && tts_url[0]) {
         audio_player_play_sequence(tts_url, "", "", "", false);
     } else {
         app_state_set_notice("Bé hãy nói tên chuyện mới nha!", 2500);
@@ -165,11 +182,21 @@ void handle_next_story_action(const char *tts_url)
     }
 }
 
-void dispatch_voice_result(const voice_turn_result_t &res)
+void dispatch_voice_result(const voice_turn_result_t &res, bool was_playing)
 {
     app_state_set_reply(res.transcript, res.reply_text);
-    ESP_LOGI(TAG, "Turn result: safe=%d action=%s transcript='%s' reply='%s'",
-             res.safe ? 1 : 0, res.action, res.transcript, res.reply_text);
+    ESP_LOGI(TAG, "Turn result: safe=%d action=%s blocked='%s' transcript='%s'",
+             res.safe ? 1 : 0, res.action, res.blocked_reason, res.transcript);
+
+    if (res.blocked_reason[0]) {
+        app_state_set_mode(APP_MODE_NO_CARROTS);
+        if (res.tts_url[0]) {
+            audio_player_play_sequence(res.tts_url, "", "", "", false);
+        } else {
+            mission_mgr_play_chime(MISSION_CHIME_ENCOURAGE);
+        }
+        return;
+    }
 
     if (!res.safe || strcmp(res.action, "reject") == 0) {
         audio_player_play_sequence(res.tts_url, "", "", "", true);
@@ -177,6 +204,22 @@ void dispatch_voice_result(const voice_turn_result_t &res)
     }
 
     if (strcmp(res.action, "play_story") == 0 && res.has_story) {
+        if (!was_playing) {
+            app_state_reset_story_turn(false);
+        } else {
+            /* Voice-initiated story change while already listening */
+            device_config_t cfg;
+            app_state_get_config(&cfg);
+            story_turn_state_t st;
+            app_state_get_story_turn(&st);
+            int free_sec = cfg.preview_free_sec > 0 ? cfg.preview_free_sec : 30;
+            int max_prev = cfg.max_previews_per_turn >= 0 ? cfg.max_previews_per_turn : 3;
+            if ((int)(st.elapsed_play_ms / 1000LL) < free_sec && st.previews_used < max_prev) {
+                app_state_inc_story_preview();
+            } else {
+                app_state_reset_story_turn(false);
+            }
+        }
         remember_story(res.story_id, res.story_title, res.story_audio_url);
         audio_player_play_sequence(
             res.tts_url, res.story_id, res.story_audio_url, res.story_title, false);
@@ -208,7 +251,24 @@ void dispatch_voice_result(const voice_turn_result_t &res)
     }
 
     if (strcmp(res.action, "next") == 0) {
-        handle_next_story_action(res.tts_url);
+        bool allow_free = false;
+        if (was_playing) {
+            device_config_t cfg;
+            app_state_get_config(&cfg);
+            story_turn_state_t st;
+            app_state_get_story_turn(&st);
+            int free_sec = cfg.preview_free_sec > 0 ? cfg.preview_free_sec : 30;
+            int max_prev = cfg.max_previews_per_turn >= 0 ? cfg.max_previews_per_turn : 3;
+            if ((int)(st.elapsed_play_ms / 1000LL) < free_sec && st.previews_used < max_prev) {
+                app_state_inc_story_preview();
+                allow_free = true;
+            } else {
+                app_state_reset_story_turn(false);
+            }
+        } else {
+            app_state_reset_story_turn(false);
+        }
+        handle_next_story_action(res.tts_url, allow_free);
         return;
     }
 
@@ -236,9 +296,10 @@ void vad_task(void *)
         s_manual_stop.store(false);
 
         if (s_next_story_req.exchange(false)) {
+            bool free_prev = s_next_free_preview.exchange(false);
             audio_player_stop_sync();
             app_state_set_mode(APP_MODE_THINKING);
-            handle_next_story_action("");
+            handle_next_story_action("", free_prev);
             s_busy.store(false);
             continue;
         }
@@ -411,14 +472,26 @@ void vad_task(void *)
         write_wav_header(s_wav_buf, data_bytes);
         size_t wav_len = kWavHdrBytes + data_bytes;
 
+        bool was_playing = s_was_playing_before_vad.exchange(false);
+        bool free_prev = false;
+        if (was_playing) {
+            device_config_t cfg_p;
+            app_state_get_config(&cfg_p);
+            story_turn_state_t st_p;
+            app_state_get_story_turn(&st_p);
+            int fsec = cfg_p.preview_free_sec > 0 ? cfg_p.preview_free_sec : 30;
+            int maxp = cfg_p.max_previews_per_turn >= 0 ? cfg_p.max_previews_per_turn : 3;
+            free_prev = ((int)(st_p.elapsed_play_ms / 1000LL) < fsec && st_p.previews_used < maxp);
+        }
+
         app_state_set_mode(APP_MODE_THINKING);
         voice_turn_result_t res = {};
-        bool posted = net_client_post_voice_turn(s_wav_buf, wav_len, &res);
+        bool posted = net_client_post_voice_turn(s_wav_buf, wav_len, free_prev, &res);
         if (!posted) {
             app_state_set_notice("Chưa kết nối được máy chủ truyện!", 3000);
             app_state_set_mode(APP_MODE_IDLE);
         } else {
-            dispatch_voice_result(res);
+            dispatch_voice_result(res, was_playing);
         }
 
         s_busy.store(false);
@@ -448,20 +521,34 @@ void voice_vad_trigger(void)
         s_manual_stop.store(true);
         return;
     }
-    if (mode == APP_MODE_THINKING || mode == APP_MODE_OTA || s_busy.load()) {
+    if (mode == APP_MODE_THINKING || mode == APP_MODE_OTA ||
+        mode == APP_MODE_TASK_ACTIVE || mode == APP_MODE_TASK_PENDING || s_busy.load()) {
         return;
     }
+    if (mode == APP_MODE_IDLE || mode == APP_MODE_SLEEP || mode == APP_MODE_REJECT) {
+        if (!mission_mgr_can_start_story_from_idle()) {
+            return;
+        }
+    }
+    s_was_playing_before_vad.store(mode == APP_MODE_PLAYING);
     s_next_story_req.store(false);
     if (s_vad_task) xTaskNotifyGive(s_vad_task);
 }
 
 void voice_vad_trigger_next_story(void)
 {
+    voice_vad_trigger_next_story_ex(false);
+}
+
+void voice_vad_trigger_next_story_ex(bool free_preview)
+{
     app_state_touch_activity();
     app_mode_t mode = app_state_get_mode();
-    if (mode == APP_MODE_THINKING || mode == APP_MODE_OTA || mode == APP_MODE_LISTENING || s_busy.load()) {
+    if (mode == APP_MODE_THINKING || mode == APP_MODE_OTA || mode == APP_MODE_LISTENING ||
+        mode == APP_MODE_TASK_ACTIVE || s_busy.load()) {
         return;
     }
+    s_next_free_preview.store(free_preview);
     s_next_story_req.store(true);
     if (s_vad_task) xTaskNotifyGive(s_vad_task);
 }

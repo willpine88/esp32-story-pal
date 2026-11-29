@@ -5,6 +5,7 @@
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "nvs.h"
 #include "sdkconfig.h"
 
 namespace {
@@ -17,6 +18,63 @@ int clamp_int(int v, int lo, int hi)
     if (v < lo) return lo;
     if (v > hi) return hi;
     return v;
+}
+
+void seed_default_tasks_locked(void)
+{
+    s_state.task_count = 4;
+    struct {
+        const char *id;
+        const char *name;
+        const char *tip;
+        task_icon_t icon;
+        int dur;
+        int rew;
+        int pen;
+    } defs[4] = {
+        {"eat", "Ăn cơm", "Ngồi ăn ngoan, tự xúc", TASK_ICON_EAT, 30, 1, 1},
+        {"brush", "Đánh răng", "Đánh đều các mặt răng 2 phút", TASK_ICON_BRUSH, 2, 1, 0},
+        {"tidy", "Dọn đồ chơi", "Cất đồ chơi gọn vào hộp", TASK_ICON_TIDY, 10, 1, 1},
+        {"bedtime", "Đi ngủ đúng giờ", "Lên giường đúng giờ ngủ đêm", TASK_ICON_BEDTIME, 15, 1, 1},
+    };
+    for (int i = 0; i < 4; i++) {
+        utf8_copy(s_state.tasks[i].id, sizeof(s_state.tasks[i].id), defs[i].id);
+        utf8_copy(s_state.tasks[i].name, sizeof(s_state.tasks[i].name), defs[i].name);
+        utf8_copy(s_state.tasks[i].tip, sizeof(s_state.tasks[i].tip), defs[i].tip);
+        s_state.tasks[i].icon = defs[i].icon;
+        s_state.tasks[i].duration_min = defs[i].dur;
+        s_state.tasks[i].reward_carrots = defs[i].rew;
+        s_state.tasks[i].penalty_carrots = defs[i].pen;
+        s_state.tasks[i].enabled = true;
+    }
+}
+
+void load_wallet_nvs_locked(void)
+{
+    nvs_handle_t h = 0;
+    if (nvs_open("mission", NVS_READONLY, &h) != ESP_OK) return;
+    int32_t v = 0;
+    if (nvs_get_i32(h, "carrots", &v) == ESP_OK && v >= 0 && v <= 999) {
+        s_state.wallet.carrots = (int)v;
+    }
+    if (nvs_get_i32(h, "stars", &v) == ESP_OK && v >= 0 && v <= 50) {
+        s_state.wallet.stars = (int)v;
+    }
+    if (nvs_get_i32(h, "turns", &v) == ESP_OK && v >= 0 && v <= 50) {
+        s_state.wallet.turns_used_today = (int)v;
+    }
+    nvs_close(h);
+}
+
+void save_wallet_nvs_values(int carrots, int stars, int turns)
+{
+    nvs_handle_t h = 0;
+    if (nvs_open("mission", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_i32(h, "carrots", carrots);
+    nvs_set_i32(h, "stars", stars);
+    nvs_set_i32(h, "turns", turns);
+    nvs_commit(h);
+    nvs_close(h);
 }
 
 } // namespace
@@ -51,13 +109,31 @@ void app_state_init(void)
     s_state.mode = APP_MODE_IDLE;
     s_state.cfg.max_volume = 95;
     s_state.cfg.sleep_timer_minutes = 20;
-    s_state.cfg.vad_silence_ms = 1500;
+    s_state.cfg.vad_silence_ms = 950;
     s_state.cfg.vad_threshold = 0.025f;
+    s_state.cfg.preview_free_sec = 30;
+    s_state.cfg.max_previews_per_turn = 3;
+    s_state.cfg.stars_per_carrot = 5;
+    s_state.cfg.daily_listening_cap = 6;
     utf8_copy(s_state.cfg.active_skill, sizeof(s_state.cfg.active_skill), "fairy_tale");
     day_slot_config_defaults(&s_state.cfg.day_slots);
     utf8_copy(s_state.backend_host, sizeof(s_state.backend_host), CONFIG_STORY_PAL_SERVER_HOST);
     s_state.current_volume = 90;
     s_state.last_touch_us = esp_timer_get_time();
+
+    /* Default wallet cache (updated from NVS & synced from backend) */
+    s_state.wallet.carrots = 5;
+    s_state.wallet.stars = 0;
+    s_state.wallet.stars_per_carrot = 5;
+    s_state.wallet.daily_listening_cap = 6;
+    s_state.wallet.max_daily_deduction = 2;
+    s_state.wallet.onboarding_active = true;
+    s_state.wallet.onboarding_days_left = 7;
+    s_state.wallet.can_listen = true;
+    utf8_copy(s_state.wallet.suggested_task_name, sizeof(s_state.wallet.suggested_task_name), "Đánh răng");
+    s_state.wallet.suggested_task_reward = 1;
+    seed_default_tasks_locked();
+    load_wallet_nvs_locked();
 }
 
 void app_state_get(app_state_snapshot_t *out)
@@ -75,8 +151,11 @@ void app_state_set_mode(app_mode_t mode)
     s_state.mode = mode;
     if (mode == APP_MODE_PLAYING) {
         s_state.play_started_us = esp_timer_get_time();
-    } else if (mode != APP_MODE_LISTENING) {
-        s_state.mic_level = 0;
+    } else {
+        if (mode != APP_MODE_LISTENING) {
+            s_state.mic_level = 0;
+        }
+        s_state.story_turn.switch_confirm_open = false;
     }
     xSemaphoreGive(s_lock);
 }
@@ -118,6 +197,10 @@ void app_state_set_config(const device_config_t *cfg)
     s_state.cfg = *cfg;
     s_state.cfg.max_volume = clamp_int(s_state.cfg.max_volume, 10, 100);
     s_state.cfg.vad_silence_ms = clamp_int(s_state.cfg.vad_silence_ms, 500, 5000);
+    s_state.cfg.preview_free_sec = clamp_int(s_state.cfg.preview_free_sec, 5, 300);
+    s_state.cfg.max_previews_per_turn = clamp_int(s_state.cfg.max_previews_per_turn, 0, 10);
+    s_state.cfg.stars_per_carrot = clamp_int(s_state.cfg.stars_per_carrot, 1, 20);
+    s_state.cfg.daily_listening_cap = clamp_int(s_state.cfg.daily_listening_cap, 1, 30);
     if (!day_slot_config_is_valid(&s_state.cfg.day_slots)) {
         day_slot_config_defaults(&s_state.cfg.day_slots);
     }
@@ -236,10 +319,145 @@ void app_state_set_sleep_timer_minutes(int minutes)
     xSemaphoreGive(s_lock);
 }
 
+int64_t app_state_get_sleep_deadline_us(void)
+{
+    if (!s_lock) return 0;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    int64_t d = s_state.sleep_deadline_us;
+    xSemaphoreGive(s_lock);
+    return d;
+}
+
 void app_state_touch_activity(void)
 {
     if (!s_lock) return;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     s_state.last_touch_us = esp_timer_get_time();
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_set_wallet(const wallet_state_t *w)
+{
+    if (!w || !s_lock) return;
+    bool changed = false;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (s_state.wallet.carrots != w->carrots || s_state.wallet.stars != w->stars ||
+        s_state.wallet.turns_used_today != w->turns_used_today) {
+        changed = true;
+    }
+    s_state.wallet = *w;
+    if (s_state.wallet.stars_per_carrot <= 0) s_state.wallet.stars_per_carrot = 5;
+    if (s_state.wallet.daily_listening_cap <= 0) s_state.wallet.daily_listening_cap = 6;
+    xSemaphoreGive(s_lock);
+    if (changed) {
+        save_wallet_nvs_values(w->carrots, w->stars, w->turns_used_today);
+    }
+}
+
+void app_state_get_wallet(wallet_state_t *out)
+{
+    if (!out || !s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    *out = s_state.wallet;
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_set_tasks(const mission_task_def_t *tasks, int count)
+{
+    if (!tasks || !s_lock) return;
+    int n = clamp_int(count, 0, MAX_MISSION_TASKS);
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_state.task_count = n;
+    for (int i = 0; i < n; i++) {
+        s_state.tasks[i] = tasks[i];
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_set_active_run(const mission_run_state_t *run)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (run) {
+        s_state.active_run = *run;
+    } else {
+        memset(&s_state.active_run, 0, sizeof(s_state.active_run));
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_set_pending_run(const mission_run_state_t *run)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (run) {
+        s_state.pending_run = *run;
+    } else {
+        memset(&s_state.pending_run, 0, sizeof(s_state.pending_run));
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_set_result_view(const mission_result_state_t *res)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    if (res) {
+        s_state.result_view = *res;
+    } else {
+        memset(&s_state.result_view, 0, sizeof(s_state.result_view));
+    }
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_reset_story_turn(bool turn_paid)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_state.story_turn.turn_paid = turn_paid;
+    s_state.story_turn.previews_used = 0;
+    s_state.story_turn.elapsed_play_ms = 0;
+    s_state.story_turn.switch_confirm_open = false;
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_set_story_turn_paid(bool paid)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_state.story_turn.turn_paid = paid;
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_add_story_play_ms(int64_t delta_ms)
+{
+    if (!s_lock || delta_ms <= 0) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_state.story_turn.elapsed_play_ms += delta_ms;
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_inc_story_preview(void)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_state.story_turn.previews_used++;
+    s_state.story_turn.elapsed_play_ms = 0;
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_set_switch_confirm(bool open)
+{
+    if (!s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_state.story_turn.switch_confirm_open = open;
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_get_story_turn(story_turn_state_t *out)
+{
+    if (!out || !s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    *out = s_state.story_turn;
     xSemaphoreGive(s_lock);
 }
