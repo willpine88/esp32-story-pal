@@ -24,6 +24,7 @@ STANDARD_ACTION_REPLIES: dict[str, str] = {
     "reject": "Thỏ chỉ biết kể chuyện cổ tích thôi nè, bé muốn nghe Tấm Cám hay Thạch Sanh?",
     "suggest": "Bé muốn Thỏ kể chuyện Tấm Cám, Sơn Tinh Thủy Tinh hay Cô Bé Quàng Khăn Đỏ nè?",
     "not_found": "Thỏ chưa tìm thấy truyện an toàn đó, bé nghe Tấm Cám hoặc Cây Tre Trăm Đốt nha?",
+    "no_carrots": "Hết cà rốt rồi! Bé làm nhiệm vụ để có thêm cà rốt nhé!",
 }
 
 COMMON_SLEEP_MINUTES: tuple[int, ...] = (5, 10, 15, 20, 30, 45, 60)

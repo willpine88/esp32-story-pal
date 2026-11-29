@@ -79,6 +79,97 @@ class Storage:
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_history_created ON history(created_at DESC)"
             )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS wallet_state (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    carrots INTEGER NOT NULL DEFAULT 5,
+                    stars INTEGER NOT NULL DEFAULT 0,
+                    onboarding_started_date TEXT NOT NULL,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_definitions (
+                    id TEXT PRIMARY KEY,
+                    name TEXT NOT NULL,
+                    icon TEXT NOT NULL DEFAULT 'star',
+                    duration_min INTEGER NOT NULL DEFAULT 10,
+                    reward_carrots INTEGER NOT NULL DEFAULT 1,
+                    penalty_carrots INTEGER NOT NULL DEFAULT 1,
+                    use_night_slot INTEGER NOT NULL DEFAULT 0,
+                    tip TEXT NOT NULL DEFAULT '',
+                    enabled INTEGER NOT NULL DEFAULT 1,
+                    sort_order INTEGER NOT NULL DEFAULT 0,
+                    current_streak INTEGER NOT NULL DEFAULT 0,
+                    last_good_date TEXT
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS task_runs (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    task_id TEXT NOT NULL,
+                    task_name TEXT NOT NULL,
+                    task_icon TEXT NOT NULL DEFAULT 'star',
+                    duration_sec INTEGER NOT NULL,
+                    reward_carrots INTEGER NOT NULL DEFAULT 1,
+                    penalty_carrots INTEGER NOT NULL DEFAULT 1,
+                    status TEXT NOT NULL,
+                    started_at TEXT NOT NULL,
+                    ends_at TEXT NOT NULL,
+                    finished_at TEXT,
+                    approved_at TEXT,
+                    approved_by TEXT,
+                    started_by TEXT NOT NULL DEFAULT 'web',
+                    note TEXT NOT NULL DEFAULT '',
+                    carrots_delta INTEGER NOT NULL DEFAULT 0,
+                    streak_bonus INTEGER NOT NULL DEFAULT 0,
+                    local_date TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_task_runs_status ON task_runs(status, id DESC)"
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_task_runs_date ON task_runs(local_date DESC, id DESC)"
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS wallet_ledger (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    created_at TEXT NOT NULL,
+                    local_date TEXT NOT NULL,
+                    kind TEXT NOT NULL,
+                    carrots_delta INTEGER NOT NULL DEFAULT 0,
+                    stars_delta INTEGER NOT NULL DEFAULT 0,
+                    carrots_after INTEGER NOT NULL,
+                    stars_after INTEGER NOT NULL,
+                    ref_task_run_id INTEGER,
+                    story_id TEXT,
+                    story_title TEXT,
+                    actor TEXT NOT NULL DEFAULT 'system',
+                    note TEXT NOT NULL DEFAULT ''
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_wallet_ledger_date ON wallet_ledger(local_date DESC, id DESC)"
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS daily_counters (
+                    local_date TEXT PRIMARY KEY,
+                    turns_used INTEGER NOT NULL DEFAULT 0,
+                    carrots_deducted INTEGER NOT NULL DEFAULT 0,
+                    stories_completed INTEGER NOT NULL DEFAULT 0
+                )
+                """
+            )
             self._conn.commit()
 
     def close(self) -> None:

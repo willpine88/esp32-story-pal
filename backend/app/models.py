@@ -8,6 +8,7 @@ from typing import Literal, Optional
 from pydantic import BaseModel, Field, model_validator
 
 HHMM_RE = re.compile(r"^([01]\d|2[0-3]):([0-5]\d)$")
+TASK_ID_RE = re.compile(r"^[a-z0-9_-]{1,32}$")
 
 
 def _hhmm_to_minutes(val: str) -> int:
@@ -15,6 +16,7 @@ def _hhmm_to_minutes(val: str) -> int:
     if not m:
         raise ValueError(f"Thời gian không hợp lệ '{val}', cần định dạng HH:MM (00:00–23:59)")
     return int(m.group(1)) * 60 + int(m.group(2))
+
 
 AllowedAction = Literal[
     "play_story",
@@ -28,6 +30,11 @@ AllowedAction = Literal[
     "reject",
 ]
 
+TaskIcon = Literal["eat", "brush", "tidy", "bedtime", "star"]
+TaskRunStatus = Literal["running", "pending_approval", "approved_good", "approved_bad", "cancelled"]
+ApprovalOutcome = Literal["good", "bad", "cancel"]
+ListeningBlockedReason = Literal["", "no_carrots", "daily_cap"]
+
 
 class StoryInfo(BaseModel):
     id: str
@@ -37,6 +44,21 @@ class StoryInfo(BaseModel):
     audio_url: str
     cached: bool = False
     size_bytes: int = 0
+
+
+class WalletSnapshot(BaseModel):
+    carrots: int = 0
+    stars: int = 0
+    stars_per_carrot: int = 5
+    turns_used_today: int = 0
+    daily_listening_cap: int = 6
+    carrots_deducted_today: int = 0
+    max_daily_deduction: int = 2
+    onboarding_active: bool = True
+    onboarding_days_left: int = 7
+    onboarding_started_date: str = ""
+    can_listen: bool = True
+    listening_blocked_reason: ListeningBlockedReason = ""
 
 
 class VoiceTurnResponse(BaseModel):
@@ -51,6 +73,8 @@ class VoiceTurnResponse(BaseModel):
     sleep_minutes: Optional[int] = None
     volume_delta: Optional[int] = None
     latency_ms: Optional[int] = None
+    wallet: Optional[WalletSnapshot] = None
+    blocked_reason: ListeningBlockedReason = ""
 
 
 class ParentSettings(BaseModel):
@@ -98,6 +122,17 @@ class ParentSettings(BaseModel):
     slot_evening_start: str = Field(default="18:00", pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
     slot_night_start: str = Field(default="20:30", pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
 
+    # Nhiệm vụ của Bé Thỏ (all configurable via Parent Web UI)
+    preview_free_sec: int = Field(default=30, ge=5, le=300)
+    max_previews_per_turn: int = Field(default=3, ge=0, le=10)
+    stars_per_carrot: int = Field(default=5, ge=1, le=20)
+    daily_listening_cap: int = Field(default=6, ge=1, le=30)
+    max_daily_deduction: int = Field(default=2, ge=0, le=10)
+    onboarding_days: int = Field(default=7, ge=0, le=30)
+    onboarding_start_carrots: int = Field(default=5, ge=0, le=20)
+    streak_bonus_days: int = Field(default=3, ge=2, le=14)
+    streak_bonus_carrots: int = Field(default=1, ge=0, le=5)
+
     @model_validator(mode="after")
     def validate_slot_order(self) -> "ParentSettings":
         mins = [
@@ -126,6 +161,16 @@ class ParentSettingsUpdate(BaseModel):
     slot_afternoon_start: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
     slot_evening_start: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
     slot_night_start: Optional[str] = Field(default=None, pattern=r"^([01]\d|2[0-3]):([0-5]\d)$")
+
+    preview_free_sec: Optional[int] = Field(default=None, ge=5, le=300)
+    max_previews_per_turn: Optional[int] = Field(default=None, ge=0, le=10)
+    stars_per_carrot: Optional[int] = Field(default=None, ge=1, le=20)
+    daily_listening_cap: Optional[int] = Field(default=None, ge=1, le=30)
+    max_daily_deduction: Optional[int] = Field(default=None, ge=0, le=10)
+    onboarding_days: Optional[int] = Field(default=None, ge=0, le=30)
+    onboarding_start_carrots: Optional[int] = Field(default=None, ge=0, le=20)
+    streak_bonus_days: Optional[int] = Field(default=None, ge=2, le=14)
+    streak_bonus_carrots: Optional[int] = Field(default=None, ge=0, le=5)
 
 
 class CachedStoryItem(BaseModel):
@@ -177,6 +222,10 @@ class DeviceConfigResponse(BaseModel):
     slot_afternoon_start: str = "14:00"
     slot_evening_start: str = "18:00"
     slot_night_start: str = "20:30"
+    preview_free_sec: int = 30
+    max_previews_per_turn: int = 3
+    stars_per_carrot: int = 5
+    daily_listening_cap: int = 6
 
 
 class HealthResponse(BaseModel):
@@ -190,10 +239,166 @@ class HealthResponse(BaseModel):
 
 class NextStoryRequest(BaseModel):
     exclude_id: Optional[str] = None
+    free_preview: bool = False
 
 
 class NextStoryResponse(BaseModel):
     ok: bool = True
     reply_text: str
     tts_url: str
-    story: StoryInfo
+    story: Optional[StoryInfo] = None
+    wallet: Optional[WalletSnapshot] = None
+    blocked_reason: ListeningBlockedReason = ""
+
+
+# ---- Nhiệm vụ của Bé Thỏ (Missions, Wallet & History) ----
+
+
+class TaskDefinition(BaseModel):
+    id: str
+    name: str
+    icon: TaskIcon = "star"
+    duration_min: int = Field(default=10, ge=0, le=240)
+    reward_carrots: int = Field(default=1, ge=0, le=10)
+    penalty_carrots: int = Field(default=1, ge=0, le=10)
+    use_night_slot: bool = False
+    tip: str = ""
+    enabled: bool = True
+    sort_order: int = 0
+    current_streak: int = 0
+    last_good_date: Optional[str] = None
+
+
+class TaskDefinitionUpdate(BaseModel):
+    name: Optional[str] = Field(default=None, min_length=1, max_length=60)
+    icon: Optional[TaskIcon] = None
+    duration_min: Optional[int] = Field(default=None, ge=0, le=240)
+    reward_carrots: Optional[int] = Field(default=None, ge=0, le=10)
+    penalty_carrots: Optional[int] = Field(default=None, ge=0, le=10)
+    use_night_slot: Optional[bool] = None
+    tip: Optional[str] = Field(default=None, max_length=200)
+    enabled: Optional[bool] = None
+
+
+class TaskRun(BaseModel):
+    id: int
+    task_id: str
+    task_name: str
+    task_icon: TaskIcon = "star"
+    duration_sec: int
+    remaining_sec: int = 0
+    reward_carrots: int = 1
+    penalty_carrots: int = 1
+    status: TaskRunStatus
+    started_at: str
+    ends_at: str
+    finished_at: Optional[str] = None
+    approved_at: Optional[str] = None
+    approved_by: Optional[str] = None
+    started_by: str = "web"
+    note: str = ""
+    carrots_delta: int = 0
+    streak_bonus: int = 0
+    local_date: str = ""
+    pending_minutes: int = 0
+
+
+class LedgerEntry(BaseModel):
+    id: int
+    created_at: str
+    local_date: str
+    kind: str
+    carrots_delta: int = 0
+    stars_delta: int = 0
+    carrots_after: int = 0
+    stars_after: int = 0
+    ref_task_run_id: Optional[int] = None
+    story_id: Optional[str] = None
+    story_title: Optional[str] = None
+    actor: str = "system"
+    note: str = ""
+
+
+class TaskStartRequest(BaseModel):
+    task_id: str = Field(..., min_length=1, max_length=32)
+    duration_min_override: Optional[int] = Field(default=None, ge=1, le=240)
+
+
+class TaskApproveRequest(BaseModel):
+    outcome: ApprovalOutcome
+    note: str = Field(default="", max_length=200)
+
+
+class WalletAdjustRequest(BaseModel):
+    delta: int = Field(..., ge=-20, le=20)
+    note: str = Field(default="", max_length=200)
+
+
+class ListeningCommitRequest(BaseModel):
+    story_id: Optional[str] = Field(default=None, max_length=64)
+    story_title: Optional[str] = Field(default=None, max_length=200)
+    reason: str = Field(default="turn", max_length=40)
+
+
+class ListeningCommitResponse(BaseModel):
+    ok: bool = True
+    allowed: bool = True
+    blocked_reason: ListeningBlockedReason = ""
+    wallet: WalletSnapshot
+
+
+class ListeningCompleteRequest(BaseModel):
+    story_id: Optional[str] = Field(default=None, max_length=64)
+    story_title: Optional[str] = Field(default=None, max_length=200)
+    duration_sec: int = Field(default=0, ge=0, le=7200)
+
+
+class ListeningCompleteResponse(BaseModel):
+    ok: bool = True
+    star_awarded: bool = True
+    carrot_converted: bool = False
+    wallet: WalletSnapshot
+
+
+class MissionRules(BaseModel):
+    preview_free_sec: int = 30
+    max_previews_per_turn: int = 3
+    stars_per_carrot: int = 5
+    daily_listening_cap: int = 6
+    max_daily_deduction: int = 2
+    onboarding_days: int = 7
+    streak_bonus_days: int = 3
+    streak_bonus_carrots: int = 1
+
+
+class DeviceMissionSyncResponse(BaseModel):
+    wallet: WalletSnapshot
+    tasks: list[TaskDefinition]
+    active_run: Optional[TaskRun] = None
+    pending_runs: list[TaskRun] = Field(default_factory=list)
+    latest_result: Optional[TaskRun] = None
+    suggested_task: Optional[TaskDefinition] = None
+    rules: MissionRules
+
+
+class DailySummaryItem(BaseModel):
+    local_date: str
+    tasks_good: int = 0
+    tasks_bad: int = 0
+    tasks_pending: int = 0
+    carrots_earned: int = 0
+    carrots_deducted: int = 0
+    turns_used: int = 0
+    stories_completed: int = 0
+    stories: list[str] = Field(default_factory=list)
+
+
+class ParentMissionOverviewResponse(BaseModel):
+    wallet: WalletSnapshot
+    tasks: list[TaskDefinition]
+    active_run: Optional[TaskRun] = None
+    pending_runs: list[TaskRun] = Field(default_factory=list)
+    recent_runs: list[TaskRun] = Field(default_factory=list)
+    recent_ledger: list[LedgerEntry] = Field(default_factory=list)
+    daily_summaries: list[DailySummaryItem] = Field(default_factory=list)
+    rules: MissionRules

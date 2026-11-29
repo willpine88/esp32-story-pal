@@ -27,7 +27,8 @@ class AppConfig:
     tts_voice: str = "vi-VN-HoaiMyNeural"
     max_voice_bytes: int = 10 * 1024 * 1024
     max_ota_bytes: int = 16 * 1024 * 1024
-    app_version: str = "1.0.0"
+    app_version: str = "1.1.0"
+    tz_offset_hours: int = 7
 
     @property
     def db_path(self) -> Path:
@@ -82,4 +83,5 @@ class AppConfig:
             tts_voice=os.getenv("TTS_VOICE", "vi-VN-HoaiMyNeural").strip(),
             max_voice_bytes=int(os.getenv("MAX_VOICE_BYTES", str(10 * 1024 * 1024))),
             max_ota_bytes=int(os.getenv("MAX_OTA_BYTES", str(16 * 1024 * 1024))),
+            tz_offset_hours=int(os.getenv("TZ_OFFSET_HOURS", "7")),
         )

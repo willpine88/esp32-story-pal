@@ -19,18 +19,33 @@ from pydantic import ValidationError
 
 from .ai_client import AIClient, AIClientError
 from .config import AppConfig
+from .missions import MissionService
 from .models import (
     CachedStoryItem,
+    DailySummaryItem,
     DeviceConfigResponse,
+    DeviceMissionSyncResponse,
     HealthResponse,
     HistoryEntry,
+    ListeningCommitRequest,
+    ListeningCommitResponse,
+    ListeningCompleteRequest,
+    ListeningCompleteResponse,
     NextStoryRequest,
     NextStoryResponse,
     OtaMetadata,
+    ParentMissionOverviewResponse,
     ParentSettings,
     ParentSettingsUpdate,
     StoryInfo,
+    TaskApproveRequest,
+    TaskDefinition,
+    TaskDefinitionUpdate,
+    TaskRun,
+    TaskStartRequest,
     VoiceTurnResponse,
+    WalletAdjustRequest,
+    WalletSnapshot,
 )
 from .ota import OTAManager
 from .skills import FairyTaleSkill, SkillDependencies, SkillRegistry
@@ -108,12 +123,14 @@ def create_app(
     ai_client: Optional[AIClient] = None,
     youtube_resolver: Optional[YouTubeSafeResolver] = None,
     tts_service: Optional[TTSService] = None,
+    mission_service: Optional[MissionService] = None,
     enable_prewarm: Optional[bool] = None,
 ) -> FastAPI:
     cfg = config or AppConfig.from_env()
     cfg.ensure_directories()
 
     storage = Storage(cfg.db_path)
+    missions = mission_service or MissionService(storage, tz_offset_hours=cfg.tz_offset_hours)
     ota_manager = OTAManager(cfg.ota_dir, max_bytes=cfg.max_ota_bytes)
     ai = ai_client or AIClient(
         base_url=cfg.ai_base_url,
@@ -134,7 +151,7 @@ def create_app(
     registry = SkillRegistry(default_skill_id="fairy_tale")
     registry.register(FairyTaleSkill())
 
-    limiter = SlidingWindowRateLimiter(max_requests=240, window_sec=60.0)
+    limiter = SlidingWindowRateLimiter(max_requests=360, window_sec=60.0)
 
     @asynccontextmanager
     async def lifespan(_app: FastAPI):
@@ -167,6 +184,7 @@ def create_app(
     )
     app.state.config = cfg
     app.state.storage = storage
+    app.state.missions = missions
     app.state.ota = ota_manager
     app.state.ai = ai
     app.state.youtube = yt
@@ -241,14 +259,37 @@ def create_app(
             slot_afternoon_start=settings.slot_afternoon_start,
             slot_evening_start=settings.slot_evening_start,
             slot_night_start=settings.slot_night_start,
+            preview_free_sec=settings.preview_free_sec,
+            max_previews_per_turn=settings.max_previews_per_turn,
+            stars_per_carrot=settings.stars_per_carrot,
+            daily_listening_cap=settings.daily_listening_cap,
         )
+
+    async def _synthesize_best_effort(text: str) -> str:
+        try:
+            tts_id, _ = await tts.synthesize(text)
+            return f"/api/tts/{tts_id}.mp3"
+        except Exception as exc:
+            logger.warning("TTS unavailable for '%s': %s", text[:40], exc)
+            return ""
+
+    def _blocked_reply_text(wallet: WalletSnapshot) -> str:
+        if wallet.listening_blocked_reason == "daily_cap":
+            return (
+                f"Hôm nay bé nghe đủ {wallet.daily_listening_cap} lượt rồi! "
+                "Bé nghỉ ngơi rồi ngày mai nghe tiếp nha!"
+            )
+        return "Hết cà rốt rồi! Bé làm nhiệm vụ để có thêm cà rốt nhé!"
 
     @app.post(
         "/api/voice/turn",
         response_model=VoiceTurnResponse,
         dependencies=[Depends(verify_device_token)],
     )
-    async def voice_turn(request: Request) -> VoiceTurnResponse:
+    async def voice_turn(
+        request: Request,
+        free_preview: bool = Query(default=False),
+    ) -> VoiceTurnResponse:
         started = time.perf_counter()
         content_type = (request.headers.get("content-type") or "").lower()
 
@@ -291,6 +332,42 @@ def create_app(
             raise HTTPException(status_code=502, detail="AI service temporarily unavailable")
 
         decision = skill.parse_and_validate(raw_ai_output, context)
+
+        # Enforce carrot wallet & daily listening cap on story-starting voice requests
+        wallet = missions.get_wallet()
+        if (
+            decision.safe
+            and decision.action in ("play_story", "next")
+            and not free_preview
+            and not wallet.can_listen
+        ):
+            blocked_reply = _blocked_reply_text(wallet)
+            tts_url = await _synthesize_best_effort(blocked_reply)
+            latency_ms = int((time.perf_counter() - started) * 1000)
+            storage.add_history(
+                transcript=decision.transcript,
+                action=decision.action,
+                safe=True,
+                reply_text=blocked_reply,
+                story_id=None,
+                story_title=None,
+                skill_id=skill.id,
+                latency_ms=latency_ms,
+            )
+            return VoiceTurnResponse(
+                ok=True,
+                safe=True,
+                mood="encourage",
+                transcript=decision.transcript,
+                action=decision.action,
+                reply_text=blocked_reply,
+                tts_url=tts_url,
+                story=None,
+                latency_ms=latency_ms,
+                wallet=wallet,
+                blocked_reason=wallet.listening_blocked_reason,
+            )
+
         deps = SkillDependencies(
             storage=storage,
             youtube=yt,
@@ -301,6 +378,7 @@ def create_app(
 
         latency_ms = int((time.perf_counter() - started) * 1000)
         result.latency_ms = latency_ms
+        result.wallet = wallet
 
         storage.add_history(
             transcript=result.transcript,
@@ -325,7 +403,21 @@ def create_app(
     ) -> NextStoryResponse:
         started = time.perf_counter()
         excl = (payload.exclude_id if payload and payload.exclude_id else exclude_id or "").strip()
+        free_preview = bool(payload.free_preview) if payload else False
         settings = storage.get_settings()
+
+        wallet = missions.get_wallet()
+        if not free_preview and not wallet.can_listen:
+            blocked_reply = _blocked_reply_text(wallet)
+            tts_url = await _synthesize_best_effort(blocked_reply)
+            return NextStoryResponse(
+                ok=False,
+                reply_text=blocked_reply,
+                tts_url=tts_url,
+                story=None,
+                wallet=wallet,
+                blocked_reason=wallet.listening_blocked_reason,
+            )
 
         # Standardized reply maximizes 0 ms TTS cache hits on /api/story/next
         reply_text = STANDARD_ACTION_REPLIES["next"]
@@ -425,6 +517,85 @@ def create_app(
             reply_text=reply_text,
             tts_url=tts_url,
             story=chosen_story,
+            wallet=wallet,
+        )
+
+    # ---- Device Mission, Wallet & Listening Rules Endpoints ----
+
+    @app.get(
+        "/api/device/missions/sync",
+        response_model=DeviceMissionSyncResponse,
+        dependencies=[Depends(verify_device_token)],
+    )
+    async def device_missions_sync() -> DeviceMissionSyncResponse:
+        return missions.get_device_sync()
+
+    @app.post(
+        "/api/device/tasks/start",
+        response_model=TaskRun,
+        dependencies=[Depends(verify_device_token)],
+    )
+    async def device_task_start(req: TaskStartRequest) -> TaskRun:
+        return missions.start_task(
+            req.task_id,
+            started_by="device",
+            duration_min_override=req.duration_min_override,
+        )
+
+    @app.post(
+        "/api/device/tasks/{run_id}/finish",
+        response_model=TaskRun,
+        dependencies=[Depends(verify_device_token)],
+    )
+    async def device_task_finish(run_id: int) -> TaskRun:
+        return missions.finish_task(run_id)
+
+    @app.post(
+        "/api/device/tasks/{run_id}/approve",
+        dependencies=[Depends(verify_device_token)],
+    )
+    async def device_task_approve(run_id: int, req: TaskApproveRequest) -> dict[str, Any]:
+        run, wallet = missions.approve_task(
+            run_id,
+            outcome=req.outcome,
+            approved_by="device",
+            note=req.note,
+        )
+        return {"ok": True, "run": run.model_dump(), "wallet": wallet.model_dump()}
+
+    @app.post(
+        "/api/device/wallet/adjust",
+        response_model=WalletSnapshot,
+        dependencies=[Depends(verify_device_token)],
+    )
+    async def device_wallet_adjust(req: WalletAdjustRequest) -> WalletSnapshot:
+        return missions.adjust_wallet(
+            delta=req.delta,
+            actor="parent_device",
+            note=req.note,
+        )
+
+    @app.post(
+        "/api/device/listening/commit",
+        response_model=ListeningCommitResponse,
+        dependencies=[Depends(verify_device_token)],
+    )
+    async def device_listening_commit(req: ListeningCommitRequest) -> ListeningCommitResponse:
+        return missions.commit_listening_turn(
+            story_id=req.story_id,
+            story_title=req.story_title,
+            reason=req.reason,
+        )
+
+    @app.post(
+        "/api/device/listening/complete",
+        response_model=ListeningCompleteResponse,
+        dependencies=[Depends(verify_device_token)],
+    )
+    async def device_listening_complete(req: ListeningCompleteRequest) -> ListeningCompleteResponse:
+        return missions.complete_story_listening(
+            story_id=req.story_id,
+            story_title=req.story_title,
         )
 
     # ---- Audio & TTS Streaming (Progressive .part + HTTP 206 Range) ----
@@ -515,6 +686,62 @@ def create_app(
     @app.get("/api/parent/history", response_model=list[HistoryEntry])
     async def parent_list_history(limit: int = Query(default=50, ge=1, le=200)) -> list[HistoryEntry]:
         return storage.list_history(limit=limit)
+
+    # ---- Parent Mission, Wallet & Chore Management APIs ----
+
+    @app.get("/api/parent/missions/overview", response_model=ParentMissionOverviewResponse)
+    async def parent_missions_overview(
+        days: int = Query(default=7, ge=1, le=30),
+    ) -> ParentMissionOverviewResponse:
+        return missions.get_parent_overview(days=days)
+
+    @app.get("/api/parent/missions/history", response_model=list[DailySummaryItem])
+    async def parent_missions_history(
+        days: int = Query(default=7, ge=1, le=30),
+    ) -> list[DailySummaryItem]:
+        return missions.get_daily_summaries(days=days)
+
+    @app.get("/api/parent/tasks", response_model=list[TaskDefinition])
+    async def parent_list_tasks() -> list[TaskDefinition]:
+        return missions.list_tasks()
+
+    @app.post("/api/parent/tasks/start", response_model=TaskRun)
+    async def parent_start_task(req: TaskStartRequest) -> TaskRun:
+        return missions.start_task(
+            req.task_id,
+            started_by="web",
+            duration_min_override=req.duration_min_override,
+        )
+
+    @app.post("/api/parent/tasks/{task_id}", response_model=TaskDefinition)
+    async def parent_update_task(task_id: str, patch: TaskDefinitionUpdate) -> TaskDefinition:
+        return missions.update_task(task_id, patch)
+
+    @app.post("/api/parent/tasks/{run_id}/finish", response_model=TaskRun)
+    async def parent_finish_task(run_id: int) -> TaskRun:
+        return missions.finish_task(run_id)
+
+    @app.post("/api/parent/tasks/{run_id}/approve")
+    async def parent_approve_task(run_id: int, req: TaskApproveRequest) -> dict[str, Any]:
+        run, wallet = missions.approve_task(
+            run_id,
+            outcome=req.outcome,
+            approved_by="web",
+            note=req.note,
+        )
+        return {"ok": True, "run": run.model_dump(), "wallet": wallet.model_dump()}
+
+    @app.post("/api/parent/wallet/adjust", response_model=WalletSnapshot)
+    async def parent_adjust_wallet(req: WalletAdjustRequest) -> WalletSnapshot:
+        return missions.adjust_wallet(
+            delta=req.delta,
+            actor="parent_web",
+            note=req.note,
+        )
+
+    @app.post("/api/parent/onboarding/reset", response_model=WalletSnapshot)
+    async def parent_reset_onboarding(refill: bool = Query(default=False)) -> WalletSnapshot:
+        return missions.reset_onboarding(refill_start_carrots=refill)
 
     @app.get("/api/parent/stories", response_model=list[CachedStoryItem])
     async def parent_list_stories() -> list[CachedStoryItem]:
