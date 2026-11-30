@@ -26,7 +26,19 @@ typedef struct {
     int sleep_minutes;
     int volume_delta;
     char blocked_reason[16];
+    char turn_id[16];
 } voice_turn_result_t;
+
+/* Device-side capture stats sent as X-SP-* headers so backend logs one correlated timing line. */
+typedef struct {
+    uint32_t capture_ms;
+    uint32_t speech_ms;
+    const char *stop_reason;
+    float floor_rms;
+    float thr;
+    float max_rms;
+    uint32_t raw_bytes;
+} voice_capture_meta_t;
 
 typedef struct {
     bool available;
@@ -54,6 +66,8 @@ bool net_client_fetch_config(void);
 /* POST /api/voice/turn with raw audio/wav (42s timeout for cold YouTube fetch). */
 bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, bool free_preview,
                                 voice_turn_result_t *out);
+bool net_client_post_voice_turn_ex(const uint8_t *wav_buf, size_t wav_len, bool free_preview,
+                                   const voice_capture_meta_t *meta, voice_turn_result_t *out);
 
 /* Request next different fairy tale via POST /api/story/next (never repeats exclude_id). */
 bool net_client_post_next_story(const char *exclude_id, bool free_preview, voice_turn_result_t *out);

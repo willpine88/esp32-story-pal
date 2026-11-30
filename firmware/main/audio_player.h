@@ -3,6 +3,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stdint.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -26,6 +27,9 @@ void audio_player_resume(void);
 void audio_player_toggle_pause(void);
 void audio_player_adjust_volume(int delta);
 bool audio_player_is_active(void);
+
+/* esp_timer timestamp (us) of the first PCM sample written since the last play_sequence, 0 if none. */
+int64_t audio_player_first_audio_us(void);
 
 #ifdef __cplusplus
 }

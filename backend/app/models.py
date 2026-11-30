@@ -28,6 +28,7 @@ AllowedAction = Literal[
     "volume_down",
     "sleep_timer",
     "reject",
+    "retry",
 ]
 
 TaskIcon = Literal["eat", "brush", "tidy", "bedtime", "star"]
@@ -76,6 +77,22 @@ class VoiceTurnResponse(BaseModel):
     latency_ms: Optional[int] = None
     wallet: Optional[WalletSnapshot] = None
     blocked_reason: ListeningBlockedReason = ""
+    turn_id: Optional[str] = None
+    timings: Optional[dict[str, int]] = None
+
+
+class TurnMetricsRequest(BaseModel):
+    """Device-side stage timings for one voice turn, reported after first audio out."""
+
+    turn_id: str = Field(default="", max_length=32)
+    fw: str = Field(default="", max_length=24)
+    capture_ms: int = Field(default=0, ge=0, le=600000)
+    speech_ms: int = Field(default=0, ge=0, le=600000)
+    stop_reason: str = Field(default="", max_length=16)
+    wav_bytes: int = Field(default=0, ge=0, le=50_000_000)
+    post_ms: int = Field(default=0, ge=0, le=600000)
+    resp_to_audio_ms: int = Field(default=-1, ge=-1, le=600000)
+    stop_to_audio_ms: int = Field(default=-1, ge=-1, le=600000)
 
 
 class ParentSettings(BaseModel):

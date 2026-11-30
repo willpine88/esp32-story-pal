@@ -451,6 +451,12 @@ bool net_client_fetch_config(void)
 bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, bool free_preview,
                                 voice_turn_result_t *out)
 {
+    return net_client_post_voice_turn_ex(wav_buf, wav_len, free_preview, nullptr, out);
+}
+
+bool net_client_post_voice_turn_ex(const uint8_t *wav_buf, size_t wav_len, bool free_preview,
+                                   const voice_capture_meta_t *meta, voice_turn_result_t *out)
+{
     if (!wav_buf || wav_len < 44 || !out || !s_wifi_up) return false;
     memset(out, 0, sizeof(*out));
 
@@ -483,6 +489,19 @@ bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, bool fre
     if (CONFIG_STORY_PAL_DEVICE_TOKEN[0]) {
         esp_http_client_set_header(client, "X-Device-Token", CONFIG_STORY_PAL_DEVICE_TOKEN);
     }
+    esp_http_client_set_header(client, "X-SP-Fw", STORY_PAL_APP_VERSION);
+    char hv[48];
+    if (meta) {
+        snprintf(hv, sizeof(hv), "%lu", (unsigned long)meta->capture_ms);
+        esp_http_client_set_header(client, "X-SP-Cap-Ms", hv);
+        snprintf(hv, sizeof(hv), "%lu", (unsigned long)meta->speech_ms);
+        esp_http_client_set_header(client, "X-SP-Speech-Ms", hv);
+        esp_http_client_set_header(client, "X-SP-Stop", meta->stop_reason ? meta->stop_reason : "-");
+        snprintf(hv, sizeof(hv), "%.0f/%.0f/%.0f", meta->floor_rms, meta->thr, meta->max_rms);
+        esp_http_client_set_header(client, "X-SP-Vad", hv);
+        snprintf(hv, sizeof(hv), "%lu", (unsigned long)meta->raw_bytes);
+        esp_http_client_set_header(client, "X-SP-Raw-Bytes", hv);
+    }
     esp_http_client_set_post_field(client, (const char *)wav_buf, (int)wav_len);
 
     ESP_LOGI(TAG, "POST %s (%u bytes WAV)", url, (unsigned)wav_len);
@@ -514,6 +533,8 @@ bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, bool fre
     const cJSON *jvol = cJSON_GetObjectItemCaseSensitive(root, "volume_delta");
     const cJSON *jstory = cJSON_GetObjectItemCaseSensitive(root, "story");
     const cJSON *jblk = cJSON_GetObjectItemCaseSensitive(root, "blocked_reason");
+    const cJSON *jtid = cJSON_GetObjectItemCaseSensitive(root, "turn_id");
+    if (cJSON_IsString(jtid)) utf8_copy(out->turn_id, sizeof(out->turn_id), jtid->valuestring);
 
     if (cJSON_IsString(jmood)) utf8_copy(out->mood, sizeof(out->mood), jmood->valuestring);
     if (cJSON_IsString(jtr)) utf8_copy(out->transcript, sizeof(out->transcript), jtr->valuestring);

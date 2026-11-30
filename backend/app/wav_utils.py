@@ -176,3 +176,77 @@ def trim_wav_silence(
         return wav_bytes
 
     return _build_pcm16_wav(wav_bytes[byte_start:byte_end], channels, sample_rate)
+
+
+class WavSpeechStats:
+    """Cheap speech-energy summary of a PCM16 WAV used to skip the LLM on silence-only clips."""
+
+    __slots__ = ("duration_ms", "sample_rate", "max_rms", "noise_floor", "voiced_ms", "valid")
+
+    def __init__(self) -> None:
+        self.duration_ms = 0
+        self.sample_rate = 0
+        self.max_rms = 0.0
+        self.noise_floor = 0.0
+        self.voiced_ms = 0
+        self.valid = False
+
+    @property
+    def has_speech(self) -> bool:
+        """True unless the clip is clearly silence / a single click.
+
+        Conservative on purpose: unknown formats and anything with >= 160 ms of energy
+        clearly above the clip's own noise floor go to the LLM.
+        """
+        if not self.valid:
+            return True
+        if self.max_rms < 120.0:
+            return False
+        return self.voiced_ms >= 160
+
+
+def analyze_wav_speech(wav_bytes: bytes, *, frame_ms: int = 20) -> WavSpeechStats:
+    """Measure duration, peak frame RMS, noise floor and voiced duration of a PCM16 WAV."""
+    stats = WavSpeechStats()
+    parsed = _parse_pcm16_wav(wav_bytes)
+    if parsed is None:
+        return stats
+    channels, sample_rate, _, data_offset, data_size = parsed
+    frame_bytes = channels * 2
+    aligned_size = (data_size // frame_bytes) * frame_bytes
+    if aligned_size <= 0:
+        return stats
+
+    samples = array.array("h")
+    samples.frombytes(wav_bytes[data_offset : data_offset + aligned_size])
+    if sys.byteorder != "little":
+        samples.byteswap()
+
+    step_samples = max(1, (sample_rate * frame_ms) // 1000) * channels
+    frame_rms: list[float] = []
+    for start in range(0, len(samples), step_samples):
+        chunk = samples[start : start + step_samples]
+        count = len(chunk)
+        if count == 0:
+            break
+        mean = sum(chunk) / count
+        acc = 0.0
+        for s in chunk:
+            diff = s - mean
+            acc += diff * diff
+        frame_rms.append(math.sqrt(acc / count))
+
+    stats.valid = True
+    stats.sample_rate = sample_rate
+    stats.duration_ms = (len(samples) // channels) * 1000 // sample_rate
+    if not frame_rms:
+        return stats
+    stats.max_rms = max(frame_rms)
+    sorted_rms = sorted(frame_rms)
+    stats.noise_floor = sorted_rms[max(0, min(len(sorted_rms) - 1, int(len(sorted_rms) * 0.15)))]
+    # Never demand more than 30% of the loudest frame, so a clip that is speech end-to-end
+    # (high p15 floor) still counts as voiced while a lone tap/click stays < 160 ms.
+    threshold = min(max(stats.noise_floor * 2.5 + 40.0, 150.0), stats.max_rms * 0.3)
+    voiced = sum(1 for r in frame_rms if r >= threshold)
+    stats.voiced_ms = voiced * frame_ms
+    return stats

@@ -25,6 +25,7 @@ STANDARD_ACTION_REPLIES: dict[str, str] = {
     "suggest": "Bé muốn Thỏ kể chuyện Tấm Cám, Sơn Tinh Thủy Tinh hay Cô Bé Quàng Khăn Đỏ nè?",
     "not_found": "Thỏ chưa tìm thấy truyện an toàn đó, bé nghe Tấm Cám hoặc Cây Tre Trăm Đốt nha?",
     "no_carrots": "Hết cà rốt rồi! Bé làm nhiệm vụ để có thêm cà rốt nhé!",
+    "retry": "Thỏ chưa nghe rõ, bé nói lại to hơn nha!",
 }
 
 COMMON_SLEEP_MINUTES: tuple[int, ...] = (5, 10, 15, 20, 30, 45, 60)
@@ -130,7 +131,8 @@ class TTSService:
 
             try:
                 last_tts_err: Exception | None = None
-                for attempt in range(3):
+                attempts = 4
+                for attempt in range(attempts):
                     try:
                         communicate = edge_tts.Communicate(text=clean_text, voice=self.voice)
                         await communicate.save(str(raw_path))
@@ -139,8 +141,8 @@ class TTSService:
                             break
                     except Exception as exc:
                         last_tts_err = exc
-                        if attempt < 2:
-                            await asyncio.sleep(0.4 * (attempt + 1))
+                        if attempt < attempts - 1:
+                            await asyncio.sleep(0.2)
                 if last_tts_err is not None:
                     raise last_tts_err
 

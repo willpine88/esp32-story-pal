@@ -27,8 +27,10 @@ class AppConfig:
     tts_voice: str = "vi-VN-HoaiMyNeural"
     max_voice_bytes: int = 10 * 1024 * 1024
     max_ota_bytes: int = 16 * 1024 * 1024
-    app_version: str = "1.1.3"
+    app_version: str = "1.2.0"
     tz_offset_hours: int = 7
+    voice_debug_keep: int = 20
+    silence_gate: bool = True
 
     @property
     def db_path(self) -> Path:
@@ -51,6 +53,10 @@ class AppConfig:
         return self.data_dir / "cache" / "tmp"
 
     @property
+    def voice_debug_dir(self) -> Path:
+        return self.data_dir / "cache" / "voice_debug"
+
+    @property
     def ota_dir(self) -> Path:
         return self.data_dir / "ota"
 
@@ -62,6 +68,7 @@ class AppConfig:
             self.tts_cache_dir,
             self.tmp_dir,
             self.ota_dir,
+            self.voice_debug_dir,
         ):
             path.mkdir(parents=True, exist_ok=True)
 
@@ -84,4 +91,6 @@ class AppConfig:
             max_voice_bytes=int(os.getenv("MAX_VOICE_BYTES", str(10 * 1024 * 1024))),
             max_ota_bytes=int(os.getenv("MAX_OTA_BYTES", str(16 * 1024 * 1024))),
             tz_offset_hours=int(os.getenv("TZ_OFFSET_HOURS", "7")),
+            voice_debug_keep=int(os.getenv("VOICE_DEBUG_KEEP", "20")),
+            silence_gate=os.getenv("SILENCE_GATE", "1").strip().lower() not in ("0", "false", "no"),
         )

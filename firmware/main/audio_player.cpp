@@ -113,6 +113,8 @@ std::atomic<bool> s_active{false};
 std::atomic<bool> s_job_pending{false};
 std::atomic<bool> s_fetch_running{false};
 std::atomic<bool> s_track_is_story{false};
+/* esp_timer us of the first PCM written for the current play_sequence (0 = none yet). */
+std::atomic<int64_t> s_first_audio_us{0};
 
 /* Parse total size from Content-Range: bytes start-end/total */
 size_t parse_content_range_total(const char *hdr)
@@ -414,6 +416,7 @@ bool stream_one_mp3(const char *path_or_url, bool update_progress,
                 app_state_set_speak_level((uint8_t)(env_lvl + 0.5f));
 
                 audio_hw_write_pcm(pcm_mono, (size_t)frames, 1000);
+                if (s_first_audio_us.load() == 0) s_first_audio_us.store(esp_timer_get_time());
 
                 if (update_progress) {
                     int64_t chunk_ms = (int64_t)((frames * 1000ULL) / (sr > 0 ? sr : 24000));
@@ -587,6 +590,7 @@ void audio_player_play_sequence(const char *tts_url,
 {
     audio_player_stop_sync();
     app_state_touch_activity();
+    s_first_audio_us.store(0);
 
     xSemaphoreTake(s_job_lock, portMAX_DELAY);
     memset(&s_job, 0, sizeof(s_job));
@@ -651,6 +655,11 @@ void audio_player_adjust_volume(int delta)
     char msg[48];
     snprintf(msg, sizeof(msg), "Âm lượng: %d%%", updated);
     app_state_set_notice(msg, 2000);
+}
+
+int64_t audio_player_first_audio_us(void)
+{
+    return s_first_audio_us.load();
 }
 
 bool audio_player_is_active(void)

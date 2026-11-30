@@ -3,11 +3,13 @@
 from __future__ import annotations
 
 import asyncio
+import json
 import logging
 import os
 import random
 import secrets
 import time
+import uuid
 from collections import defaultdict, deque
 from contextlib import asynccontextmanager
 from pathlib import Path
@@ -45,6 +47,7 @@ from .models import (
     TaskDefinitionUpdate,
     TaskRun,
     TaskStartRequest,
+    TurnMetricsRequest,
     VoiceTurnResponse,
     WalletAdjustRequest,
     WalletSnapshot,
@@ -65,6 +68,7 @@ from .streaming import (
     resolve_safe_media_path,
     resolve_safe_media_paths,
 )
+from .wav_utils import analyze_wav_speech
 from .tts import STANDARD_ACTION_REPLIES, TTSService, build_prewarm_phrases
 from .youtube import (
     YouTubeSafeResolver,
@@ -372,6 +376,28 @@ def create_app(
             )
         return "Hết cà rốt rồi! Bé làm nhiệm vụ để có thêm cà rốt nhé!"
 
+    turn_log = logging.getLogger("app.turn")
+
+    def _save_voice_debug(turn_id: str, wav_bytes: bytes, meta: dict[str, Any]) -> None:
+        """Keep the last N uploaded WAVs (+ timing/LLM meta) for replay & recognition debugging."""
+        keep = cfg.voice_debug_keep
+        if keep <= 0:
+            return
+        try:
+            d = cfg.voice_debug_dir
+            d.mkdir(parents=True, exist_ok=True)
+            stamp = time.strftime("%Y%m%d-%H%M%S")
+            (d / f"{stamp}_{turn_id}.wav").write_bytes(wav_bytes)
+            (d / f"{stamp}_{turn_id}.json").write_text(
+                json.dumps(meta, ensure_ascii=False, indent=1), encoding="utf-8"
+            )
+            wavs = sorted(d.glob("*.wav"))
+            for old in wavs[: max(0, len(wavs) - keep)]:
+                old.unlink(missing_ok=True)
+                old.with_suffix(".json").unlink(missing_ok=True)
+        except OSError as exc:
+            logger.debug("voice debug save failed: %s", exc)
+
     @app.post(
         "/api/voice/turn",
         response_model=VoiceTurnResponse,
@@ -379,9 +405,20 @@ def create_app(
     )
     async def voice_turn(
         request: Request,
+        response: Response,
         free_preview: bool = Query(default=False),
+        dry_run: bool = Query(default=False),
     ) -> VoiceTurnResponse:
+        """One voice turn. ``dry_run=1`` (replay/bench) skips history, debug capture & wallet gating."""
         started = time.perf_counter()
+        turn_id = uuid.uuid4().hex[:10]
+        timings: dict[str, int] = {}
+
+        def _mark(stage: str, since: float) -> float:
+            now = time.perf_counter()
+            timings[stage] = int((now - since) * 1000)
+            return now
+
         content_type = (request.headers.get("content-type") or "").lower()
 
         wav_bytes = b""
@@ -399,6 +436,7 @@ def create_app(
         else:
             body = await request.body()
             wav_bytes = body
+        t = _mark("upload", started)
 
         if not wav_bytes:
             raise HTTPException(status_code=400, detail="Empty audio payload")
@@ -407,22 +445,95 @@ def create_app(
         if not _is_valid_wav(wav_bytes):
             raise HTTPException(status_code=400, detail="Invalid WAV audio header")
 
+        stats = analyze_wav_speech(wav_bytes)
+        t = _mark("analyze", t)
+        hdr = request.headers
+        dev_info = {
+            "fw": hdr.get("x-sp-fw", ""),
+            "cap": hdr.get("x-sp-cap-ms", ""),
+            "speech": hdr.get("x-sp-speech-ms", ""),
+            "stop": hdr.get("x-sp-stop", ""),
+            "vad": hdr.get("x-sp-vad", ""),
+            "raw_bytes": hdr.get("x-sp-raw-bytes", ""),
+        }
+
         settings = storage.get_settings()
         skill = registry.get(settings.active_skill)
         context = {"blocked_keywords": settings.blocked_keywords}
         system_prompt = skill.build_system_prompt(context)
 
-        try:
-            raw_ai_output, model_used = await ai.infer_audio_turn(
-                wav_bytes=wav_bytes,
-                system_prompt=system_prompt,
-            )
-            logger.info("Voice turn inferred via model=%s skill=%s", model_used, skill.id)
-        except AIClientError as exc:
-            logger.error("Voice turn AI failure: %s", exc)
-            raise HTTPException(status_code=502, detail="AI service temporarily unavailable")
+        raw_ai_output = ""
+        model_used = "-"
+        if cfg.silence_gate and not stats.has_speech:
+            # Silence / tap-only clip: answer instantly instead of spending ~3 s on the LLM.
+            raw_ai_output = '{"safe":true,"transcript":"","action":"retry"}'
+            model_used = "silence_gate"
+            timings["llm"] = 0
+        else:
+            try:
+                raw_ai_output, model_used = await ai.infer_audio_turn(
+                    wav_bytes=wav_bytes,
+                    system_prompt=system_prompt,
+                )
+            except AIClientError as exc:
+                logger.error("Voice turn AI failure: %s", exc)
+                turn_log.info(
+                    "turn id=%s FAILED llm_error upload=%d bytes=%d audio_ms=%d",
+                    turn_id, timings.get("upload", 0), len(wav_bytes), stats.duration_ms,
+                )
+                raise HTTPException(status_code=502, detail="AI service temporarily unavailable")
+            t = _mark("llm", t)
 
         decision = skill.parse_and_validate(raw_ai_output, context)
+        t = time.perf_counter()
+
+        def _finish(result: VoiceTurnResponse, *, extra: str = "") -> VoiceTurnResponse:
+            total_ms = int((time.perf_counter() - started) * 1000)
+            timings["total"] = total_ms
+            result.latency_ms = total_ms
+            result.turn_id = turn_id
+            result.timings = dict(timings)
+            response.headers["X-Turn-Id"] = turn_id
+            turn_log.info(
+                "turn id=%s total=%d upload=%d llm=%d story=%d tts=%d action=%s model=%s "
+                "bytes=%d audio_ms=%d voiced_ms=%d max_rms=%.0f dev_fw=%s dev_cap=%s "
+                "dev_speech=%s dev_stop=%s dev_vad=%s dev_raw=%s dry=%d%s transcript=%r",
+                turn_id, total_ms, timings.get("upload", 0), timings.get("llm", 0),
+                timings.get("story", 0), timings.get("tts", 0), result.action, model_used,
+                len(wav_bytes), stats.duration_ms, stats.voiced_ms, stats.max_rms,
+                dev_info["fw"] or "-", dev_info["cap"] or "-", dev_info["speech"] or "-",
+                dev_info["stop"] or "-", dev_info["vad"] or "-", dev_info["raw_bytes"] or "-",
+                1 if dry_run else 0, extra, (result.transcript or "")[:80],
+            )
+            if not dry_run:
+                storage.add_history(
+                    transcript=result.transcript,
+                    action=result.action,
+                    safe=result.safe,
+                    reply_text=result.reply_text,
+                    story_id=result.story.id if result.story else None,
+                    story_title=result.story.title if result.story else None,
+                    skill_id=skill.id,
+                    latency_ms=total_ms,
+                )
+                _save_voice_debug(
+                    turn_id,
+                    wav_bytes,
+                    {
+                        "turn_id": turn_id,
+                        "timings": timings,
+                        "model": model_used,
+                        "raw_ai_output": raw_ai_output[:1000],
+                        "action": result.action,
+                        "transcript": result.transcript,
+                        "audio_ms": stats.duration_ms,
+                        "voiced_ms": stats.voiced_ms,
+                        "max_rms": round(stats.max_rms, 1),
+                        "noise_floor": round(stats.noise_floor, 1),
+                        "device": dev_info,
+                    },
+                )
+            return result
 
         # Enforce carrot wallet & daily listening cap on story-starting voice requests
         wallet = missions.get_wallet()
@@ -430,33 +541,26 @@ def create_app(
             decision.safe
             and decision.action in ("play_story", "next")
             and not free_preview
+            and not dry_run
             and not wallet.can_listen
         ):
             blocked_reply = _blocked_reply_text(wallet)
             tts_url = await _synthesize_best_effort(blocked_reply)
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            storage.add_history(
-                transcript=decision.transcript,
-                action=decision.action,
-                safe=True,
-                reply_text=blocked_reply,
-                story_id=None,
-                story_title=None,
-                skill_id=skill.id,
-                latency_ms=latency_ms,
-            )
-            return VoiceTurnResponse(
-                ok=True,
-                safe=True,
-                mood="encourage",
-                transcript=decision.transcript,
-                action=decision.action,
-                reply_text=blocked_reply,
-                tts_url=tts_url,
-                story=None,
-                latency_ms=latency_ms,
-                wallet=wallet,
-                blocked_reason=wallet.listening_blocked_reason,
+            _mark("tts", t)
+            return _finish(
+                VoiceTurnResponse(
+                    ok=True,
+                    safe=True,
+                    mood="encourage",
+                    transcript=decision.transcript,
+                    action=decision.action,
+                    reply_text=blocked_reply,
+                    tts_url=tts_url,
+                    story=None,
+                    wallet=wallet,
+                    blocked_reason=wallet.listening_blocked_reason,
+                ),
+                extra=" blocked=1",
             )
 
         deps = SkillDependencies(
@@ -466,22 +570,28 @@ def create_app(
             settings=settings,
         )
         result = await skill.execute(decision, deps)
-
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        result.latency_ms = latency_ms
+        # The skill reports its own story/tts split when it has one; otherwise attribute to tts.
+        if result.timings:
+            timings.update(result.timings)
+        else:
+            _mark("tts", t)
         result.wallet = wallet
+        return _finish(result)
 
-        storage.add_history(
-            transcript=result.transcript,
-            action=result.action,
-            safe=result.safe,
-            reply_text=result.reply_text,
-            story_id=result.story.id if result.story else None,
-            story_title=result.story.title if result.story else None,
-            skill_id=skill.id,
-            latency_ms=latency_ms,
+    @app.post(
+        "/api/device/turn_metrics",
+        dependencies=[Depends(verify_device_token)],
+    )
+    async def device_turn_metrics(body: TurnMetricsRequest) -> dict[str, bool]:
+        """Device-side half of the per-turn timing line (VAD stop -> first audio out)."""
+        turn_log.info(
+            "turn_device id=%s fw=%s capture=%d speech=%d stop=%s wav=%d post=%d "
+            "resp_to_audio=%d stop_to_audio=%d",
+            body.turn_id or "-", body.fw or "-", body.capture_ms, body.speech_ms,
+            body.stop_reason or "-", body.wav_bytes, body.post_ms,
+            body.resp_to_audio_ms, body.stop_to_audio_ms,
         )
-        return result
+        return {"ok": True}
 
     @app.post(
         "/api/story/next",

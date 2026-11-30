@@ -5,6 +5,8 @@ from __future__ import annotations
 import asyncio
 import json
 import re
+import logging
+import time
 from typing import Any, Optional
 
 from ..models import AllowedAction, StoryInfo, VoiceTurnResponse
@@ -16,6 +18,8 @@ from ..tts import (
 from ..youtube import DEFAULT_BLOCKED_EXACT_WORDS, DEFAULT_BLOCKED_PHRASES, fold_vietnamese
 from .base import Skill, SkillDecision, SkillDependencies
 
+logger = logging.getLogger(__name__)
+
 ALLOWED_ACTIONS: set[str] = {
     "play_story",
     "suggest",
@@ -26,11 +30,38 @@ ALLOWED_ACTIONS: set[str] = {
     "volume_down",
     "sleep_timer",
     "reject",
+    "retry",
 }
 
 DEFAULT_REJECT_REPLY = STANDARD_ACTION_REPLIES["reject"]
 DEFAULT_SUGGEST_REPLY = STANDARD_ACTION_REPLIES["suggest"]
 DEFAULT_NOT_FOUND_REPLY = STANDARD_ACTION_REPLIES["not_found"]
+DEFAULT_RETRY_REPLY = STANDARD_ACTION_REPLIES["retry"]
+
+# Transcripts that mean "the model heard nothing usable" (silence, noise, or it echoed our
+# own instruction). These must ask the child to repeat, never play the out-of-scope reject.
+_UNCLEAR_TRANSCRIPT_MARKERS: tuple[str, ...] = (
+    "khong ro",
+    "am thanh",
+    "tieng on",
+    "nghe giong tieng viet",
+    "tra ve 1 json",
+    "im lang",
+    "khong nghe",
+    "khong co tieng",
+)
+
+
+def is_unclear_transcript(transcript: str) -> bool:
+    text = (transcript or "").strip()
+    if not text:
+        return True
+    if text.startswith("[") and text.endswith("]"):
+        return True
+    folded = fold_vietnamese(text)
+    if not folded.strip():
+        return True
+    return any(marker in folded for marker in _UNCLEAR_TRANSCRIPT_MARKERS)
 
 # Out-of-scope / non-fairy-tale guardrail phrases (defense-in-depth beyond LLM prompt)
 OUT_OF_SCOPE_PHRASES: tuple[str, ...] = (
@@ -82,6 +113,7 @@ ACTION_TO_MOOD: dict[str, str] = {
     "volume_down": "calm",
     "sleep_timer": "sleepy",
     "reject": "gentle",
+    "retry": "curious",
 }
 
 # Compact system prompt preserving 100% of fairy-tale guardrails and child-speech mapping.
@@ -90,10 +122,13 @@ PHẠM VI KHÓA CỨNG:
 - CHỈ kể chuyện cổ tích, dân gian, ngụ ngôn, thiếu nhi lành mạnh và điều khiển phát (pause/resume/next/volume_up/volume_down/sleep_timer).
 - Bé có thể nói ngọng/thiếu chữ -> sửa về tên cổ tích chuẩn ("tắm cám"->"Tấm Cám", "khăn đỏ"->"Cô Bé Quàng Khăn Đỏ", "thạch xanh"->"Thạch Sanh", "tre trăm đốt"->"Cây Tre Trăm Đốt", "khế trả vàng"->"Ăn Khế Trả Vàng", "thủy tinh"->"Sơn Tinh Thủy Tinh").
 - MỌI yêu cầu ngoài phạm vi (nhạc remix/sàn, TikTok, game, chuyện ma, kinh dị, máu me, đánh nhau, review phim, thời tiết/mấy độ, giải toán, tin tức, 18+) -> BẮT BUỘC safe=false, action="reject", story_query=null.
+- Điều khiển: "to lên"->volume_up, "nhỏ lại"->volume_down, "dừng"->pause, "kể tiếp"->resume, "truyện khác"->next.
+- Truyện có sói/phù thủy/yêu tinh trong cổ tích (Sói Và Bảy Chú Dê Con, Ba Chú Heo Con...) là HỢP LỆ.
+- Không nghe rõ / chỉ có tiếng ồn / im lặng -> safe=true, action="retry", transcript="".
 - reply_text < 15 từ, xưng "Thỏ" với "bé".
 
 Chỉ trả 1 JSON:
-{"safe":bool,"transcript":"lời bé","action":"play_story|suggest|pause|resume|next|volume_up|volume_down|sleep_timer|reject","story_query":"tên truyện chuẩn hoặc null","sleep_minutes":int|null,"reply_text":"câu đáp ngắn"}
+{"safe":bool,"transcript":"lời bé","action":"play_story|suggest|pause|resume|next|volume_up|volume_down|sleep_timer|reject|retry","story_query":"tên truyện chuẩn hoặc null","sleep_minutes":int|null,"reply_text":"câu đáp ngắn"}
 VD1: {"safe":true,"transcript":"Kể chuyện Tấm Cám đi","action":"play_story","story_query":"Tấm Cám","sleep_minutes":null,"reply_text":"Thỏ mở chuyện Tấm Cám cho bé nghe nha!"}
 VD2: {"safe":false,"transcript":"Mở nhạc remix và hỏi mấy độ","action":"reject","story_query":null,"sleep_minutes":null,"reply_text":"Thỏ chỉ biết kể chuyện cổ tích thôi nè!"}"""
 
@@ -197,13 +232,15 @@ class FairyTaleSkill(Skill):
         try:
             data = _extract_json_object(raw_output)
         except Exception:
+            # Unparseable model output carries no transcript: ask the child to repeat
+            # (safe, plays no story) instead of the confusing out-of-scope reject.
             return SkillDecision(
-                safe=False,
+                safe=True,
                 transcript="",
-                action="reject",
+                action="retry",
                 story_query=None,
                 sleep_minutes=None,
-                reply_text=DEFAULT_REJECT_REPLY,
+                reply_text=DEFAULT_RETRY_REPLY,
             )
 
         raw_safe = data.get("safe")
@@ -232,6 +269,17 @@ class FairyTaleSkill(Skill):
                 sleep_minutes = None
 
         reply_text = _truncate_reply(str(data.get("reply_text") or ""))
+
+        # Unclear audio (empty/echoed transcript or explicit retry) -> ask to repeat, fast path.
+        if action == "retry" or is_unclear_transcript(transcript):
+            return SkillDecision(
+                safe=True,
+                transcript="",
+                action="retry",
+                story_query=None,
+                sleep_minutes=None,
+                reply_text=DEFAULT_RETRY_REPLY,
+            )
 
         # Hard Guardrail: enforce safe=false / reject and scan transcript + story_query
         if (
@@ -287,6 +335,24 @@ class FairyTaleSkill(Skill):
         sleep_minutes: Optional[int] = None
         volume_delta: Optional[int] = None
         tts_id: Optional[str] = None
+        timings: dict[str, int] = {}
+
+        async def _safe_tts(text: str) -> Optional[str]:
+            # A TTS outage must never fail the turn: the device still shows reply_text
+            # and goes straight to the story (or idle) when tts_url is empty.
+            try:
+                tid, _ = await deps.tts.synthesize(text)
+                return tid
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("TTS failed for %r: %s", text[:40], exc)
+                return None
+
+        async def _timed(stage: str, coro: Any) -> Any:
+            t0 = time.perf_counter()
+            try:
+                return await coro
+            finally:
+                timings[stage] = int((time.perf_counter() - t0) * 1000)
 
         # Hard Guardrail: NEVER touch YouTube if unsafe or rejected
         if not safe or action == "reject":
@@ -297,12 +363,15 @@ class FairyTaleSkill(Skill):
             canonical_play_reply = format_play_story_reply(decision.story_query)
             reply_text = canonical_play_reply
             # Run YouTube resolution and TTS synthesis concurrently to hide TTS latency
-            story, (tts_id, _) = await asyncio.gather(
-                deps.youtube.resolve_story(
-                    query=decision.story_query,
-                    settings=deps.settings,
+            story, tts_id = await asyncio.gather(
+                _timed(
+                    "story",
+                    deps.youtube.resolve_story(
+                        query=decision.story_query,
+                        settings=deps.settings,
+                    ),
                 ),
-                deps.tts.synthesize(canonical_play_reply),
+                _timed("tts", _safe_tts(canonical_play_reply)),
             )
             if story is None:
                 action = "suggest"
@@ -317,12 +386,12 @@ class FairyTaleSkill(Skill):
         elif action == "sleep_timer":
             sleep_minutes = decision.sleep_minutes or deps.settings.sleep_timer_minutes or 20
             reply_text = format_sleep_timer_reply(sleep_minutes)
-        elif action in ("pause", "resume", "next"):
+        elif action in ("pause", "resume", "next", "retry"):
             reply_text = STANDARD_ACTION_REPLIES[action]
 
         if tts_id is None:
-            tts_id, _ = await deps.tts.synthesize(reply_text)
-        tts_url = f"/api/tts/{tts_id}.mp3"
+            tts_id = await _timed("tts", _safe_tts(reply_text))
+        tts_url = f"/api/tts/{tts_id}.mp3" if tts_id else ""
         mood = ACTION_TO_MOOD.get(action, "happy" if safe else "gentle")
 
         return VoiceTurnResponse(
@@ -336,4 +405,5 @@ class FairyTaleSkill(Skill):
             story=story,
             sleep_minutes=sleep_minutes,
             volume_delta=volume_delta,
+            timings=timings or None,
         )

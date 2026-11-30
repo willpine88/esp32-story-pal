@@ -26,6 +26,8 @@ void audio_hw_release_mic(void);
 
 /* Play a short, gentle two-note tap-to-talk beep (acquires and releases I2S1 cleanly). */
 void audio_hw_play_beep(int volume_pct);
+/* Short soft descending "got it" blip played the instant recording stops (~110 ms). */
+void audio_hw_play_ack(int volume_pct);
 
 /* Mission sound effects: joyful celebration, gentle encouragement, and task bell chime. */
 void audio_hw_play_chime_celebrate(int volume_pct);

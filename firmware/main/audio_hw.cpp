@@ -175,6 +175,30 @@ void audio_hw_play_beep(int volume_pct)
     heap_caps_free(pcm);
 }
 
+void audio_hw_play_ack(int volume_pct)
+{
+    constexpr uint32_t kRate = 24000;
+    constexpr size_t kSamples = (kRate * 110) / 1000;
+    auto *pcm = (int16_t *)heap_caps_malloc(kSamples * sizeof(int16_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!pcm) return;
+    constexpr float kTwoPi = 6.28318530718f;
+    for (size_t i = 0; i < kSamples; i++) {
+        float t = (float)i / (float)kRate;
+        /* E6 -> G5 soft "bloop": tells the child Tho heard them while the backend works */
+        float f = (t < 0.050f) ? 1318.5f : 784.0f;
+        float lt = (t < 0.050f) ? t : t - 0.050f;
+        float env = fminf(1.0f, lt / 0.006f) * expf(-lt / 0.030f);
+        env *= fminf(1.0f, (0.110f - t) / 0.008f);
+        float out = sinf(kTwoPi * f * lt) * env * 0.30f;
+        pcm[i] = (int16_t)(fmaxf(-1.0f, fminf(1.0f, out)) * 28000.0f);
+    }
+    if (audio_hw_acquire_speaker(kRate, clamp_vol(volume_pct), 600)) {
+        audio_hw_write_pcm(pcm, kSamples, 500);
+        audio_hw_release_speaker(true);
+    }
+    heap_caps_free(pcm);
+}
+
 static void play_note_sequence(const float *freqs, const float *starts, const float *durs, int count,
                                float total_sec, float gain, int volume_pct)
 {

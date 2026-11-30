@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Tap-to-Talk + Auto-VAD (beep settle delay, DC-removed AC RMS, capped noise floor,
- * manual 2nd-tap send, and gentle PCM makeup gain). */
+ * Tap-to-Talk + Auto-VAD (beep settle delay, DC-removed AC RMS, adaptive noise floor,
+ * false-start rejection, speech-evidence send gate, on-device trim, gentle PCM makeup gain,
+ * instant ack chime, auto re-listen on "didn't hear" and per-turn timing telemetry). */
 #include "voice_vad.h"
 
 #include <atomic>
@@ -12,6 +13,7 @@
 #include "audio_player.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
+#include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/task.h"
 #include "mission_mgr.h"
@@ -34,6 +36,15 @@ constexpr uint32_t kNoiseFloorMs = 160;    /* 8 frames ambient noise floor calib
 constexpr uint32_t kWaitSpeechMs = 4500;   /* max wait before child starts speaking */
 constexpr uint32_t kMinManualSendMs = 400; /* 2nd tap always sends if >= 0.4s captured */
 constexpr uint32_t kMinSpeechMs = 300;     /* min detected speech before auto silence stop */
+constexpr int kStartFrames = 3;            /* 60 ms of consecutive energy confirms speech start */
+constexpr uint32_t kLongPhraseMs = 800;    /* after this much speech ... */
+constexpr uint32_t kShortSilenceMs = 700;  /* ... a 700 ms pause ends the turn (vs vad_silence_ms) */
+constexpr uint32_t kFalseStartSilenceMs = 600; /* <300 ms "speech" then 600 ms quiet = noise burst */
+constexpr uint32_t kFalseStartGraceMs = 2500;  /* keep waiting this long after a discarded burst */
+constexpr uint32_t kMaxUtterMs = 7000;     /* hard cap from speech start (commands are short) */
+constexpr uint32_t kMinWeakVoicedMs = 240; /* manual stop sends only with >= 240 ms of voice energy */
+constexpr uint32_t kTrimPadLeadMs = 300;   /* audio kept before speech start when trimming */
+constexpr uint32_t kTrimPadTailMs = 300;   /* audio kept after last speech frame when trimming */
 
 uint8_t *s_wav_buf = nullptr;
 TaskHandle_t s_vad_task = nullptr;
@@ -42,6 +53,7 @@ std::atomic<bool> s_busy{false};
 std::atomic<bool> s_next_story_req{false};
 std::atomic<bool> s_next_free_preview{false};
 std::atomic<bool> s_was_playing_before_vad{false};
+std::atomic<bool> s_auto_retry_pending{false};
 
 char s_last_story_id[48] = {};
 char s_last_story_title[160] = {};
@@ -177,7 +189,7 @@ void handle_next_story_action(const char *tts_url, bool free_preview)
     if (tts_url && tts_url[0]) {
         audio_player_play_sequence(tts_url, "", "", "", false);
     } else {
-        app_state_set_notice("Bé hãy nói tên chuyện mới nha!", 2500);
+        app_state_set_notice("BÃ© hÃ£y nÃ³i tÃªn chuyá»‡n má»›i nha!", 2500);
         app_state_set_mode(APP_MODE_IDLE);
     }
 }
@@ -243,7 +255,7 @@ void dispatch_voice_result(const voice_turn_result_t &res, bool was_playing)
                                          : (cfg.sleep_timer_minutes > 0 ? cfg.sleep_timer_minutes : 20);
         app_state_set_sleep_timer_minutes(mins);
         char msg[64];
-        snprintf(msg, sizeof(msg), "Hẹn giờ ngủ: %d phút", mins);
+        snprintf(msg, sizeof(msg), "Háº¹n giá» ngá»§: %d phÃºt", mins);
         app_state_set_notice(msg, 3000);
         audio_player_play_sequence(
             res.tts_url, s_last_story_id, s_last_story_url, s_last_story_title, false);
@@ -286,6 +298,52 @@ void dispatch_voice_result(const voice_turn_result_t &res, bool was_playing)
     audio_player_play_sequence(res.tts_url, "", "", "", false);
 }
 
+/* Device half of the per-turn timing line: waits for first audio out, then reports to backend. */
+struct TurnMetrics {
+    char turn_id[16];
+    uint32_t capture_ms;
+    uint32_t speech_ms;
+    char stop_reason[12];
+    uint32_t wav_bytes;
+    uint32_t post_ms;
+    int64_t stop_us;
+    int64_t resp_us;
+};
+
+void turn_metrics_task(void *arg)
+{
+    auto *m = (TurnMetrics *)arg;
+    int64_t first_us = 0;
+    for (int i = 0; i < 150; i++) { /* up to 15 s for TTS/story to start */
+        first_us = audio_player_first_audio_us();
+        if (first_us > 0) break;
+        vTaskDelay(pdMS_TO_TICKS(100));
+    }
+    long resp_to_audio = first_us > 0 ? (long)((first_us - m->resp_us) / 1000) : -1;
+    long stop_to_audio = first_us > 0 ? (long)((first_us - m->stop_us) / 1000) : -1;
+    ESP_LOGI(TAG, "turn_device id=%s capture=%lums speech=%lums stop=%s wav=%luB post=%lums resp_to_audio=%ldms stop_to_audio=%ldms",
+             m->turn_id, (unsigned long)m->capture_ms, (unsigned long)m->speech_ms, m->stop_reason,
+             (unsigned long)m->wav_bytes, (unsigned long)m->post_ms, resp_to_audio, stop_to_audio);
+
+    char body[320];
+    snprintf(body, sizeof(body),
+             "{\"turn_id\":\"%s\",\"fw\":\"%s\",\"capture_ms\":%lu,\"speech_ms\":%lu,\"stop_reason\":\"%s\","
+             "\"wav_bytes\":%lu,\"post_ms\":%lu,\"resp_to_audio_ms\":%ld,\"stop_to_audio_ms\":%ld}",
+             m->turn_id, STORY_PAL_APP_VERSION, (unsigned long)m->capture_ms, (unsigned long)m->speech_ms,
+             m->stop_reason, (unsigned long)m->wav_bytes, (unsigned long)m->post_ms, resp_to_audio, stop_to_audio);
+    char resp[64];
+    int status = 0;
+    net_client_post_json("/api/device/turn_metrics", body, 3000, resp, sizeof(resp), &status);
+    heap_caps_free(m);
+    vTaskDelete(nullptr);
+}
+
+void ack_chime_task(void *)
+{
+    audio_hw_play_ack(app_state_get_volume());
+    vTaskDelete(nullptr);
+}
+
 void vad_task(void *)
 {
     int16_t discard[kChunkSamples];
@@ -294,6 +352,7 @@ void vad_task(void *)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         s_busy.store(true);
         s_manual_stop.store(false);
+        bool auto_retry = s_auto_retry_pending.exchange(false);
 
         if (s_next_story_req.exchange(false)) {
             bool free_prev = s_next_free_preview.exchange(false);
@@ -305,13 +364,13 @@ void vad_task(void *)
         }
 
         if (!net_client_is_wifi_ready()) {
-            app_state_set_notice("Đang kết nối Wi-Fi...", 2500);
+            app_state_set_notice("Äang káº¿t ná»‘i Wi-Fi...", 2500);
             s_busy.store(false);
             continue;
         }
 
         if (!s_wav_buf) {
-            app_state_set_notice("Thiếu bộ nhớ PSRAM", 2500);
+            app_state_set_notice("Thiáº¿u bá»™ nhá»› PSRAM", 2500);
             s_busy.store(false);
             continue;
         }
@@ -328,7 +387,7 @@ void vad_task(void *)
         app_state_set_mode(APP_MODE_LISTENING);
 
         if (!audio_hw_acquire_mic(kSampleRate, 1500)) {
-            app_state_set_notice("Micro đang bận, thử lại nhé!", 2500);
+            app_state_set_notice("Micro Ä‘ang báº­n, thá»­ láº¡i nhÃ©!", 2500);
             app_state_set_mode(APP_MODE_IDLE);
             s_busy.store(false);
             continue;
@@ -359,23 +418,36 @@ void vad_task(void *)
         bool speech_started = false;
         int consec_speech_frames = 0;
         int total_speech_frames = 0;
+        int weak_voiced_frames = 0;
         int total_frames = 0;
         double sum_rms_all = 0.0;
         float max_rms_all = 0.0f;
         int32_t max_peak_all = 0;
+        size_t speech_start_sample = 0; /* first sample of the confirmed speech run */
+        size_t last_speech_end_sample = 0;
+        uint32_t wait_deadline_ms = kWaitSpeechMs;
+        const char *stop_reason = "max";
 
         uint32_t elapsed_ms = 0;
         uint32_t speech_ms = 0;
+        uint32_t utter_ms = 0; /* time since confirmed speech start */
         uint32_t silence_ms = 0;
         float smooth_lvl = 0.0f;
         int read_errors = 0;
 
-        while (!s_manual_stop.load() && samples + kChunkSamples <= kMaxSamples) {
+        while (samples + kChunkSamples <= kMaxSamples) {
+            if (s_manual_stop.load()) {
+                stop_reason = "manual";
+                break;
+            }
             size_t got = 0;
             esp_err_t r = audio_hw_read_pcm(pcm + samples, kChunkSamples, &got, 250);
             if (r != ESP_OK || got == 0) {
                 read_errors++;
-                if (read_errors >= 5) break;
+                if (read_errors >= 5) {
+                    stop_reason = "err";
+                    break;
+                }
                 continue;
             }
             read_errors = 0;
@@ -383,6 +455,7 @@ void vad_task(void *)
             int32_t frame_peak = 0;
             float rms = compute_ac_rms_and_peak(pcm + samples, got, &frame_peak);
             uint32_t frame_ms = (uint32_t)((got * 1000U) / kSampleRate);
+            size_t frame_start = samples;
             samples += got;
             elapsed_ms += frame_ms;
 
@@ -411,62 +484,134 @@ void vad_task(void *)
                 continue;
             }
 
+            if (rms >= floor_rms * 1.8f + 30.0f) weak_voiced_frames++;
+
             if (rms >= speech_thr) {
                 consec_speech_frames++;
                 total_speech_frames++;
-                silence_ms = 0;
-                if (!speech_started && (consec_speech_frames >= 2 || rms >= speech_thr * 1.45f)) {
-                    speech_started = true;
-                    ESP_LOGI(TAG, "VAD speech start at %lums (rms=%.1f floor=%.1f thr=%.1f)",
-                             (unsigned long)elapsed_ms, rms, floor_rms, speech_thr);
-                }
-                if (speech_started) {
-                    speech_ms += frame_ms;
+                /* A lone loud frame (tap, click, breath pop) neither starts speech nor resets
+                 * the end-of-speech silence counter; 2+ consecutive frames do. */
+                if (consec_speech_frames >= 2) {
+                    silence_ms = 0;
+                    last_speech_end_sample = samples;
+                    if (!speech_started && consec_speech_frames >= kStartFrames) {
+                        speech_started = true;
+                        utter_ms = 0;
+                        speech_ms = (uint32_t)consec_speech_frames * frame_ms;
+                        size_t back = (size_t)consec_speech_frames * kChunkSamples;
+                        speech_start_sample = frame_start + got > back ? frame_start + got - back : 0;
+                        ESP_LOGI(TAG, "VAD speech start at %lums (rms=%.1f floor=%.1f thr=%.1f)",
+                                 (unsigned long)elapsed_ms, rms, floor_rms, speech_thr);
+                    } else if (speech_started) {
+                        speech_ms += frame_ms;
+                    }
+                } else if (speech_started) {
+                    silence_ms += frame_ms;
                 }
             } else {
                 consec_speech_frames = 0;
-                if (speech_started) {
-                    silence_ms += frame_ms;
-                    if (silence_ms >= vad_silence_ms && speech_ms >= kMinSpeechMs) {
-                        ESP_LOGI(TAG, "VAD silence stop at %lums (speech=%lums silence=%lums)",
-                                 (unsigned long)elapsed_ms, (unsigned long)speech_ms, (unsigned long)silence_ms);
-                        break;
-                    }
-                } else if (elapsed_ms >= kWaitSpeechMs) {
-                    ESP_LOGI(TAG, "VAD wait timeout at %lums (floor=%.1f thr=%.1f max_rms=%.1f)",
-                             (unsigned long)elapsed_ms, floor_rms, speech_thr, max_rms_all);
+                /* Slowly track ambient level so a noisy room (fan/TV) still lets silence end the turn. */
+                floor_rms = floor_rms * 0.97f + fminf(rms, speech_thr) * 0.03f;
+                if (floor_rms < 25.0f) floor_rms = 25.0f;
+                if (floor_rms > 320.0f) floor_rms = 320.0f;
+                speech_thr = fminf(fmaxf(floor_rms * 2.1f + 45.0f, min_speech_thr), 550.0f);
+                if (speech_started) silence_ms += frame_ms;
+            }
+
+            if (speech_started) {
+                utter_ms += frame_ms;
+                /* Long phrase already captured -> shorter end-of-speech pause is enough. */
+                uint32_t need_silence = speech_ms >= kLongPhraseMs && vad_silence_ms > kShortSilenceMs
+                                            ? kShortSilenceMs
+                                            : vad_silence_ms;
+                if (silence_ms >= need_silence && speech_ms >= kMinSpeechMs) {
+                    ESP_LOGI(TAG, "VAD silence stop at %lums (speech=%lums silence=%lums need=%lums)",
+                             (unsigned long)elapsed_ms, (unsigned long)speech_ms,
+                             (unsigned long)silence_ms, (unsigned long)need_silence);
+                    stop_reason = "silence";
                     break;
                 }
+                if (silence_ms >= kFalseStartSilenceMs && speech_ms < kMinSpeechMs) {
+                    /* Too little speech before a long pause: it was a noise burst, not the child. */
+                    ESP_LOGI(TAG, "VAD false start discarded at %lums (speech=%lums)",
+                             (unsigned long)elapsed_ms, (unsigned long)speech_ms);
+                    speech_started = false;
+                    speech_ms = 0;
+                    silence_ms = 0;
+                    uint32_t ext = elapsed_ms + kFalseStartGraceMs;
+                    if (ext > wait_deadline_ms) wait_deadline_ms = ext;
+                    continue;
+                }
+                if (utter_ms >= kMaxUtterMs) {
+                    ESP_LOGI(TAG, "VAD max utterance stop at %lums (speech=%lums)",
+                             (unsigned long)elapsed_ms, (unsigned long)speech_ms);
+                    stop_reason = "max";
+                    break;
+                }
+            } else if (elapsed_ms >= wait_deadline_ms) {
+                ESP_LOGI(TAG, "VAD wait timeout at %lums (floor=%.1f thr=%.1f max_rms=%.1f)",
+                         (unsigned long)elapsed_ms, floor_rms, speech_thr, max_rms_all);
+                stop_reason = "timeout";
+                break;
             }
         }
+        int64_t stop_us = esp_timer_get_time();
 
         /* 4. Always release ES7210 mic immediately before network I/O */
         audio_hw_release_mic();
         app_state_set_mic_level(0);
 
-        bool manual_stopped = s_manual_stop.load();
+        bool manual_stopped = strcmp(stop_reason, "manual") == 0;
         float avg_rms_all = total_frames > 0 ? (float)(sum_rms_all / (double)total_frames) : 0.0f;
         ESP_LOGI(TAG,
-                 "Capture summary: dur=%lums floor_rms=%.1f thr=%.1f avg_rms=%.1f max_rms=%.1f peak=%ld speech_frames=%d manual=%d",
-                 (unsigned long)elapsed_ms, floor_rms, speech_thr, avg_rms_all, max_rms_all,
-                 (long)max_peak_all, total_speech_frames, manual_stopped ? 1 : 0);
+                 "Capture summary: dur=%lums stop=%s floor_rms=%.1f thr=%.1f avg_rms=%.1f max_rms=%.1f peak=%ld speech=%lums speech_frames=%d weak_frames=%d",
+                 (unsigned long)elapsed_ms, stop_reason, floor_rms, speech_thr, avg_rms_all, max_rms_all,
+                 (long)max_peak_all, (unsigned long)speech_ms, total_speech_frames, weak_voiced_frames);
 
-        /* Second tap manually stops and ALWAYS sends if >= 0.4s recorded! */
-        bool allow_send = (speech_started && elapsed_ms >= kMinSpeechMs) ||
-                          (manual_stopped && elapsed_ms >= kMinManualSendMs);
+        /* Send only with real speech evidence. A tap on the face while listening (kids love
+         * touching it) used to upload pure silence -> ~3 s round trip -> confusing reply. */
+        bool weak_voice = weak_voiced_frames * 20 >= (int)kMinWeakVoicedMs;
+        bool allow_send = (speech_started && speech_ms >= kMinSpeechMs / 2) ||
+                          (manual_stopped && elapsed_ms >= kMinManualSendMs && weak_voice);
 
         if (!allow_send) {
             if (manual_stopped && elapsed_ms < kMinManualSendMs) {
-                app_state_set_notice("Bé nói dài hơn một chút nha!", 2200);
+                app_state_set_notice("BÃ© nÃ³i dÃ i hÆ¡n má»™t chÃºt nha!", 2200);
             } else {
-                app_state_set_notice("Thỏ chưa nghe thấy tiếng bé nói!", 2500);
+                app_state_set_notice("Thá» chÆ°a nghe tháº¥y tiáº¿ng bÃ© nÃ³i!", 2500);
             }
             app_state_set_mode(APP_MODE_IDLE);
             s_busy.store(false);
             continue;
         }
 
-        /* 5. Remove DC, normalize gentle voice gain, package WAV & POST to Story Backend */
+        /* Instant "heard you" feedback while the backend works (runs concurrently with upload). */
+        app_state_set_mode(APP_MODE_THINKING);
+        xTaskCreatePinnedToCore(ack_chime_task, "ack_chime", 3072, nullptr, 4, nullptr, 0);
+
+        /* 5. Trim leading/trailing non-speech on device (smaller upload + less LLM audio). */
+        size_t raw_samples = samples;
+        size_t keep_from = 0;
+        size_t keep_to = samples;
+        if (speech_started) {
+            size_t lead = (size_t)kSampleRate * kTrimPadLeadMs / 1000;
+            size_t tail = (size_t)kSampleRate * kTrimPadTailMs / 1000;
+            size_t start_ref = speech_start_sample > 0 ? speech_start_sample : 0;
+            keep_from = start_ref > lead ? start_ref - lead : 0;
+            if (last_speech_end_sample > 0 && last_speech_end_sample + tail < samples) {
+                keep_to = last_speech_end_sample + tail;
+            }
+            if (keep_to <= keep_from + kSampleRate / 4) { /* never trim below 250 ms */
+                keep_from = 0;
+                keep_to = samples;
+            }
+        }
+        if (keep_from > 0 || keep_to < samples) {
+            memmove(pcm, pcm + keep_from, (keep_to - keep_from) * sizeof(int16_t));
+            samples = keep_to - keep_from;
+        }
+
+        /* Remove DC, normalize gentle voice gain, package WAV & POST to Story Backend */
         normalize_pcm_for_asr(pcm, samples);
         uint32_t data_bytes = (uint32_t)(samples * sizeof(int16_t));
         write_wav_header(s_wav_buf, data_bytes);
@@ -484,14 +629,56 @@ void vad_task(void *)
             free_prev = ((int)(st_p.elapsed_play_ms / 1000LL) < fsec && st_p.previews_used < maxp);
         }
 
-        app_state_set_mode(APP_MODE_THINKING);
+        voice_capture_meta_t meta = {};
+        meta.capture_ms = elapsed_ms;
+        meta.speech_ms = speech_ms;
+        meta.stop_reason = stop_reason;
+        meta.floor_rms = floor_rms;
+        meta.thr = speech_thr;
+        meta.max_rms = max_rms_all;
+        meta.raw_bytes = (uint32_t)(kWavHdrBytes + raw_samples * sizeof(int16_t));
+
         voice_turn_result_t res = {};
-        bool posted = net_client_post_voice_turn(s_wav_buf, wav_len, free_prev, &res);
+        int64_t post_start_us = esp_timer_get_time();
+        bool posted = net_client_post_voice_turn_ex(s_wav_buf, wav_len, free_prev, &meta, &res);
+        int64_t resp_us = esp_timer_get_time();
+        ESP_LOGI(TAG, "turn timing: stop->post=%ldms post=%ldms wav=%uB (raw %luB) turn_id=%s",
+                 (long)((post_start_us - stop_us) / 1000), (long)((resp_us - post_start_us) / 1000),
+                 (unsigned)wav_len, (unsigned long)meta.raw_bytes, res.turn_id);
         if (!posted) {
-            app_state_set_notice("Chưa kết nối được máy chủ truyện!", 3000);
+            app_state_set_notice("ChÆ°a káº¿t ná»‘i Ä‘Æ°á»£c mÃ¡y chá»§ truyá»‡n!", 3000);
             app_state_set_mode(APP_MODE_IDLE);
         } else {
             dispatch_voice_result(res, was_playing);
+
+            auto *m = (TurnMetrics *)heap_caps_calloc(1, sizeof(TurnMetrics), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+            if (m) {
+                utf8_copy(m->turn_id, sizeof(m->turn_id), res.turn_id);
+                utf8_copy(m->stop_reason, sizeof(m->stop_reason), stop_reason);
+                m->capture_ms = elapsed_ms;
+                m->speech_ms = speech_ms;
+                m->wav_bytes = (uint32_t)wav_len;
+                m->post_ms = (uint32_t)((resp_us - post_start_us) / 1000);
+                m->stop_us = stop_us;
+                m->resp_us = resp_us;
+                if (xTaskCreatePinnedToCore(turn_metrics_task, "turn_metrics", 4096, m, 2, nullptr, 0) != pdPASS) {
+                    heap_caps_free(m);
+                }
+            }
+
+            /* "Didn't hear clearly": after Tho asks to repeat, reopen the mic once automatically
+             * so the child just talks again instead of having to tap. */
+            if (strcmp(res.action, "retry") == 0 && !auto_retry) {
+                for (int i = 0; i < 80; i++) { /* wait (<= 8 s) for the TTS prompt to finish */
+                    vTaskDelay(pdMS_TO_TICKS(100));
+                    if (!audio_player_is_active() && app_state_get_mode() != APP_MODE_THINKING) break;
+                }
+                app_mode_t m_now = app_state_get_mode();
+                if (m_now == APP_MODE_IDLE || m_now == APP_MODE_PLAYING || m_now == APP_MODE_REJECT) {
+                    s_auto_retry_pending.store(true);
+                    xTaskNotifyGive(s_vad_task);
+                }
+            }
         }
 
         s_busy.store(false);
@@ -533,6 +720,7 @@ void voice_vad_trigger(void)
     }
     s_was_playing_before_vad.store(mode == APP_MODE_PLAYING);
     s_next_story_req.store(false);
+    s_auto_retry_pending.store(false);
     if (s_vad_task) xTaskNotifyGive(s_vad_task);
 }
 

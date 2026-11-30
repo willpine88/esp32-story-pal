@@ -15,7 +15,7 @@ from app.models import ParentSettings, StoryInfo
 from app.storage import Storage
 
 
-def _make_dummy_wav(duration_samples: int = 1600) -> bytes:
+def _make_dummy_wav(duration_samples: int = 8000) -> bytes:
     sample_rate = 16000
     data_size = duration_samples * 2
     header = struct.pack(
@@ -34,7 +34,14 @@ def _make_dummy_wav(duration_samples: int = 1600) -> bytes:
         b"data",
         data_size,
     )
-    return header + (b"\x00\x00" * duration_samples)
+    # Speech-like 220 Hz tone so the backend silence gate forwards the clip to the (stub) LLM.
+    import math as _math
+
+    pcm = b"".join(
+        struct.pack("<h", int(6000 * _math.sin(2 * _math.pi * 220 * i / sample_rate)))
+        for i in range(duration_samples)
+    )
+    return header + pcm
 
 
 class FakeClock:
