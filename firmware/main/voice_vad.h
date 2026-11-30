@@ -17,6 +17,10 @@ void voice_vad_trigger(void);
 void voice_vad_trigger_next_story(void);
 void voice_vad_trigger_next_story_ex(bool free_preview);
 
+/* Swipe-right: replay the story heard before the current one (falls back to "next" if none). */
+bool voice_vad_has_prev_story(void);
+void voice_vad_trigger_prev_story_ex(bool free_preview);
+
 #ifdef __cplusplus
 }
 #endif

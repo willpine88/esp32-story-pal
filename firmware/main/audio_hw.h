@@ -29,6 +29,10 @@ void audio_hw_play_beep(int volume_pct);
 /* Short soft descending "got it" blip played the instant recording stops (~110 ms). */
 void audio_hw_play_ack(int volume_pct);
 
+/* ~30 ms soft UI "tick" for button presses. Non-blocking: runs on a tiny one-shot task and is
+ * silently skipped if the speaker is busy (story playing/paused, mic open) or a tick is running. */
+void audio_hw_play_tick_async(int volume_pct);
+
 /* Mission sound effects: joyful celebration, gentle encouragement, and task bell chime. */
 void audio_hw_play_chime_celebrate(int volume_pct);
 void audio_hw_play_chime_encourage(int volume_pct);

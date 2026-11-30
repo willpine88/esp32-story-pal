@@ -28,6 +28,8 @@ void mission_mgr_play_chime(mission_chime_t kind);
 
 /* Story-switch rules (30s free preview, max 3/turn, confirm prompt after 30s). */
 void mission_mgr_request_next_story(void);
+/* Same rules as next, but replays the previously heard story (swipe right). */
+void mission_mgr_request_prev_story(void);
 void mission_mgr_confirm_switch_yes(void);
 void mission_mgr_confirm_switch_no(void);
 

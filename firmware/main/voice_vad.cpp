@@ -52,12 +52,16 @@ std::atomic<bool> s_manual_stop{false};
 std::atomic<bool> s_busy{false};
 std::atomic<bool> s_next_story_req{false};
 std::atomic<bool> s_next_free_preview{false};
+std::atomic<bool> s_prev_story_req{false}; /* swipe-right: replay the story heard before this one */
 std::atomic<bool> s_was_playing_before_vad{false};
 std::atomic<bool> s_auto_retry_pending{false};
 
 char s_last_story_id[48] = {};
 char s_last_story_title[160] = {};
 char s_last_story_url[128] = {};
+char s_prev_story_id[48] = {};
+char s_prev_story_title[160] = {};
+char s_prev_story_url[128] = {};
 
 inline void put_le16(uint8_t *p, uint16_t v)
 {
@@ -158,6 +162,12 @@ void normalize_pcm_for_asr(int16_t *pcm, size_t samples)
 void remember_story(const char *id, const char *title, const char *url)
 {
     if (url && url[0]) {
+        /* Keep a 1-deep history so a swipe-right can go back to the previous story. */
+        if (s_last_story_url[0] && strcmp(s_last_story_url, url) != 0) {
+            utf8_copy(s_prev_story_id, sizeof(s_prev_story_id), s_last_story_id);
+            utf8_copy(s_prev_story_title, sizeof(s_prev_story_title), s_last_story_title);
+            utf8_copy(s_prev_story_url, sizeof(s_prev_story_url), s_last_story_url);
+        }
         utf8_copy(s_last_story_id, sizeof(s_last_story_id), id ? id : "");
         utf8_copy(s_last_story_title, sizeof(s_last_story_title), title ? title : "");
         utf8_copy(s_last_story_url, sizeof(s_last_story_url), url);
@@ -356,7 +366,20 @@ void vad_task(void *)
 
         if (s_next_story_req.exchange(false)) {
             bool free_prev = s_next_free_preview.exchange(false);
+            bool want_prev = s_prev_story_req.exchange(false);
             audio_player_stop_sync();
+            if (want_prev && s_prev_story_url[0]) {
+                /* Local replay of the previous story (no backend round-trip). */
+                char id[48], title[160], url[128];
+                utf8_copy(id, sizeof(id), s_prev_story_id);
+                utf8_copy(title, sizeof(title), s_prev_story_title);
+                utf8_copy(url, sizeof(url), s_prev_story_url);
+                remember_story(id, title, url); /* current becomes "previous" */
+                ESP_LOGI(TAG, "Previous story: %s", id);
+                audio_player_play_sequence("", id, url, title, false);
+                s_busy.store(false);
+                continue;
+            }
             app_state_set_mode(APP_MODE_THINKING);
             handle_next_story_action("", free_prev);
             s_busy.store(false);
@@ -738,6 +761,26 @@ void voice_vad_trigger_next_story_ex(bool free_preview)
         return;
     }
     s_next_free_preview.store(free_preview);
+    s_prev_story_req.store(false);
+    s_next_story_req.store(true);
+    if (s_vad_task) xTaskNotifyGive(s_vad_task);
+}
+
+bool voice_vad_has_prev_story(void)
+{
+    return s_prev_story_url[0] != ' ';
+}
+
+void voice_vad_trigger_prev_story_ex(bool free_preview)
+{
+    app_state_touch_activity();
+    app_mode_t mode = app_state_get_mode();
+    if (mode == APP_MODE_THINKING || mode == APP_MODE_OTA || mode == APP_MODE_LISTENING ||
+        mode == APP_MODE_TASK_ACTIVE || s_busy.load()) {
+        return;
+    }
+    s_next_free_preview.store(free_preview);
+    s_prev_story_req.store(s_prev_story_url[0] != ' ');
     s_next_story_req.store(true);
     if (s_vad_task) xTaskNotifyGive(s_vad_task);
 }

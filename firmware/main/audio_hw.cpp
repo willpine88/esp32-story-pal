@@ -10,6 +10,8 @@
 #include "esp_log.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
+#include "freertos/task.h"
+#include <atomic>
 
 static const char *TAG = "audio_hw";
 
@@ -197,6 +199,40 @@ void audio_hw_play_ack(int volume_pct)
         audio_hw_release_speaker(true);
     }
     heap_caps_free(pcm);
+}
+
+namespace {
+std::atomic<bool> s_tick_busy{false};
+
+void tick_task(void *arg)
+{
+    int vol = (int)(intptr_t)arg;
+    constexpr uint32_t kRate = 24000;
+    constexpr size_t kSamples = (kRate * 30) / 1000; /* 30 ms */
+    static int16_t pcm[kSamples];
+    constexpr float kTwoPi = 6.28318530718f;
+    for (size_t i = 0; i < kSamples; i++) {
+        float t = (float)i / (float)kRate;
+        float env = fminf(1.0f, t / 0.002f) * expf(-t / 0.008f);
+        float out = sinf(kTwoPi * 1760.0f * t) * env * 0.22f;
+        pcm[i] = (int16_t)(fmaxf(-1.0f, fminf(1.0f, out)) * 28000.0f);
+    }
+    /* Very short acquire timeout: never wait behind a story / mic session. */
+    if (audio_hw_acquire_speaker(kRate, clamp_vol(vol), 15)) {
+        audio_hw_write_pcm(pcm, kSamples, 200);
+        audio_hw_release_speaker(true);
+    }
+    s_tick_busy.store(false);
+    vTaskDelete(nullptr);
+}
+} // namespace
+
+void audio_hw_play_tick_async(int volume_pct)
+{
+    if (s_tick_busy.exchange(true)) return;
+    if (xTaskCreate(tick_task, "ui_tick_snd", 3072, (void *)(intptr_t)volume_pct, 4, nullptr) != pdPASS) {
+        s_tick_busy.store(false);
+    }
 }
 
 static void play_note_sequence(const float *freqs, const float *starts, const float *durs, int count,

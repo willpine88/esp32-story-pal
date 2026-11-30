@@ -768,7 +768,30 @@ bool mission_mgr_can_start_story_from_idle(void)
     return true;
 }
 
+static void mission_mgr_request_story_switch_internal(void);
+
+/* Direction of the pending story switch: false = next (backend), true = previous (local replay). */
+static volatile bool s_switch_to_prev = false;
+
+static void trigger_story_switch(bool free_preview)
+{
+    if (s_switch_to_prev) voice_vad_trigger_prev_story_ex(free_preview);
+    else voice_vad_trigger_next_story_ex(free_preview);
+}
+
+void mission_mgr_request_prev_story(void)
+{
+    s_switch_to_prev = voice_vad_has_prev_story();
+    mission_mgr_request_story_switch_internal();
+}
+
 void mission_mgr_request_next_story(void)
+{
+    s_switch_to_prev = false;
+    mission_mgr_request_story_switch_internal();
+}
+
+static void mission_mgr_request_story_switch_internal(void)
 {
     device_config_t cfg;
     app_state_get_config(&cfg);
@@ -787,7 +810,7 @@ void mission_mgr_request_next_story(void)
         char msg[64];
         snprintf(msg, sizeof(msg), "Nghe thử miễn phí (%d/%d)", st.previews_used + 1, max_prev);
         app_state_set_notice(msg, 2200);
-        voice_vad_trigger_next_story_ex(true);
+        trigger_story_switch(true);
         return;
     }
 
@@ -813,7 +836,7 @@ void mission_mgr_confirm_switch_yes(void)
     app_state_reset_story_turn(true);
     mission_mgr_commit_turn("", "Đổi truyện khác", true);
     /* Pass free_preview=true to /api/story/next since we just paid the turn atomically */
-    voice_vad_trigger_next_story_ex(true);
+    trigger_story_switch(true);
 }
 
 void mission_mgr_confirm_switch_no(void)
