@@ -333,6 +333,199 @@ def make_part_grids() -> dict[str, list[list[str]]]:
     put(spark, 4, 4, "h")
     parts["SPARKLE"] = spark
 
+    # ---- Cute 12x12 Pixel-Art UI Icons (scale 2 -> 24x24 px) ----
+    # Play triangle (plump sticker style, crisp on pastel & cream)
+    parts["ICO_PLAY"] = [list(r) for r in [
+        "............",
+        "..ooo.......",
+        "..ohmo......",
+        "..ohmmo.....",
+        "..ohmmmo....",
+        "..ohmmmmo...",
+        "..ohmmmmmo..",
+        "..ohmmmmo...",
+        "..ohmmmo....",
+        "..ohmmo.....",
+        "..ooo.......",
+        "............",
+    ]]
+
+    # Pause bars
+    parts["ICO_PAUSE"] = [list(r) for r in [
+        "............",
+        ".oooo..oooo.",
+        ".ohao..ohao.",
+        ".ohao..ohao.",
+        ".oaho..oaho.",
+        ".oaao..oaao.",
+        ".oaao..oaao.",
+        ".oaao..oaao.",
+        ".oaao..oaao.",
+        ".oaao..oaao.",
+        ".oooo..oooo.",
+        "............",
+    ]]
+
+    # Cute rosy microphone
+    parts["ICO_MIC"] = [list(r) for r in [
+        "....oooo....",
+        "...ohppro...",
+        "...ohrrro...",
+        "...oprrro...",
+        "...oprrro...",
+        ".o.orrrro.o.",
+        ".o..oooo..o.",
+        ".oo......oo.",
+        "..oooooooo..",
+        ".....oo.....",
+        "...oooooo...",
+        "............",
+    ]]
+
+    # Skip next (triangle + bar)
+    parts["ICO_NEXT"] = [list(r) for r in [
+        "............",
+        ".oo.....ooo.",
+        ".oho....oho.",
+        ".ohao...oao.",
+        ".ohaao..oao.",
+        ".ohaaao.oao.",
+        ".ohaaao.oao.",
+        ".ohaao..oao.",
+        ".ohao...oao.",
+        ".oho....oao.",
+        ".oo.....ooo.",
+        "............",
+    ]]
+
+    # Skip prev (bar + left triangle)
+    parts["ICO_PREV"] = [list(r) for r in [
+        "............",
+        ".ooo.....oo.",
+        ".oho....oho.",
+        ".oao...oaho.",
+        ".oao..oaaho.",
+        ".oao.oaaaho.",
+        ".oao.oaaaho.",
+        ".oao..oaaho.",
+        ".oao...oaho.",
+        ".oao....oho.",
+        ".ooo.....oo.",
+        "............",
+    ]]
+
+    # Chunky happy checkmark
+    parts["ICO_CHECK"] = [list(r) for r in [
+        "............",
+        ".........oo.",
+        "........ohno",
+        ".......ohnno",
+        ".oo...ohnno.",
+        "ohno.ohnno..",
+        "ohnnohnno...",
+        ".ohnnnno....",
+        "..onnno.....",
+        "...ooo......",
+        "............",
+        "............",
+    ]]
+
+    # Cozy little house (rosy roof, cream walls, carrot door)
+    parts["ICO_HOME"] = [list(r) for r in [
+        ".....oo.....",
+        "....orro....",
+        "...orpppo...",
+        "..orrrrrro..",
+        ".orrrrrrrro.",
+        "ooowwwwwwooo",
+        "..owwwwwwo..",
+        "..owwaawwo..",
+        "..owwaawwo..",
+        "..owwaawwo..",
+        "..oooooooo..",
+        "............",
+    ]]
+
+    # Speaker loud (sky cone + 2 waves)
+    parts["ICO_VOL_HI"] = [list(r) for r in [
+        ".....oo.....",
+        "....obo..o..",
+        "...obbo...o.",
+        ".ooobbo.o.o.",
+        ".ohbbbo..oo.",
+        ".obbbbo..oo.",
+        ".obbbbo..oo.",
+        ".obbbbo.o.o.",
+        ".ooobbo...o.",
+        "...obbo..o..",
+        "....obo.....",
+        ".....oo.....",
+    ]]
+
+    # Speaker soft (1 wave)
+    parts["ICO_VOL_LO"] = [list(r) for r in [
+        ".....oo.....",
+        "....obo.....",
+        "...obbo.....",
+        ".ooobbo.o...",
+        ".ohbbbo..o..",
+        ".obbbbo..o..",
+        ".obbbbo..o..",
+        ".obbbbo.o...",
+        ".ooobbo.....",
+        "...obbo.....",
+        "....obo.....",
+        ".....oo.....",
+    ]]
+
+    # Speaker mute (rosy x)
+    parts["ICO_VOL_MUTE"] = [list(r) for r in [
+        "....oo......",
+        "...obo......",
+        "..obbo......",
+        "ooobbo.r..r.",
+        "ohbbbo..rr..",
+        "obbbbo..rr..",
+        "obbbbo.r..r.",
+        "ooobbo......",
+        "..obbo......",
+        "...obo......",
+        "....oo......",
+        "............",
+    ]]
+
+    # Left-right swipe arrows (for gesture hint)
+    parts["ICO_ARROWS_LR"] = [list(r) for r in [
+        "............",
+        "............",
+        "...o....o...",
+        "..oo....oo..",
+        ".oaoooooao..",
+        "oaaaaaaaaao.",
+        "oaaaaaaaaao.",
+        ".oaoooooao..",
+        "..oo....oo..",
+        "...o....o...",
+        "............",
+        "............",
+    ]]
+
+    # Up-down swipe arrows (for volume hint)
+    parts["ICO_ARROWS_UD"] = [list(r) for r in [
+        ".....oo.....",
+        "....obbo....",
+        "...obbbbo...",
+        "..oobbbboo..",
+        "....obbo....",
+        "....obbo....",
+        "....obbo....",
+        "....obbo....",
+        "..oobbbboo..",
+        "...obbbbo...",
+        "....obbo....",
+        ".....oo.....",
+    ]]
+
     return parts
 
 

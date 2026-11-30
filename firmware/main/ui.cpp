@@ -1,15 +1,16 @@
 /* SPDX-License-Identifier: Apache-2.0
- * Round 360x360 LVGL 9 UI: Full-Screen Animated Pixel-Art Bé Thỏ Face (v0.5.0).
+ * Round 360x360 LVGL 9 UI: Full-Screen Animated Pixel-Art Bé Thỏ Face (v0.6.1).
  * The LCD sits inside a 3D-printed bunny head (physical ears/body), so the screen IS the face:
  *   - 25 fps procedural face animation: random blinks, glances, touch-follow eyes, nose twitch,
  *     real-time PCM audio lip-flap, glowing blush cheeks, and per-state expressions.
  *   - All critical features stay inside CONFIG_STORY_PAL_FACE_SAFE_RADIUS (default 150 px = Ø300 px).
- *   - Horizontal swipe left opens the normal Parent UI (swipe right to return) with page dots
+ *   - Horizontal swipe left opens the Parent UI (swipe right to return) with floating tab dock
  *     and configurable 1.5 s press-and-hold filling ring on sensitive parent actions.
- *   - v0.6 big touch targets: during a story the whole face is the control surface
- *     (tap = pause/resume, long press = talk, swipe left/right = next/previous story,
- *     swipe up/down = volume). Child choices are at most 2 big half-moon segments that run
- *     to the screen edge (paused: Nói | Đổi, switch confirm: Đổi | Nghe tiếp, task: Xong rồi!). */
+ *   - v0.6.1 pastel kawaii big-touch design: keeps the whole-face story gesture model
+ *     (tap = pause/resume, long press = talk, swipe L/R = next/prev, swipe U/D = volume) and
+ *     large edge-reaching hit zones while rendering soft rounded pastel bean/pill buttons,
+ *     pixel-art UI icons, small floating feedback bubbles near the mouth, and keeping the
+ *     bunny's full smiling face visible across every screen. */
 #include "ui.h"
 
 #include <math.h>
@@ -50,16 +51,18 @@ constexpr int kSwipeMinDx = 54;
 constexpr int kSwipeSuppressDx = 28;
 constexpr int64_t kSwipeSuppressUs = 380000LL;
 
-/* Touch-target geometry (px, relative to screen centre). The panel is ~7.3 px/mm, so a
- * 22 mm child target is ~160 px. Action segments are drawn as rectangles that run to the
- * physical screen edge: the round panel + the shell clip them into half-moon shapes, and
- * the part hidden under the shell still accepts touches if a finger reaches it. */
-constexpr int kSegGap = 6;                 /* gap between left/right halves */
-constexpr int kSplitTop = 22;              /* paused / switch-confirm halves start here */
-constexpr int kBottomSegTop = 38;          /* single full-width bottom action ("Xong rồi!") */
-constexpr int kCompactEyeY = -36;          /* eyes move up while halves are shown */
-constexpr int kTaskFaceDy = -24;           /* face shifts up when a bottom action is shown */
-constexpr int kParentTabTop = 66;          /* parent screen bottom tab band */
+/* Touch-target geometry (px, relative to screen centre). Visual buttons are soft pastel
+ * pills/beans nestled cleanly inside kSafeR without clipping, wrapped in invisible
+ * edge-reaching hit zones so 5-year-old taps still enjoy >=140 px targets with zero overlap. */
+constexpr int kSplitHitTop = 26;           /* invisible left/right hit zones start here */
+constexpr int kBottomHitTop = 34;          /* invisible single bottom hit zone starts here */
+constexpr int kParentTabHitTop = 60;       /* parent floating dock hit zone top */
+constexpr int kParentDockY = 86;           /* parent floating pill dock centre Y */
+constexpr int kPausedFaceDy = -28;
+constexpr int kSwitchFaceDy = -20;
+constexpr int kTaskFaceDy = -24;
+constexpr int kHintFaceDy = -16;
+constexpr int kListenFaceDy = -8;
 constexpr int64_t kTapDebounceUs = 350000LL;
 constexpr int64_t kListenTapGuardUs = 700000LL; /* ignore the bounce of the tap that started listening */
 constexpr int64_t kModalArmUs = 600000LL;  /* new confirm buttons ignore taps for 0.6 s */
@@ -73,44 +76,82 @@ constexpr uint16_t kLongPressMs = 650;
 constexpr uint32_t kFurDayHex = 0xFFF6E8;
 constexpr uint32_t kFurEveningHex = 0xF8EAD8;
 constexpr uint32_t kFurNightHex = 0xE8DCCE;
-constexpr uint32_t kDarkParentHex = 0x1D2144;
+constexpr uint32_t kDarkParentHex = 0x2B2338; /* cozy warm twilight plum matching bunny outline */
 
-/* UI Palette */
-const lv_color_t C_BG_DARK = lv_color_hex(0x1A1D3A);
-const lv_color_t C_CARD = lv_color_hex(0x262B52);
-const lv_color_t C_CARD_SOFT = lv_color_hex(0x313766);
-const lv_color_t C_FUR_PILL = lv_color_hex(0xF4E4D0);
-const lv_color_t C_FUR_BORDER = lv_color_hex(0xE4C6AA);
-const lv_color_t C_INK = lv_color_hex(0x3E2C3A);
-const lv_color_t C_INK_SOFT = lv_color_hex(0x6E535E);
-const lv_color_t C_PEACH = lv_color_hex(0xFFB47B);
+/* Cohesive Pastel Bunny Palette (v0.6.1) */
+struct PlushStyle {
+    lv_color_t fill;
+    lv_color_t border;
+    lv_color_t shadow;
+};
+
+const lv_color_t C_BG_DARK = lv_color_hex(0x2B2338);
+const lv_color_t C_CARD = lv_color_hex(0x3B314D);
+const lv_color_t C_CARD_BORDER = lv_color_hex(0x56496E);
+const lv_color_t C_CARD_SHADOW = lv_color_hex(0x1F192A);
+const lv_color_t C_RING_TRACK_LIGHT = lv_color_hex(0xEEDFCF);
+const lv_color_t C_RING_TRACK_DARK = lv_color_hex(0x3E3352);
+
+const lv_color_t C_CLOUD = lv_color_hex(0xFFFDF9);
+const lv_color_t C_CLOUD_BORDER = lv_color_hex(0xE8D2BC);
+const lv_color_t C_CLOUD_SHADOW = lv_color_hex(0xDCC2A8);
+
+const lv_color_t C_INK = lv_color_hex(0x4A3548);
+const lv_color_t C_INK_DARK = lv_color_hex(0x30243A);
+const lv_color_t C_INK_SOFT = lv_color_hex(0x8C6F7A);
+const lv_color_t C_CREAM = lv_color_hex(0xFFF6E8);
+const lv_color_t C_MUTED = lv_color_hex(0xC8B9DC);
+
+const lv_color_t C_PEACH = lv_color_hex(0xF5BA86);
 const lv_color_t C_ORANGE = lv_color_hex(0xD96B38);
-const lv_color_t C_PINK = lv_color_hex(0xF9A8D4);
-const lv_color_t C_MINT = lv_color_hex(0x6EE7B7);
-const lv_color_t C_SKY = lv_color_hex(0x7DD3FC);
-const lv_color_t C_LAVENDER = lv_color_hex(0xBAA6FA);
-const lv_color_t C_CORAL = lv_color_hex(0xFCA5A5);
+const lv_color_t C_PINK = lv_color_hex(0xF5B4C9);
+const lv_color_t C_MINT = lv_color_hex(0x7EDFB5);
+const lv_color_t C_SKY = lv_color_hex(0x8CCCF0);
+const lv_color_t C_LAVENDER = lv_color_hex(0xC6B7F5);
+const lv_color_t C_CORAL = lv_color_hex(0xF3A8A8);
 const lv_color_t C_GOLD = lv_color_hex(0xFFCC34);
 const lv_color_t C_GOLD_INK = lv_color_hex(0xA67216);
-const lv_color_t C_CREAM = lv_color_hex(0xFFF7ED);
-const lv_color_t C_MUTED = lv_color_hex(0xA5B4FC);
+
+const PlushStyle kStyleBlush  = {lv_color_hex(0xFFD6E3), lv_color_hex(0xF5B4C9), lv_color_hex(0xE096AE)};
+const PlushStyle kStyleCarrot = {lv_color_hex(0xFFD8B3), lv_color_hex(0xF5BA86), lv_color_hex(0xDF9B63)};
+const PlushStyle kStyleMint   = {lv_color_hex(0xC5F2DC), lv_color_hex(0x96E0BC), lv_color_hex(0x6FC49B)};
+const PlushStyle kStyleSky    = {lv_color_hex(0xCDECFB), lv_color_hex(0x9CD5F3), lv_color_hex(0x78B9DC)};
+const PlushStyle kStyleRose   = {lv_color_hex(0xFFD1D1), lv_color_hex(0xF3A8A8), lv_color_hex(0xDB8A8A)};
+const PlushStyle kStyleLav    = {lv_color_hex(0xE2D9FD), lv_color_hex(0xC6B7F5), lv_color_hex(0xA694DF)};
 
 lv_font_t f16;
 lv_font_t f20;
 
-/* PSRAM-backed modular pixel-art face bitmaps (< 190 KB total PSRAM!) */
+enum UiIcon {
+    UI_ICO_PLAY = 0,
+    UI_ICO_PAUSE,
+    UI_ICO_MIC,
+    UI_ICO_NEXT,
+    UI_ICO_PREV,
+    UI_ICO_CHECK,
+    UI_ICO_HOME,
+    UI_ICO_VOL_HI,
+    UI_ICO_VOL_LO,
+    UI_ICO_VOL_MUTE,
+    UI_ICO_ARROWS_LR,
+    UI_ICO_ARROWS_UD,
+    UI_ICO_COUNT,
+};
+
+/* PSRAM-backed modular pixel-art face & UI icon bitmaps (~210 KB total PSRAM) */
 lv_image_dsc_t s_eyes_dsc[FACE_EYE_COUNT];
 lv_image_dsc_t s_mouths_dsc[FACE_MOUTH_COUNT];
 lv_image_dsc_t s_nose_dsc;
 lv_image_dsc_t s_blush_dsc;
 lv_image_dsc_t s_whisker_dsc;
-lv_image_dsc_t s_carrot_sm_dsc;  /* 24x24 wallet icon */
+lv_image_dsc_t s_carrot_sm_dsc;  /* 24x24 wallet / cost icon */
 lv_image_dsc_t s_carrot_lg_dsc;  /* 36x36 eating prop */
 lv_image_dsc_t s_star_sm_dsc;    /* 24x24 wallet icon */
 lv_image_dsc_t s_brush_dsc;
 lv_image_dsc_t s_zzz_dsc;
 lv_image_dsc_t s_sparkle_lg_dsc;
 lv_image_dsc_t s_sparkle_sm_dsc;
+lv_image_dsc_t s_ui_ico_dsc[UI_ICO_COUNT];
 bool s_assets_ready = false;
 
 /* Shared outer ring (diameter = 2 * kSafeR) + connectivity dot + notice pill */
@@ -148,16 +189,17 @@ lv_obj_t *s_wallet_stars_lbl = nullptr;
 lv_obj_t *s_chin_timer = nullptr;
 lv_obj_t *s_chin_done_btn = nullptr;
 lv_obj_t *s_chin_caption = nullptr;
+lv_obj_t *s_listen_pill = nullptr;
 lv_obj_t *s_face_dots = nullptr;
 
-/* v0.6 big-target child UI: whole-face gestures + half-circle action segments */
-lv_obj_t *s_top_caption = nullptr;   /* one short line above the eyes (NO_CARROTS) */
-lv_obj_t *s_home_seg = nullptr;      /* NO_CARROTS: full-width bottom "Về màn chính" */
-lv_obj_t *s_pause_layer = nullptr;   /* story paused: Nói | Đổi halves + "Chạm để nghe" pill */
+/* v0.6.1 pastel big-target child UI */
+lv_obj_t *s_top_caption = nullptr;   /* short line above the eyes (NO_CARROTS) */
+lv_obj_t *s_home_seg = nullptr;      /* NO_CARROTS: plush Về nhà pill + big bottom hit zone */
+lv_obj_t *s_pause_layer = nullptr;   /* story paused: Nói | Đổi pastel beans + Chạm nghe cloud */
 lv_obj_t *s_resume_pill = nullptr;
-lv_obj_t *s_play_hint = nullptr;     /* gesture cheat-sheet for the first few stories */
-lv_obj_t *s_flash = nullptr;         /* big centre feedback bubble (pause/play/next/volume/talk) */
-lv_obj_t *s_flash_ico = nullptr;
+lv_obj_t *s_play_hint = nullptr;     /* translucent gesture cheat-sheet below mouth */
+lv_obj_t *s_flash = nullptr;         /* small cute feedback bubble near mouth */
+lv_obj_t *s_flash_ico = nullptr;     /* pixel-art icon image inside feedback bubble */
 lv_obj_t *s_flash_lbl = nullptr;
 int64_t s_flash_until_us = 0;
 int64_t s_hint_until_us = 0;
@@ -167,7 +209,7 @@ int64_t s_switch_opened_us = 0;
 bool s_touch_moved = false;
 bool s_long_fired = false;
 
-/* Story-Switch Confirm: two big lower halves (left = Đổi, right = Nghe tiếp) */
+/* Story-Switch Confirm: two pastel plush beans (left = Đổi -1🥕, right = Nghe tiếp) */
 lv_obj_t *s_switch_modal = nullptr;
 lv_obj_t *s_switch_wallet_lbl = nullptr;
 
@@ -175,14 +217,16 @@ lv_obj_t *s_switch_wallet_lbl = nullptr;
 lv_obj_t *s_ota_pct_lbl = nullptr;
 lv_obj_t *s_ota_ver_lbl = nullptr;
 
-/* Normal Parent Screen widgets (reached via swipe left) */
+/* Parent Screen widgets (reached via swipe left) */
 lv_obj_t *s_parent_hdr = nullptr;
 lv_obj_t *s_parent_hold_hint = nullptr;
 lv_obj_t *s_ptab_missions = nullptr;
 lv_obj_t *s_ptab_wallet = nullptr;
 lv_obj_t *s_ptab_system = nullptr;
-lv_obj_t *s_pbtn_tab[3] = {};
+lv_obj_t *s_pbtn_tab_vis[3] = {};
+lv_obj_t *s_pbtn_tab_lbl[3] = {};
 int s_parent_active_tab = 0;
+bool s_parent_pending_hdr = false;
 app_mode_t s_parent_return_mode = APP_MODE_IDLE;
 
 lv_obj_t *s_p_approve_box = nullptr;
@@ -324,12 +368,32 @@ void init_face_assets(void)
     if (!expand_rect_bitmap(kFacePart_SPARKLE, FACE_PART_SPARKLE_W, FACE_PART_SPARKLE_H, 3, &s_sparkle_lg_dsc)) return;
     if (!expand_rect_bitmap(kFacePart_SPARKLE, FACE_PART_SPARKLE_W, FACE_PART_SPARKLE_H, 2, &s_sparkle_sm_dsc)) return;
 
+    struct IconSrc { const uint8_t *src; int w; int h; };
+    const IconSrc kIcons[UI_ICO_COUNT] = {
+        {kFacePart_ICO_PLAY, FACE_PART_ICO_PLAY_W, FACE_PART_ICO_PLAY_H},
+        {kFacePart_ICO_PAUSE, FACE_PART_ICO_PAUSE_W, FACE_PART_ICO_PAUSE_H},
+        {kFacePart_ICO_MIC, FACE_PART_ICO_MIC_W, FACE_PART_ICO_MIC_H},
+        {kFacePart_ICO_NEXT, FACE_PART_ICO_NEXT_W, FACE_PART_ICO_NEXT_H},
+        {kFacePart_ICO_PREV, FACE_PART_ICO_PREV_W, FACE_PART_ICO_PREV_H},
+        {kFacePart_ICO_CHECK, FACE_PART_ICO_CHECK_W, FACE_PART_ICO_CHECK_H},
+        {kFacePart_ICO_HOME, FACE_PART_ICO_HOME_W, FACE_PART_ICO_HOME_H},
+        {kFacePart_ICO_VOL_HI, FACE_PART_ICO_VOL_HI_W, FACE_PART_ICO_VOL_HI_H},
+        {kFacePart_ICO_VOL_LO, FACE_PART_ICO_VOL_LO_W, FACE_PART_ICO_VOL_LO_H},
+        {kFacePart_ICO_VOL_MUTE, FACE_PART_ICO_VOL_MUTE_W, FACE_PART_ICO_VOL_MUTE_H},
+        {kFacePart_ICO_ARROWS_LR, FACE_PART_ICO_ARROWS_LR_W, FACE_PART_ICO_ARROWS_LR_H},
+        {kFacePart_ICO_ARROWS_UD, FACE_PART_ICO_ARROWS_UD_W, FACE_PART_ICO_ARROWS_UD_H},
+    };
+    for (int i = 0; i < UI_ICO_COUNT; i++) {
+        if (!expand_rect_bitmap(kIcons[i].src, kIcons[i].w, kIcons[i].h, 2, &s_ui_ico_dsc[i])) return;
+        total += s_ui_ico_dsc[i].data_size;
+    }
+
     total += s_nose_dsc.data_size + s_blush_dsc.data_size + s_whisker_dsc.data_size +
              s_carrot_sm_dsc.data_size + s_carrot_lg_dsc.data_size + s_star_sm_dsc.data_size +
              s_brush_dsc.data_size + s_zzz_dsc.data_size + s_sparkle_lg_dsc.data_size +
              s_sparkle_sm_dsc.data_size;
     s_assets_ready = true;
-    ESP_LOGI(TAG, "Bunny Face pixel assets ready in PSRAM (%u KB, safe_r=%d px, free PSRAM=%u KB)",
+    ESP_LOGI(TAG, "Bunny Face + UI pixel assets ready in PSRAM (%u KB, safe_r=%d px, free PSRAM=%u KB)",
              (unsigned)(total / 1024), kSafeR,
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
 }
@@ -364,29 +428,6 @@ lv_obj_t *make_fullscreen_layer(lv_obj_t *parent)
     return cont;
 }
 
-void style_pressable(lv_obj_t *btn, lv_color_t bg);
-
-lv_obj_t *create_pill_btn(lv_obj_t *parent, int w, int h, lv_color_t bg, const char *text,
-                          lv_color_t fg, lv_obj_t **lbl_out = nullptr, const lv_font_t *font = nullptr)
-{
-    lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_set_size(btn, w, h);
-    lv_obj_set_style_radius(btn, h / 2, 0);
-    lv_obj_set_style_bg_color(btn, bg, 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(btn, 0, 0);
-    lv_obj_set_style_pad_all(btn, 4, 0);
-    style_pressable(btn, bg);
-
-    lv_obj_t *lbl = lv_label_create(btn);
-    lv_label_set_text(lbl, text);
-    lv_obj_set_style_text_font(lbl, font ? font : &f16, 0);
-    lv_obj_set_style_text_color(lbl, fg, 0);
-    lv_obj_center(lbl);
-    if (lbl_out) *lbl_out = lbl;
-    return btn;
-}
-
 /* Short UI tick on press. Skipped while the speaker is owned by a story (playing or paused),
  * the mic is open, or OTA runs - audio_hw never waits behind those sessions. */
 void play_tick_sound(void)
@@ -404,13 +445,110 @@ void on_any_btn_pressed(lv_event_t *)
     play_tick_sound();
 }
 
-/* Pressed-state feedback: darker colour + 4 px "push" + tick sound. */
-void style_pressable(lv_obj_t *btn, lv_color_t bg)
+/* Soft plush pastel styling: rounded pill/bean, subtle 2 px border, crisp bottom tactile
+ * shadow that squishes down smoothly on LV_STATE_PRESSED. */
+void apply_plush_style(lv_obj_t *obj, const PlushStyle &st, int radius, int shadow_dy = 4)
 {
-    lv_obj_set_style_shadow_width(btn, 0, 0);
-    lv_obj_set_style_bg_color(btn, lv_color_darken(bg, LV_OPA_30), LV_STATE_PRESSED);
-    lv_obj_set_style_translate_y(btn, 4, LV_STATE_PRESSED);
+    lv_obj_set_style_radius(obj, radius, 0);
+    lv_obj_set_style_bg_color(obj, st.fill, 0);
+    lv_obj_set_style_bg_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(obj, 2, 0);
+    lv_obj_set_style_border_color(obj, st.border, 0);
+    lv_obj_set_style_border_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_shadow_width(obj, 4, 0);
+    lv_obj_set_style_shadow_ofs_y(obj, shadow_dy, 0);
+    lv_obj_set_style_shadow_spread(obj, 0, 0);
+    lv_obj_set_style_shadow_color(obj, st.shadow, 0);
+    lv_obj_set_style_shadow_opa(obj, LV_OPA_COVER, 0);
+    lv_obj_set_style_pad_all(obj, 0, 0);
+
+    lv_obj_set_style_bg_color(obj, lv_color_darken(st.fill, LV_OPA_10), LV_STATE_PRESSED);
+    lv_obj_set_style_translate_y(obj, shadow_dy > 1 ? shadow_dy - 1 : 2, LV_STATE_PRESSED);
+    lv_obj_set_style_shadow_ofs_y(obj, 1, LV_STATE_PRESSED);
+    lv_obj_set_style_shadow_width(obj, 2, LV_STATE_PRESSED);
+}
+
+lv_obj_t *create_plush_btn(lv_obj_t *parent, int w, int h, const PlushStyle &st, int radius,
+                           int shadow_dy = 4, int ext_click = 6)
+{
+    lv_obj_t *btn = lv_button_create(parent);
+    lv_obj_set_size(btn, w, h);
+    apply_plush_style(btn, st, radius, shadow_dy);
+    lv_obj_clear_flag(btn, LV_OBJ_FLAG_SCROLLABLE);
+    if (ext_click > 0) lv_obj_set_ext_click_area(btn, ext_click);
     lv_obj_add_event_cb(btn, on_any_btn_pressed, LV_EVENT_PRESSED, nullptr);
+    return btn;
+}
+
+lv_obj_t *create_plush_text_btn(lv_obj_t *parent, int w, int h, const PlushStyle &st, const char *text,
+                                lv_color_t fg, lv_obj_t **lbl_out = nullptr, const lv_font_t *font = nullptr,
+                                int radius = -1, int shadow_dy = 4, int ext_click = 6)
+{
+    lv_obj_t *btn = create_plush_btn(parent, w, h, st, radius >= 0 ? radius : h / 2, shadow_dy, ext_click);
+    lv_obj_t *lbl = lv_label_create(btn);
+    lv_label_set_text(lbl, text);
+    lv_obj_set_style_text_font(lbl, font ? font : &f16, 0);
+    lv_obj_set_style_text_color(lbl, fg, 0);
+    lv_obj_center(lbl);
+    if (lbl_out) *lbl_out = lbl;
+    return btn;
+}
+
+/* Soft translucent milk-white cloud pill for hints, speech bubbles, and resume/listening pills. */
+lv_obj_t *create_cloud_pill(lv_obj_t *parent, int w, int h, lv_color_t border_col, int radius = -1)
+{
+    lv_obj_t *pill = lv_obj_create(parent);
+    lv_obj_remove_style_all(pill);
+    if (w > 0) lv_obj_set_width(pill, w);
+    else lv_obj_set_width(pill, LV_SIZE_CONTENT);
+    lv_obj_set_height(pill, h);
+    lv_obj_set_style_radius(pill, radius >= 0 ? radius : h / 2, 0);
+    lv_obj_set_style_bg_color(pill, C_CLOUD, 0);
+    lv_obj_set_style_bg_opa(pill, LV_OPA_90, 0);
+    lv_obj_set_style_border_width(pill, 2, 0);
+    lv_obj_set_style_border_color(pill, border_col, 0);
+    lv_obj_set_style_border_opa(pill, LV_OPA_COVER, 0);
+    lv_obj_set_style_shadow_width(pill, 4, 0);
+    lv_obj_set_style_shadow_ofs_y(pill, 3, 0);
+    lv_obj_set_style_shadow_color(pill, C_CLOUD_SHADOW, 0);
+    lv_obj_set_style_shadow_opa(pill, LV_OPA_60, 0);
+    lv_obj_clear_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+    return pill;
+}
+
+/* Optically centered horizontal flex container for [pixel-art icon] + [1-2 word label]. */
+lv_obj_t *make_centered_row(lv_obj_t *parent, int gap)
+{
+    lv_obj_t *row = lv_obj_create(parent);
+    lv_obj_remove_style_all(row);
+    lv_obj_set_size(row, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
+    lv_obj_set_flex_flow(row, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(row, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(row, gap, 0);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(row, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_center(row);
+    return row;
+}
+
+lv_obj_t *add_ui_icon(lv_obj_t *parent, UiIcon ico)
+{
+    lv_obj_t *im = lv_image_create(parent);
+    if (s_assets_ready && ico >= 0 && ico < UI_ICO_COUNT && s_ui_ico_dsc[ico].data) {
+        lv_image_set_src(im, &s_ui_ico_dsc[ico]);
+    }
+    lv_obj_clear_flag(im, LV_OBJ_FLAG_CLICKABLE);
+    return im;
+}
+
+lv_obj_t *add_row_label(lv_obj_t *parent, const char *text, const lv_font_t *font, lv_color_t fg)
+{
+    lv_obj_t *lbl = lv_label_create(parent);
+    lv_label_set_text(lbl, text);
+    lv_obj_set_style_text_font(lbl, font, 0);
+    lv_obj_set_style_text_color(lbl, fg, 0);
+    return lbl;
 }
 
 /* Fullscreen, transparent, NON-clickable container: taps that miss its children fall
@@ -422,33 +560,48 @@ lv_obj_t *make_passthrough_layer(lv_obj_t *parent)
     return c;
 }
 
-/* Big action segment given in centre-relative coords [x0,x1) x [y0,y1). Must live in a
- * fullscreen parent whose origin is the screen's top-left. */
-lv_obj_t *create_segment_btn(lv_obj_t *parent, int x0, int y0, int x1, int y1, lv_color_t bg, int radius)
+/* Forward outer hit-zone pressed state to its inner visual plush pill so edge taps still
+ * animate the squish + play the tick sound. */
+void on_hit_zone_feedback(lv_event_t *e)
 {
-    lv_obj_t *btn = lv_button_create(parent);
-    lv_obj_set_pos(btn, kCenter + x0, kCenter + y0);
-    lv_obj_set_size(btn, x1 - x0, y1 - y0);
-    lv_obj_set_style_radius(btn, radius, 0);
-    lv_obj_set_style_bg_color(btn, bg, 0);
-    lv_obj_set_style_bg_opa(btn, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(btn, 0, 0);
-    lv_obj_set_style_pad_all(btn, 0, 0);
-    style_pressable(btn, bg);
-    return btn;
+    auto *vis = (lv_obj_t *)lv_event_get_user_data(e);
+    lv_event_code_t code = lv_event_get_code(e);
+    if (code == LV_EVENT_PRESSED) {
+        wake_brightness();
+        play_tick_sound();
+        if (vis) lv_obj_add_state(vis, LV_STATE_PRESSED);
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if (vis) lv_obj_clear_state(vis, LV_STATE_PRESSED);
+    }
 }
 
-/* Place a child label so its centre lands on screen point (px, py) (centre-relative). */
-lv_obj_t *seg_label(lv_obj_t *seg, int x0, int y0, int x1, int y1, int px, int py,
-                    const char *text, const lv_font_t *font, lv_color_t fg)
+/* Invisible edge-reaching hit zone [zx0,zx1) x [zy0,zy1) containing a soft pastel visual pill
+ * centred at (vcx, vcy) of size vw x vh (all coords screen-centre-relative). */
+lv_obj_t *create_hit_zone_plush(lv_obj_t *parent, int zx0, int zy0, int zx1, int zy1,
+                                int vcx, int vcy, int vw, int vh,
+                                const PlushStyle &st, int radius, lv_obj_t **vis_out)
 {
-    lv_obj_t *lbl = lv_label_create(seg);
-    lv_label_set_text(lbl, text);
-    lv_obj_set_style_text_font(lbl, font, 0);
-    lv_obj_set_style_text_color(lbl, fg, 0);
-    lv_obj_set_style_text_align(lbl, LV_TEXT_ALIGN_CENTER, 0);
-    lv_obj_align(lbl, LV_ALIGN_CENTER, px - (x0 + x1) / 2, py - (y0 + y1) / 2);
-    return lbl;
+    lv_obj_t *zone = lv_obj_create(parent);
+    lv_obj_remove_style_all(zone);
+    lv_obj_set_pos(zone, kCenter + zx0, kCenter + zy0);
+    lv_obj_set_size(zone, zx1 - zx0, zy1 - zy0);
+    lv_obj_add_flag(zone, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(zone, LV_OBJ_FLAG_SCROLLABLE);
+    lv_obj_add_flag(zone, LV_OBJ_FLAG_OVERFLOW_VISIBLE);
+
+    lv_obj_t *vis = lv_obj_create(zone);
+    lv_obj_remove_style_all(vis);
+    lv_obj_set_size(vis, vw, vh);
+    lv_obj_set_pos(vis, (vcx - vw / 2) - zx0, (vcy - vh / 2) - zy0);
+    apply_plush_style(vis, st, radius, 4);
+    lv_obj_clear_flag(vis, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(vis, LV_OBJ_FLAG_SCROLLABLE);
+
+    lv_obj_add_event_cb(zone, on_hit_zone_feedback, LV_EVENT_PRESSED, vis);
+    lv_obj_add_event_cb(zone, on_hit_zone_feedback, LV_EVENT_RELEASED, vis);
+    lv_obj_add_event_cb(zone, on_hit_zone_feedback, LV_EVENT_PRESS_LOST, vis);
+    if (vis_out) *vis_out = vis;
+    return zone;
 }
 
 /* Half-width of the visible (safe) circle at height y. */
@@ -458,11 +611,14 @@ int safe_half_width(int y)
     return r2 > 0 ? (int)sqrtf((float)r2) : 0;
 }
 
-void show_flash(const char *sym, const char *text)
+void show_flash(UiIcon ico, const char *text, lv_color_t border_col)
 {
     if (!s_flash) return;
-    lv_label_set_text(s_flash_ico, sym);
+    if (s_assets_ready && ico >= 0 && ico < UI_ICO_COUNT && s_ui_ico_dsc[ico].data) {
+        lv_image_set_src(s_flash_ico, &s_ui_ico_dsc[ico]);
+    }
     lv_label_set_text(s_flash_lbl, text ? text : "");
+    lv_obj_set_style_border_color(s_flash, border_col, 0);
     lv_obj_clear_flag(s_flash, LV_OBJ_FLAG_HIDDEN);
     lv_obj_move_foreground(s_flash);
     s_flash_until_us = esp_timer_get_time() + kFlashUs;
@@ -509,17 +665,17 @@ void save_hint_count(void)
     nvs_close(h);
 }
 
-lv_obj_t *build_page_dots(lv_obj_t *parent, int active_idx, bool light_bg)
+lv_obj_t *build_page_dots(lv_obj_t *parent, int active_idx, bool light_bg, int y_ofs = -1)
 {
     lv_obj_t *bar = lv_obj_create(parent);
     lv_obj_remove_style_all(bar);
     lv_obj_set_size(bar, 32, 8);
-    lv_obj_align(bar, LV_ALIGN_CENTER, 0, kSafeR - 16);
+    lv_obj_align(bar, LV_ALIGN_CENTER, 0, y_ofs >= 0 ? y_ofs : (kSafeR - 18));
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_clear_flag(bar, LV_OBJ_FLAG_CLICKABLE);
 
     lv_color_t active_c = light_bg ? C_ORANGE : C_PEACH;
-    lv_color_t dim_c = light_bg ? lv_color_hex(0xB89F8D) : C_MUTED;
+    lv_color_t dim_c = light_bg ? lv_color_hex(0xC4AE9E) : C_MUTED;
     for (int i = 0; i < 2; i++) {
         lv_obj_t *dot = lv_obj_create(bar);
         lv_obj_remove_style_all(dot);
@@ -560,6 +716,18 @@ void execute_hold_action(HoldAction act)
     }
 }
 
+void update_parent_header(void)
+{
+    if (!s_parent_hdr) return;
+    if (s_parent_active_tab == 0) {
+        lv_label_set_text(s_parent_hdr, s_parent_pending_hdr ? "Phụ huynh • Duyệt" : "Phụ huynh • Việc");
+    } else if (s_parent_active_tab == 1) {
+        lv_label_set_text(s_parent_hdr, "Phụ huynh • Ví");
+    } else {
+        lv_label_set_text(s_parent_hdr, "Phụ huynh • Máy");
+    }
+}
+
 void select_parent_tab(int tab)
 {
     cancel_parent_hold();
@@ -568,16 +736,16 @@ void select_parent_tab(int tab)
     for (int i = 0; i < 3; i++) {
         if (i == tab) {
             lv_obj_clear_flag(tabs[i], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_set_style_bg_color(s_pbtn_tab[i], C_PEACH, 0);
-            lv_obj_set_style_text_color(lv_obj_get_child(s_pbtn_tab[i], 0), C_BG_DARK, 0);
+            lv_obj_set_style_bg_opa(s_pbtn_tab_vis[i], LV_OPA_COVER, 0);
+            lv_obj_set_style_bg_color(s_pbtn_tab_vis[i], kStyleCarrot.fill, 0);
+            lv_obj_set_style_text_color(s_pbtn_tab_lbl[i], C_INK_DARK, 0);
         } else {
             lv_obj_add_flag(tabs[i], LV_OBJ_FLAG_HIDDEN);
-            lv_obj_set_style_bg_color(s_pbtn_tab[i], C_CARD_SOFT, 0);
-            lv_obj_set_style_text_color(lv_obj_get_child(s_pbtn_tab[i], 0), C_CREAM, 0);
+            lv_obj_set_style_bg_opa(s_pbtn_tab_vis[i], LV_OPA_TRANSP, 0);
+            lv_obj_set_style_text_color(s_pbtn_tab_lbl[i], C_CREAM, 0);
         }
     }
-    static const char *kHeaders[3] = {"Phụ Huynh • Nhiệm Vụ", "Phụ Huynh • Ví Cà Rốt", "Phụ Huynh • Hệ Thống"};
-    lv_label_set_text(s_parent_hdr, kHeaders[tab]);
+    update_parent_header();
 }
 
 void open_parent_screen(app_mode_t from_mode)
@@ -639,12 +807,14 @@ void on_face_tapped(lv_event_t *)
         break;
     case APP_MODE_PLAYING: {
         wake_brightness();
-        if (switch_confirm_is_open()) return; /* only the two big halves act */
+        if (switch_confirm_is_open()) return; /* only the two big beans act */
         if (!accept_tap()) return;
         if (was_dim) return;                  /* first tap on a dimmed screen only wakes it */
         audio_player_toggle_pause();
         bool paused = snap_play_paused();
-        show_flash(paused ? LV_SYMBOL_PAUSE : LV_SYMBOL_PLAY, paused ? "Dừng" : "Nghe tiếp");
+        show_flash(paused ? UI_ICO_PAUSE : UI_ICO_PLAY,
+                   paused ? "Dừng" : "Nghe tiếp",
+                   paused ? kStyleCarrot.border : kStyleMint.border);
         break;
     }
     default:
@@ -667,14 +837,16 @@ void on_face_long_pressed(lv_event_t *)
     s_swipe_handled = true;
     s_last_tap_us = esp_timer_get_time();
     wake_brightness();
-    show_flash(LV_SYMBOL_AUDIO, "Bé nói đi!");
+    show_flash(UI_ICO_MIC, "Bé nói đi!", kStyleBlush.border);
     voice_vad_trigger();
 }
 
 void request_story_switch(bool prev)
 {
     bool has_prev = prev && voice_vad_has_prev_story();
-    show_flash(prev ? LV_SYMBOL_PREV : LV_SYMBOL_NEXT, has_prev ? "Truyện trước" : "Truyện khác");
+    show_flash(prev ? UI_ICO_PREV : UI_ICO_NEXT,
+               has_prev ? "Truyện trước" : "Truyện khác",
+               kStyleCarrot.border);
     if (prev) mission_mgr_request_prev_story();
     else mission_mgr_request_next_story();
 }
@@ -685,7 +857,8 @@ void adjust_volume_with_flash(int delta)
     int v = app_state_get_volume();
     char buf[16];
     snprintf(buf, sizeof(buf), "%d%%", v);
-    show_flash(v >= 50 ? LV_SYMBOL_VOLUME_MAX : (v > 0 ? LV_SYMBOL_VOLUME_MID : LV_SYMBOL_MUTE), buf);
+    UiIcon ico = v >= 50 ? UI_ICO_VOL_HI : (v > 0 ? UI_ICO_VOL_LO : UI_ICO_VOL_MUTE);
+    show_flash(ico, buf, kStyleSky.border);
 }
 
 void on_paused_talk(lv_event_t *)
@@ -877,18 +1050,9 @@ void build_face_layer(lv_obj_t *scr)
         lv_obj_add_flag(s_prop_sparkles[i], LV_OBJ_FLAG_HIDDEN);
     }
 
-    /* Minimal Chin Wallet Pill (carrot + star) */
-    s_chin_wallet = lv_obj_create(s_face_layer);
-    lv_obj_set_size(s_chin_wallet, 132, 28);
-    lv_obj_align(s_chin_wallet, LV_ALIGN_CENTER, 0, 102);
-    lv_obj_set_style_radius(s_chin_wallet, 14, 0);
-    lv_obj_set_style_bg_color(s_chin_wallet, C_FUR_PILL, 0);
-    lv_obj_set_style_bg_opa(s_chin_wallet, LV_OPA_90, 0);
-    lv_obj_set_style_border_width(s_chin_wallet, 1, 0);
-    lv_obj_set_style_border_color(s_chin_wallet, C_FUR_BORDER, 0);
-    lv_obj_set_style_pad_all(s_chin_wallet, 0, 0);
-    lv_obj_clear_flag(s_chin_wallet, LV_OBJ_FLAG_SCROLLABLE);
-    lv_obj_clear_flag(s_chin_wallet, LV_OBJ_FLAG_CLICKABLE);
+    /* Minimal Chin Wallet Pill (carrot + star) matching the soft cloud pill style */
+    s_chin_wallet = create_cloud_pill(s_face_layer, 134, 30, C_CLOUD_BORDER, 15);
+    lv_obj_align(s_chin_wallet, LV_ALIGN_CENTER, 0, 100);
 
     lv_obj_t *ic_c = lv_image_create(s_chin_wallet);
     if (s_assets_ready) lv_image_set_src(ic_c, &s_carrot_sm_dsc);
@@ -915,7 +1079,7 @@ void build_face_layer(lv_obj_t *scr)
     lv_label_set_text(s_chin_timer, "00:00");
     lv_obj_set_style_text_font(s_chin_timer, &lv_font_montserrat_28, 0);
     lv_obj_set_style_text_color(s_chin_timer, C_INK, 0);
-    lv_obj_align(s_chin_timer, LV_ALIGN_CENTER, 0, -(kSafeR - 40));
+    lv_obj_align(s_chin_timer, LV_ALIGN_CENTER, 0, -(kSafeR - 46));
     lv_obj_add_flag(s_chin_timer, LV_OBJ_FLAG_HIDDEN);
 
     /* Short Chin Caption (kept compact inside safe radius) */
@@ -929,171 +1093,171 @@ void build_face_layer(lv_obj_t *scr)
     lv_obj_align(s_chin_caption, LV_ALIGN_CENTER, 0, 108);
     lv_obj_add_flag(s_chin_caption, LV_OBJ_FLAG_HIDDEN);
 
-    /* One short, big line above the eyes */
+    /* Floating listening cloud pill: [mic] Bé nói đi! */
+    s_listen_pill = create_cloud_pill(s_face_layer, 164, 44, kStyleMint.border, 22);
+    lv_obj_align(s_listen_pill, LV_ALIGN_CENTER, 0, 88);
+    lv_obj_add_flag(s_listen_pill, LV_OBJ_FLAG_HIDDEN);
+    {
+        lv_obj_t *row = make_centered_row(s_listen_pill, 7);
+        add_ui_icon(row, UI_ICO_MIC);
+        add_row_label(row, "Bé nói đi!", &f16, C_INK);
+    }
+
+    /* One short, clear line above the eyes (NO_CARROTS) */
     s_top_caption = lv_label_create(s_face_layer);
     lv_label_set_text(s_top_caption, "");
-    lv_obj_set_width(s_top_caption, 2 * safe_half_width(kSafeR - 30) - 8);
+    lv_obj_set_width(s_top_caption, 2 * safe_half_width(kSafeR - 36) - 8);
     lv_label_set_long_mode(s_top_caption, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_style_text_align(s_top_caption, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_top_caption, &f20, 0);
     lv_obj_set_style_text_color(s_top_caption, C_INK, 0);
-    lv_obj_align(s_top_caption, LV_ALIGN_CENTER, 0, -(kSafeR - 42));
+    lv_obj_align(s_top_caption, LV_ALIGN_CENTER, 0, -(kSafeR - 46));
     lv_obj_add_flag(s_top_caption, LV_OBJ_FLAG_HIDDEN);
 
-    /* Full-width bottom segments: "Xong rồi!" (task) and "Về màn chính" (no carrots).
-     * Visible part ~260 x 100 px inside the shell; the touch area runs to the screen edge. */
-    const int seg_cy = (kBottomSegTop + kSafeR) / 2 - 4;
-    s_chin_done_btn = create_segment_btn(s_face_layer, -kCenter, kBottomSegTop, kCenter, kCenter, C_MINT, 36);
-    seg_label(s_chin_done_btn, -kCenter, kBottomSegTop, kCenter, kCenter, 0, seg_cy - 14,
-              LV_SYMBOL_OK, &lv_font_montserrat_28, C_BG_DARK);
-    seg_label(s_chin_done_btn, -kCenter, kBottomSegTop, kCenter, kCenter, 0, seg_cy + 16,
-              "Xong rồi!", &f20, C_BG_DARK);
-    lv_obj_add_event_cb(s_chin_done_btn, on_task_done_clicked, LV_EVENT_CLICKED, nullptr);
-    lv_obj_add_flag(s_chin_done_btn, LV_OBJ_FLAG_HIDDEN);
+    /* Single big plush pastel pills (196x62 visible >=140 px) wrapped in invisible
+     * full-width bottom hit zones (~291x116 px visible touch target): "Xong rồi!" & "Về nhà". */
+    {
+        lv_obj_t *done_vis = nullptr;
+        s_chin_done_btn = create_hit_zone_plush(
+            s_face_layer, -kCenter, kBottomHitTop, kCenter, kCenter,
+            0, 74, 196, 62, kStyleMint, 31, &done_vis);
+        lv_obj_t *row = make_centered_row(done_vis, 8);
+        add_ui_icon(row, UI_ICO_CHECK);
+        add_row_label(row, "Xong rồi!", &f20, C_INK_DARK);
+        lv_obj_add_event_cb(s_chin_done_btn, on_task_done_clicked, LV_EVENT_CLICKED, nullptr);
+        lv_obj_add_flag(s_chin_done_btn, LV_OBJ_FLAG_HIDDEN);
 
-    s_home_seg = create_segment_btn(s_face_layer, -kCenter, kBottomSegTop, kCenter, kCenter, C_PEACH, 36);
-    seg_label(s_home_seg, -kCenter, kBottomSegTop, kCenter, kCenter, 0, seg_cy - 14,
-              LV_SYMBOL_HOME, &lv_font_montserrat_28, C_BG_DARK);
-    seg_label(s_home_seg, -kCenter, kBottomSegTop, kCenter, kCenter, 0, seg_cy + 16,
-              "Về màn chính", &f20, C_BG_DARK);
-    lv_obj_add_event_cb(s_home_seg, on_home_clicked, LV_EVENT_CLICKED, nullptr);
-    lv_obj_add_flag(s_home_seg, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_t *home_vis = nullptr;
+        s_home_seg = create_hit_zone_plush(
+            s_face_layer, -kCenter, kBottomHitTop, kCenter, kCenter,
+            0, 74, 196, 62, kStyleCarrot, 31, &home_vis);
+        lv_obj_t *hrow = make_centered_row(home_vis, 8);
+        add_ui_icon(hrow, UI_ICO_HOME);
+        add_row_label(hrow, "Về nhà", &f20, C_INK_DARK);
+        lv_obj_add_event_cb(s_home_seg, on_home_clicked, LV_EVENT_CLICKED, nullptr);
+        lv_obj_add_flag(s_home_seg, LV_OBJ_FLAG_HIDDEN);
+    }
 
-    /* Story paused: tap the face (top) = continue; two big halves below = Nói | Đổi */
+    /* Story paused: full smiling face visible; tap upper face = resume; two soft pastel bean
+     * buttons below (Nói | Đổi) wrapped in edge-reaching ~145x124 px hit zones. */
     s_pause_layer = make_passthrough_layer(s_face_layer);
     lv_obj_add_flag(s_pause_layer, LV_OBJ_FLAG_HIDDEN);
     {
-        const int half = kSegGap / 2;
-        const int lcy = (kSplitTop + kSafeR) / 2 - 6;
-        const int lcx = (safe_half_width(lcy) + half) / 2 + 4;
-        lv_obj_t *b_talk = create_segment_btn(s_pause_layer, -kCenter, kSplitTop, -half, kCenter, C_PEACH, 40);
-        seg_label(b_talk, -kCenter, kSplitTop, -half, kCenter, -lcx, lcy - 16, LV_SYMBOL_AUDIO, &lv_font_montserrat_28, C_BG_DARK);
-        seg_label(b_talk, -kCenter, kSplitTop, -half, kCenter, -lcx, lcy + 16, "Nói", &f20, C_BG_DARK);
+        lv_obj_t *talk_vis = nullptr;
+        lv_obj_t *b_talk = create_hit_zone_plush(
+            s_pause_layer, -kCenter, kSplitHitTop, -2, kCenter,
+            -61, 66, 112, 64, kStyleBlush, 28, &talk_vis);
+        lv_obj_t *ti = add_ui_icon(talk_vis, UI_ICO_MIC);
+        lv_obj_align(ti, LV_ALIGN_CENTER, 0, -12);
+        lv_obj_t *tl = add_row_label(talk_vis, "Nói", &f20, C_INK_DARK);
+        lv_obj_align(tl, LV_ALIGN_CENTER, 0, 14);
         lv_obj_add_event_cb(b_talk, on_paused_talk, LV_EVENT_CLICKED, nullptr);
 
-        lv_obj_t *b_next = create_segment_btn(s_pause_layer, half, kSplitTop, kCenter, kCenter, C_SKY, 40);
-        seg_label(b_next, half, kSplitTop, kCenter, kCenter, lcx, lcy - 16, LV_SYMBOL_NEXT, &lv_font_montserrat_28, C_BG_DARK);
-        seg_label(b_next, half, kSplitTop, kCenter, kCenter, lcx, lcy + 16, "Đổi", &f20, C_BG_DARK);
+        lv_obj_t *next_vis = nullptr;
+        lv_obj_t *b_next = create_hit_zone_plush(
+            s_pause_layer, 2, kSplitHitTop, kCenter, kCenter,
+            61, 66, 112, 64, kStyleCarrot, 28, &next_vis);
+        lv_obj_t *ni = add_ui_icon(next_vis, UI_ICO_NEXT);
+        lv_obj_align(ni, LV_ALIGN_CENTER, 0, -12);
+        lv_obj_t *nl = add_row_label(next_vis, "Đổi", &f20, C_INK_DARK);
+        lv_obj_align(nl, LV_ALIGN_CENTER, 0, 14);
         lv_obj_add_event_cb(b_next, on_paused_next, LV_EVENT_CLICKED, nullptr);
 
-        s_resume_pill = lv_obj_create(s_pause_layer);
-        lv_obj_remove_style_all(s_resume_pill);
-        lv_obj_set_size(s_resume_pill, 168, 38);
-        lv_obj_set_style_radius(s_resume_pill, 19, 0);
-        lv_obj_set_style_bg_color(s_resume_pill, C_INK, 0);
-        lv_obj_set_style_bg_opa(s_resume_pill, LV_OPA_80, 0);
-        lv_obj_align(s_resume_pill, LV_ALIGN_CENTER, 0, -(kSafeR - 44));
-        lv_obj_clear_flag(s_resume_pill, LV_OBJ_FLAG_CLICKABLE);
-        lv_obj_t *rl = lv_label_create(s_resume_pill);
-        lv_label_set_text(rl, LV_SYMBOL_PLAY "  Chạm để nghe");
-        lv_obj_set_style_text_font(rl, &f16, 0);
-        lv_obj_set_style_text_color(rl, C_CREAM, 0);
-        lv_obj_center(rl);
+        s_resume_pill = create_cloud_pill(s_pause_layer, 148, 34, kStyleMint.border, 17);
+        lv_obj_align(s_resume_pill, LV_ALIGN_CENTER, 0, -(kSafeR - 42));
+        lv_obj_t *rrow = make_centered_row(s_resume_pill, 5);
+        add_ui_icon(rrow, UI_ICO_PLAY);
+        add_row_label(rrow, "Chạm nghe", &f16, C_INK);
     }
 
-    /* Gesture cheat-sheet for the first few stories (2 x 2, icon + 1-2 words) */
-    s_play_hint = lv_obj_create(s_face_layer);
-    lv_obj_remove_style_all(s_play_hint);
-    lv_obj_set_size(s_play_hint, 236, 72);
-    lv_obj_set_style_radius(s_play_hint, 26, 0);
-    lv_obj_set_style_bg_color(s_play_hint, C_FUR_PILL, 0);
-    lv_obj_set_style_bg_opa(s_play_hint, LV_OPA_COVER, 0);
-    lv_obj_set_style_border_width(s_play_hint, 2, 0);
-    lv_obj_set_style_border_color(s_play_hint, C_FUR_BORDER, 0);
-    lv_obj_align(s_play_hint, LV_ALIGN_CENTER, 0, 58);
-    lv_obj_clear_flag(s_play_hint, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_clear_flag(s_play_hint, LV_OBJ_FLAG_SCROLLABLE);
+    /* Translucent gesture cheat-sheet for the first few stories (below mouth, pixel icons + 1 word) */
+    s_play_hint = create_cloud_pill(s_face_layer, 204, 62, C_CLOUD_BORDER, 26);
+    lv_obj_align(s_play_hint, LV_ALIGN_CENTER, 0, 79);
     lv_obj_add_flag(s_play_hint, LV_OBJ_FLAG_HIDDEN);
     {
-        static const char *kHint[4] = {
-            LV_SYMBOL_PAUSE " Chạm: Dừng",
-            LV_SYMBOL_AUDIO " Giữ: Nói",
-            LV_SYMBOL_LEFT LV_SYMBOL_RIGHT " Đổi truyện",
-            LV_SYMBOL_UP LV_SYMBOL_DOWN " To / nhỏ",
+        struct HintItem { UiIcon ico; const char *txt; int ix; int iy; };
+        const HintItem kItems[4] = {
+            {UI_ICO_PAUSE,     "Dừng", -68, -14},
+            {UI_ICO_MIC,       "Nói",   20, -14},
+            {UI_ICO_ARROWS_LR, "Đổi",  -68,  14},
+            {UI_ICO_ARROWS_UD, "Loa",   20,  14},
         };
-        static const int kHx[4] = {-58, 58, -58, 58};
-        static const int kHy[4] = {-17, -17, 17, 17};
         for (int i = 0; i < 4; i++) {
-            lv_obj_t *l = lv_label_create(s_play_hint);
-            lv_label_set_text(l, kHint[i]);
-            lv_obj_set_style_text_font(l, &f16, 0);
-            lv_obj_set_style_text_color(l, C_INK, 0);
-            lv_obj_align(l, LV_ALIGN_CENTER, kHx[i], kHy[i]);
+            lv_obj_t *im = add_ui_icon(s_play_hint, kItems[i].ico);
+            lv_obj_align(im, LV_ALIGN_CENTER, kItems[i].ix, kItems[i].iy);
+            lv_obj_t *l = add_row_label(s_play_hint, kItems[i].txt, &f16, C_INK);
+            lv_obj_align(l, LV_ALIGN_LEFT_MID, 102 + kItems[i].ix + 18, kItems[i].iy);
         }
     }
 
     /* Discoverable 2-page indicator dots */
     s_face_dots = build_page_dots(s_face_layer, 0, true);
 
-    /* Big centre feedback bubble (top-most in the face layer) */
-    s_flash = lv_obj_create(s_face_layer);
-    lv_obj_remove_style_all(s_flash);
-    lv_obj_set_size(s_flash, 116, 116);
-    lv_obj_set_style_radius(s_flash, LV_RADIUS_CIRCLE, 0);
-    lv_obj_set_style_bg_color(s_flash, C_INK, 0);
-    lv_obj_set_style_bg_opa(s_flash, LV_OPA_80, 0);
-    lv_obj_align(s_flash, LV_ALIGN_CENTER, 0, -6);
-    lv_obj_clear_flag(s_flash, LV_OBJ_FLAG_CLICKABLE);
+    /* Small cute floating feedback bubble near the mouth/chin (never hides eyes or nose) */
+    s_flash = create_cloud_pill(s_face_layer, 0, 44, kStyleCarrot.border, 22);
+    lv_obj_set_style_min_width(s_flash, 124, 0);
+    lv_obj_set_style_pad_hor(s_flash, 16, 0);
+    lv_obj_set_flex_flow(s_flash, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_flash, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(s_flash, 7, 0);
+    lv_obj_align(s_flash, LV_ALIGN_CENTER, 0, 87);
     lv_obj_add_flag(s_flash, LV_OBJ_FLAG_HIDDEN);
-    s_flash_ico = lv_label_create(s_flash);
-    lv_label_set_text(s_flash_ico, LV_SYMBOL_PAUSE);
-    lv_obj_set_style_text_font(s_flash_ico, &lv_font_montserrat_28, 0);
-    lv_obj_set_style_text_color(s_flash_ico, C_CREAM, 0);
-    lv_obj_align(s_flash_ico, LV_ALIGN_CENTER, 0, -14);
-    s_flash_lbl = lv_label_create(s_flash);
-    lv_label_set_text(s_flash_lbl, "");
-    lv_obj_set_style_text_font(s_flash_lbl, &f16, 0);
-    lv_obj_set_style_text_color(s_flash_lbl, C_CREAM, 0);
-    lv_obj_align(s_flash_lbl, LV_ALIGN_CENTER, 0, 22);
+    s_flash_ico = add_ui_icon(s_flash, UI_ICO_PAUSE);
+    s_flash_lbl = add_row_label(s_flash, "Dừng", &f16, C_INK);
 }
 
 void build_switch_confirm_modal(lv_obj_t *scr)
 {
-    /* Fullscreen tap-absorber: while open, ONLY the two big halves act (no accidental pause).
-     * The bunny's eyes stay visible between the question and the halves. */
+    /* Fullscreen tap-absorber: while open, ONLY the two pastel bean buttons act (no accidental
+     * pause). The bunny's full smiling face stays visible between the header and the beans. */
     s_switch_modal = make_fullscreen_layer(scr);
     lv_obj_add_flag(s_switch_modal, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_add_flag(s_switch_modal, LV_OBJ_FLAG_HIDDEN);
 
     lv_obj_t *msg = lv_label_create(s_switch_modal);
-    lv_label_set_text(msg, "Đổi truyện khác?");
+    lv_label_set_text(msg, "Đổi truyện?");
     lv_obj_set_style_text_font(msg, &f20, 0);
     lv_obj_set_style_text_color(msg, C_INK, 0);
-    lv_obj_align(msg, LV_ALIGN_CENTER, 0, -(kSafeR - 42));
+    lv_obj_align(msg, LV_ALIGN_CENTER, 0, -(kSafeR - 36));
 
-    s_switch_wallet_lbl = lv_label_create(s_switch_modal);
-    lv_label_set_text(s_switch_wallet_lbl, "Tốn 1 cà rốt • còn 5");
-    lv_obj_set_style_text_font(s_switch_wallet_lbl, &f16, 0);
-    lv_obj_set_style_text_color(s_switch_wallet_lbl, C_ORANGE, 0);
-    lv_obj_align(s_switch_wallet_lbl, LV_ALIGN_CENTER, 0, -(kSafeR - 66));
+    /* Centered [carrot] Còn N subtitle */
+    lv_obj_t *wrow = make_centered_row(s_switch_modal, 5);
+    lv_obj_align(wrow, LV_ALIGN_CENTER, 0, -(kSafeR - 60));
+    lv_obj_t *wico = lv_image_create(wrow);
+    if (s_assets_ready) lv_image_set_src(wico, &s_carrot_sm_dsc);
+    lv_obj_clear_flag(wico, LV_OBJ_FLAG_CLICKABLE);
+    s_switch_wallet_lbl = add_row_label(wrow, "Còn 5", &f16, C_ORANGE);
 
-    const int half = kSegGap / 2;
-    /* 3-line content (icon / word / cost) kept well inside the rim ring */
-    const int lcy = (kSplitTop + kSafeR) / 2 - 12;
-    const int lcx = (safe_half_width(lcy) + half) / 2 - 6;
+    /* Left: Carrot Apricot bean (Đổi -1 carrot), hit zone 145x124 px */
+    lv_obj_t *yes_vis = nullptr;
+    lv_obj_t *btn_yes = create_hit_zone_plush(
+        s_switch_modal, -kCenter, kSplitHitTop, -2, kCenter,
+        -61, 68, 112, 64, kStyleCarrot, 28, &yes_vis);
+    {
+        lv_obj_t *top_row = make_centered_row(yes_vis, 3);
+        lv_obj_align(top_row, LV_ALIGN_CENTER, 0, -13);
+        add_ui_icon(top_row, UI_ICO_NEXT);
+        add_row_label(top_row, "-1", &f16, C_ORANGE);
+        lv_obj_t *ci = lv_image_create(top_row);
+        if (s_assets_ready) lv_image_set_src(ci, &s_carrot_sm_dsc);
+        lv_obj_clear_flag(ci, LV_OBJ_FLAG_CLICKABLE);
 
-    lv_obj_t *btn_yes = create_segment_btn(s_switch_modal, -kCenter, kSplitTop, -half, kCenter, C_PEACH, 40);
-    seg_label(btn_yes, -kCenter, kSplitTop, -half, kCenter, -lcx, lcy - 30, LV_SYMBOL_NEXT, &lv_font_montserrat_28, C_BG_DARK);
-    seg_label(btn_yes, -kCenter, kSplitTop, -half, kCenter, -lcx, lcy, "Đổi", &f20, C_BG_DARK);
-    /* "-1 [carrot]" cost badge under the word */
-    lv_obj_t *cost = lv_obj_create(btn_yes);
-    lv_obj_remove_style_all(cost);
-    lv_obj_set_size(cost, 56, 26);
-    lv_obj_clear_flag(cost, LV_OBJ_FLAG_CLICKABLE);
-    lv_obj_align(cost, LV_ALIGN_CENTER, -lcx - (-kCenter - half) / 2, lcy + 24 - (kSplitTop + kCenter) / 2);
-    lv_obj_t *cost_l = lv_label_create(cost);
-    lv_label_set_text(cost_l, "-1");
-    lv_obj_set_style_text_font(cost_l, &f20, 0);
-    lv_obj_set_style_text_color(cost_l, C_BG_DARK, 0);
-    lv_obj_align(cost_l, LV_ALIGN_LEFT_MID, 2, 0);
-    lv_obj_t *cost_i = lv_image_create(cost);
-    if (s_assets_ready) lv_image_set_src(cost_i, &s_carrot_sm_dsc);
-    lv_obj_align(cost_i, LV_ALIGN_RIGHT_MID, 0, 0);
+        lv_obj_t *yl = add_row_label(yes_vis, "Đổi", &f20, C_INK_DARK);
+        lv_obj_align(yl, LV_ALIGN_CENTER, 0, 14);
+    }
     lv_obj_add_event_cb(btn_yes, on_switch_yes, LV_EVENT_CLICKED, nullptr);
 
-    lv_obj_t *btn_no = create_segment_btn(s_switch_modal, half, kSplitTop, kCenter, kCenter, C_MINT, 40);
-    seg_label(btn_no, half, kSplitTop, kCenter, kCenter, lcx, lcy - 30, LV_SYMBOL_PLAY, &lv_font_montserrat_28, C_BG_DARK);
-    seg_label(btn_no, half, kSplitTop, kCenter, kCenter, lcx, lcy + 12, "Nghe\ntiếp", &f20, C_BG_DARK);
+    /* Right: Fresh Mint bean (Nghe tiếp), hit zone 145x124 px */
+    lv_obj_t *no_vis = nullptr;
+    lv_obj_t *btn_no = create_hit_zone_plush(
+        s_switch_modal, 2, kSplitHitTop, kCenter, kCenter,
+        61, 68, 112, 64, kStyleMint, 28, &no_vis);
+    {
+        lv_obj_t *pi = add_ui_icon(no_vis, UI_ICO_PLAY);
+        lv_obj_align(pi, LV_ALIGN_CENTER, 0, -13);
+        lv_obj_t *nl = add_row_label(no_vis, "Nghe tiếp", &f16, C_INK_DARK);
+        lv_obj_align(nl, LV_ALIGN_CENTER, 0, 14);
+    }
     lv_obj_add_event_cb(btn_no, on_switch_no, LV_EVENT_CLICKED, nullptr);
 }
 
@@ -1123,29 +1287,29 @@ void build_ota_view(lv_obj_t *scr)
 
 void build_parent_view(lv_obj_t *scr)
 {
-    /* Normal dark UI inside the safe circle (NOT a face). v0.6: every button >= 58 px tall,
-     * main actions 122 x 64, tabs are a bottom band of 3 big segments. */
+    /* Cozy Twilight Plum Parent UI inside safe circle (harmonizes with bunny's plum outlines
+     * and pastel buttons). Floating pill tab dock sits cleanly inside kSafeR with zero clipping,
+     * backed by invisible edge-reaching hit zones for effortless thumb taps. */
     s_view_parent = make_fullscreen_layer(scr);
     lv_obj_add_flag(s_view_parent, LV_OBJ_FLAG_HIDDEN);
 
     s_parent_hdr = lv_label_create(s_view_parent);
-    lv_label_set_text(s_parent_hdr, "Phụ Huynh • Nhiệm Vụ");
+    lv_label_set_text(s_parent_hdr, "Phụ huynh • Việc");
     lv_obj_set_style_text_font(s_parent_hdr, &f16, 0);
-    lv_obj_set_style_text_color(s_parent_hdr, C_PEACH, 0);
+    lv_obj_set_style_text_color(s_parent_hdr, kStyleCarrot.fill, 0);
     lv_obj_align(s_parent_hdr, LV_ALIGN_CENTER, 0, -(kSafeR - 42));
 
     s_parent_hold_hint = lv_label_create(s_view_parent);
-    lv_label_set_text(s_parent_hold_hint, "Giữ 1.5s xác nhận • Quẹt phải về");
-    lv_obj_set_width(s_parent_hold_hint, 2 * safe_half_width(kSafeR - 54) - 8);
+    lv_label_set_text(s_parent_hold_hint, "Quẹt phải để về");
+    lv_obj_set_width(s_parent_hold_hint, 2 * safe_half_width(kSafeR - 64) - 24);
     lv_label_set_long_mode(s_parent_hold_hint, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_style_text_align(s_parent_hold_hint, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_parent_hold_hint, &f16, 0);
     lv_obj_set_style_text_color(s_parent_hold_hint, C_MUTED, 0);
     lv_obj_align(s_parent_hold_hint, LV_ALIGN_CENTER, 0, -(kSafeR - 64));
 
-    /* Tab bodies are fullscreen pass-through layers so children align to the screen centre. */
     auto make_tab_body = [&](lv_obj_t *parent) { return make_passthrough_layer(parent); };
-    const int bw = 122, bh = 64, bx = 63;
+    const int bw = 114, bh = 56, bx = 62;
 
     /* Tab 0: Missions / Approval */
     s_ptab_missions = make_tab_body(s_view_parent);
@@ -1154,58 +1318,75 @@ void build_parent_view(lv_obj_t *scr)
     lv_obj_add_flag(s_p_approve_box, LV_OBJ_FLAG_HIDDEN);
 
     s_p_approve_lbl = lv_label_create(s_p_approve_box);
-    lv_label_set_text(s_p_approve_lbl, "Chờ duyệt:");
-    lv_obj_set_width(s_p_approve_lbl, 236);
+    lv_label_set_text(s_p_approve_lbl, "Đánh răng");
+    lv_obj_set_width(s_p_approve_lbl, 224);
     lv_label_set_long_mode(s_p_approve_lbl, LV_LABEL_LONG_SCROLL_CIRCULAR);
     lv_obj_set_style_text_align(s_p_approve_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_p_approve_lbl, &f20, 0);
     lv_obj_set_style_text_color(s_p_approve_lbl, C_CREAM, 0);
-    lv_obj_align(s_p_approve_lbl, LV_ALIGN_CENTER, 0, -62);
+    lv_obj_align(s_p_approve_lbl, LV_ALIGN_CENTER, 0, -56);
 
-    lv_obj_t *btn_good = create_pill_btn(s_p_approve_box, bw, bh, C_MINT, "Tốt (+1)", C_BG_DARK, &s_p_approve_good_lbl, &f20);
-    lv_obj_set_style_radius(btn_good, 22, 0);
-    lv_obj_align(btn_good, LV_ALIGN_CENTER, -bx, -6);
+    lv_obj_t *btn_good = create_plush_btn(s_p_approve_box, bw, bh, kStyleMint, 24, 4, 5);
+    lv_obj_align(btn_good, LV_ALIGN_CENTER, -bx, -8);
+    {
+        lv_obj_t *grow = make_centered_row(btn_good, 5);
+        add_ui_icon(grow, UI_ICO_CHECK);
+        s_p_approve_good_lbl = add_row_label(grow, "Tốt +1", &f16, C_INK_DARK);
+    }
     lv_obj_add_event_cb(btn_good, on_sensitive_parent_btn, LV_EVENT_ALL, (void *)(intptr_t)HOLD_APPROVE_GOOD);
 
-    lv_obj_t *btn_bad = create_pill_btn(s_p_approve_box, bw, bh, C_CORAL, "Chưa tốt", C_BG_DARK, nullptr, &f20);
-    lv_obj_set_style_radius(btn_bad, 22, 0);
-    lv_obj_align(btn_bad, LV_ALIGN_CENTER, bx, -6);
+    lv_obj_t *btn_bad = create_plush_text_btn(s_p_approve_box, bw, bh, kStyleRose, "Chưa tốt",
+                                              C_INK_DARK, nullptr, &f16, 24, 4, 5);
+    lv_obj_align(btn_bad, LV_ALIGN_CENTER, bx, -8);
     lv_obj_add_event_cb(btn_bad, on_sensitive_parent_btn, LV_EVENT_ALL, (void *)(intptr_t)HOLD_APPROVE_BAD);
 
-    lv_obj_t *btn_skip = create_pill_btn(s_p_approve_box, 150, 38, C_CARD_SOFT, "Bỏ qua", C_CREAM);
-    lv_obj_align(btn_skip, LV_ALIGN_CENTER, 0, 46);
+    lv_obj_t *btn_skip = lv_button_create(s_p_approve_box);
+    lv_obj_set_size(btn_skip, 116, 30);
+    lv_obj_set_style_radius(btn_skip, 15, 0);
+    lv_obj_set_style_bg_color(btn_skip, C_CARD, 0);
+    lv_obj_set_style_bg_opa(btn_skip, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(btn_skip, 1, 0);
+    lv_obj_set_style_border_color(btn_skip, C_CARD_BORDER, 0);
+    lv_obj_set_style_shadow_width(btn_skip, 0, 0);
+    lv_obj_set_style_bg_color(btn_skip, lv_color_darken(C_CARD, LV_OPA_20), LV_STATE_PRESSED);
+    lv_obj_set_style_translate_y(btn_skip, 2, LV_STATE_PRESSED);
+    lv_obj_set_ext_click_area(btn_skip, 10);
+    lv_obj_align(btn_skip, LV_ALIGN_CENTER, 0, 43);
+    lv_obj_add_event_cb(btn_skip, on_any_btn_pressed, LV_EVENT_PRESSED, nullptr);
     lv_obj_add_event_cb(btn_skip, on_parent_approve_cancel, LV_EVENT_CLICKED, nullptr);
+    lv_obj_t *skip_lbl = add_row_label(btn_skip, "Bỏ qua", &f16, C_CREAM);
+    lv_obj_center(skip_lbl);
 
     s_p_active_box = make_passthrough_layer(s_ptab_missions);
     lv_obj_add_flag(s_p_active_box, LV_OBJ_FLAG_HIDDEN);
 
     s_p_active_lbl = lv_label_create(s_p_active_box);
     lv_label_set_text(s_p_active_lbl, "");
-    lv_obj_set_width(s_p_active_lbl, 236);
+    lv_obj_set_width(s_p_active_lbl, 224);
     lv_obj_set_style_text_align(s_p_active_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_p_active_lbl, &f20, 0);
     lv_obj_set_style_text_color(s_p_active_lbl, C_CREAM, 0);
-    lv_obj_align(s_p_active_lbl, LV_ALIGN_CENTER, 0, -50);
+    lv_obj_align(s_p_active_lbl, LV_ALIGN_CENTER, 0, -44);
 
-    lv_obj_t *btn_af = create_pill_btn(s_p_active_box, bw, bh, C_MINT, "Xong sớm", C_BG_DARK, nullptr, &f20);
-    lv_obj_set_style_radius(btn_af, 22, 0);
-    lv_obj_align(btn_af, LV_ALIGN_CENTER, -bx, 24);
+    lv_obj_t *btn_af = create_plush_text_btn(s_p_active_box, bw, bh, kStyleMint, "Xong sớm",
+                                             C_INK_DARK, nullptr, &f16, 24, 4, 5);
+    lv_obj_align(btn_af, LV_ALIGN_CENTER, -bx, 18);
     lv_obj_add_event_cb(btn_af, on_parent_finish_active, LV_EVENT_CLICKED, nullptr);
 
-    lv_obj_t *btn_ac = create_pill_btn(s_p_active_box, bw, bh, C_CORAL, "Hủy", C_BG_DARK, nullptr, &f20);
-    lv_obj_set_style_radius(btn_ac, 22, 0);
-    lv_obj_align(btn_ac, LV_ALIGN_CENTER, bx, 24);
+    lv_obj_t *btn_ac = create_plush_text_btn(s_p_active_box, bw, bh, kStyleRose, "Hủy",
+                                             C_INK_DARK, nullptr, &f16, 24, 4, 5);
+    lv_obj_align(btn_ac, LV_ALIGN_CENTER, bx, 18);
     lv_obj_add_event_cb(btn_ac, on_parent_cancel_active, LV_EVENT_CLICKED, nullptr);
 
     s_p_launch_box = make_passthrough_layer(s_ptab_missions);
 
-    const int gx[4] = {-bx, bx, -bx, bx};
-    const int gy[4] = {-42, -42, 22, 22};
-    const lv_color_t gc[4] = {C_PEACH, C_SKY, C_MINT, C_LAVENDER};
+    const int gx[4] = {-61, 61, -61, 61};
+    const int gy[4] = {-34, -34, 26, 26};
+    const PlushStyle *gs[4] = {&kStyleCarrot, &kStyleSky, &kStyleMint, &kStyleLav};
     for (int i = 0; i < MAX_MISSION_TASKS; i++) {
-        s_p_launch_btns[i] = create_pill_btn(s_p_launch_box, bw, 58, gc[i], "", C_BG_DARK, &s_p_launch_lbls[i]);
-        lv_obj_set_style_radius(s_p_launch_btns[i], 18, 0);
-        lv_obj_set_width(s_p_launch_lbls[i], bw - 10);
+        s_p_launch_btns[i] = create_plush_text_btn(s_p_launch_box, 114, 50, *gs[i], "",
+                                                   C_INK_DARK, &s_p_launch_lbls[i], &f16, 20, 3, 4);
+        lv_obj_set_width(s_p_launch_lbls[i], 104);
         lv_label_set_long_mode(s_p_launch_lbls[i], LV_LABEL_LONG_WRAP);
         lv_obj_set_style_text_align(s_p_launch_lbls[i], LV_TEXT_ALIGN_CENTER, 0);
         lv_obj_align(s_p_launch_btns[i], LV_ALIGN_CENTER, gx[i], gy[i]);
@@ -1218,20 +1399,32 @@ void build_parent_view(lv_obj_t *scr)
 
     s_p_wallet_info = lv_label_create(s_ptab_wallet);
     lv_label_set_text(s_p_wallet_info, "");
-    lv_obj_set_width(s_p_wallet_info, 236);
+    lv_obj_set_width(s_p_wallet_info, 224);
     lv_obj_set_style_text_align(s_p_wallet_info, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_p_wallet_info, &f16, 0);
     lv_obj_set_style_text_color(s_p_wallet_info, C_CREAM, 0);
-    lv_obj_align(s_p_wallet_info, LV_ALIGN_CENTER, 0, -50);
+    lv_obj_align(s_p_wallet_info, LV_ALIGN_CENTER, 0, -44);
 
-    lv_obj_t *btn_wp = create_pill_btn(s_ptab_wallet, bw, bh, C_MINT, "+1 Cà rốt", C_BG_DARK, nullptr, &f20);
-    lv_obj_set_style_radius(btn_wp, 22, 0);
-    lv_obj_align(btn_wp, LV_ALIGN_CENTER, -bx, 20);
+    lv_obj_t *btn_wp = create_plush_btn(s_ptab_wallet, bw, bh, kStyleMint, 24, 4, 5);
+    lv_obj_align(btn_wp, LV_ALIGN_CENTER, -bx, 18);
+    {
+        lv_obj_t *row = make_centered_row(btn_wp, 5);
+        add_row_label(row, "+1", &f20, C_INK_DARK);
+        lv_obj_t *ci = lv_image_create(row);
+        if (s_assets_ready) lv_image_set_src(ci, &s_carrot_sm_dsc);
+        lv_obj_clear_flag(ci, LV_OBJ_FLAG_CLICKABLE);
+    }
     lv_obj_add_event_cb(btn_wp, on_sensitive_parent_btn, LV_EVENT_ALL, (void *)(intptr_t)HOLD_WALLET_PLUS);
 
-    lv_obj_t *btn_wm = create_pill_btn(s_ptab_wallet, bw, bh, C_CORAL, "-1 Cà rốt", C_BG_DARK, nullptr, &f20);
-    lv_obj_set_style_radius(btn_wm, 22, 0);
-    lv_obj_align(btn_wm, LV_ALIGN_CENTER, bx, 20);
+    lv_obj_t *btn_wm = create_plush_btn(s_ptab_wallet, bw, bh, kStyleRose, 24, 4, 5);
+    lv_obj_align(btn_wm, LV_ALIGN_CENTER, bx, 18);
+    {
+        lv_obj_t *row = make_centered_row(btn_wm, 5);
+        add_row_label(row, "-1", &f20, C_INK_DARK);
+        lv_obj_t *ci = lv_image_create(row);
+        if (s_assets_ready) lv_image_set_src(ci, &s_carrot_sm_dsc);
+        lv_obj_clear_flag(ci, LV_OBJ_FLAG_CLICKABLE);
+    }
     lv_obj_add_event_cb(btn_wm, on_sensitive_parent_btn, LV_EVENT_ALL, (void *)(intptr_t)HOLD_WALLET_MINUS);
 
     /* Tab 2: System & OTA */
@@ -1240,44 +1433,82 @@ void build_parent_view(lv_obj_t *scr)
 
     s_parent_info = lv_label_create(s_ptab_system);
     lv_label_set_text(s_parent_info, "");
-    lv_obj_set_width(s_parent_info, 240);
+    lv_obj_set_width(s_parent_info, 232);
     lv_label_set_long_mode(s_parent_info, LV_LABEL_LONG_WRAP);
     lv_obj_set_style_text_align(s_parent_info, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_parent_info, &f16, 0);
     lv_obj_set_style_text_color(s_parent_info, C_CREAM, 0);
-    lv_obj_align(s_parent_info, LV_ALIGN_CENTER, 0, -42);
+    lv_obj_align(s_parent_info, LV_ALIGN_CENTER, 0, -38);
 
-    lv_obj_t *btn_ota = create_pill_btn(s_ptab_system, 210, 56, C_PEACH, "Kiểm tra OTA", C_BG_DARK, nullptr, &f20);
-    lv_obj_align(btn_ota, LV_ALIGN_CENTER, 0, 30);
+    lv_obj_t *btn_ota = create_plush_text_btn(s_ptab_system, 196, 50, kStyleCarrot, "Kiểm tra OTA",
+                                              C_INK_DARK, nullptr, &f20, 25, 4, 10);
+    lv_obj_align(btn_ota, LV_ALIGN_CENTER, 0, 24);
     lv_obj_add_event_cb(btn_ota, on_parent_check_ota, LV_EVENT_CLICKED, nullptr);
 
-    /* Bottom band of 3 big tab segments (run to the screen edge like the child halves) */
+    /* Floating segmented pill tab dock cleanly inside kSafeR (never clipped by the bezel),
+     * paired with 3 edge-reaching bottom hit zones for comfortable thumb taps. */
+    lv_obj_t *dock = lv_obj_create(s_view_parent);
+    lv_obj_remove_style_all(dock);
+    lv_obj_set_size(dock, 194, 42);
+    lv_obj_align(dock, LV_ALIGN_CENTER, 0, kParentDockY);
+    lv_obj_set_style_radius(dock, 21, 0);
+    lv_obj_set_style_bg_color(dock, C_CARD, 0);
+    lv_obj_set_style_bg_opa(dock, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(dock, 2, 0);
+    lv_obj_set_style_border_color(dock, C_CARD_BORDER, 0);
+    lv_obj_set_style_shadow_width(dock, 4, 0);
+    lv_obj_set_style_shadow_ofs_y(dock, 3, 0);
+    lv_obj_set_style_shadow_color(dock, C_CARD_SHADOW, 0);
+    lv_obj_set_style_shadow_opa(dock, LV_OPA_COVER, 0);
+    lv_obj_clear_flag(dock, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(dock, LV_OBJ_FLAG_SCROLLABLE);
+
     const char *tab_names[3] = {"Việc", "Ví", "Máy"};
-    const int tx0[3] = {-kCenter, -50, 54};
-    const int tx1[3] = {-54, 50, kCenter};
-    const int ly = kParentTabTop + 30;
-    const int side_lx = (safe_half_width(ly) + 54) / 2 + 2;
-    const int tlx[3] = {-side_lx, 0, side_lx};
+    const int tab_vis_x[3] = {-62, 0, 62};
+    const int tz0[3] = {-kCenter, -31, 33};
+    const int tz1[3] = {-33, 31, kCenter};
     for (int i = 0; i < 3; i++) {
-        s_pbtn_tab[i] = create_segment_btn(s_view_parent, tx0[i], kParentTabTop, tx1[i], kCenter, C_CARD_SOFT, 22);
-        seg_label(s_pbtn_tab[i], tx0[i], kParentTabTop, tx1[i], kCenter, tlx[i], ly, tab_names[i], &f20, C_CREAM);
-        lv_obj_add_event_cb(s_pbtn_tab[i], on_parent_tab_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
+        lv_obj_t *pill = lv_obj_create(dock);
+        lv_obj_remove_style_all(pill);
+        lv_obj_set_size(pill, 60, 32);
+        lv_obj_set_style_radius(pill, 16, 0);
+        lv_obj_set_style_bg_opa(pill, LV_OPA_TRANSP, 0);
+        lv_obj_align(pill, LV_ALIGN_CENTER, tab_vis_x[i], 0);
+        lv_obj_clear_flag(pill, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(pill, LV_OBJ_FLAG_SCROLLABLE);
+        s_pbtn_tab_vis[i] = pill;
+
+        lv_obj_t *tl = add_row_label(pill, tab_names[i], &f16, C_CREAM);
+        lv_obj_center(tl);
+        s_pbtn_tab_lbl[i] = tl;
+
+        /* Invisible hit zone spanning down to the screen edge */
+        lv_obj_t *hz = lv_obj_create(s_view_parent);
+        lv_obj_remove_style_all(hz);
+        lv_obj_set_pos(hz, kCenter + tz0[i], kCenter + kParentTabHitTop);
+        lv_obj_set_size(hz, tz1[i] - tz0[i], kCenter - kParentTabHitTop);
+        lv_obj_add_flag(hz, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_clear_flag(hz, LV_OBJ_FLAG_SCROLLABLE);
+        lv_obj_add_event_cb(hz, on_any_btn_pressed, LV_EVENT_PRESSED, nullptr);
+        lv_obj_add_event_cb(hz, on_parent_tab_click, LV_EVENT_CLICKED, (void *)(intptr_t)i);
     }
 
+    build_page_dots(s_view_parent, 1, false, kSafeR - 22);
     select_parent_tab(0);
 }
 
 void refresh_parent_screen_content(const app_state_snapshot_t &snap)
 {
+    s_parent_pending_hdr = snap.pending_run.pending;
+    update_parent_header();
+
     if (snap.pending_run.pending) {
         lv_obj_clear_flag(s_p_approve_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_p_active_box, LV_OBJ_FLAG_HIDDEN);
         lv_obj_add_flag(s_p_launch_box, LV_OBJ_FLAG_HIDDEN);
-        char buf[96];
-        snprintf(buf, sizeof(buf), "Chờ duyệt: %s", snap.pending_run.task_name);
-        lv_label_set_text(s_p_approve_lbl, buf);
+        lv_label_set_text(s_p_approve_lbl, snap.pending_run.task_name);
         char gbuf[24];
-        snprintf(gbuf, sizeof(gbuf), "Tốt (+%d)", snap.pending_run.reward_carrots);
+        snprintf(gbuf, sizeof(gbuf), "Tốt +%d", snap.pending_run.reward_carrots);
         lv_label_set_text(s_p_approve_good_lbl, gbuf);
     } else if (snap.active_run.active) {
         lv_obj_add_flag(s_p_approve_box, LV_OBJ_FLAG_HIDDEN);
@@ -1339,15 +1570,15 @@ void refresh_parent_screen_content(const app_state_snapshot_t &snap)
     if (s_hold_action == HOLD_NONE) {
         if (s_parent_active_tab == 1 || (s_parent_active_tab == 0 && snap.pending_run.pending)) {
             if (snap.cfg.parent_confirm_hold_ms > 0) {
-                char hbuf[56];
-                snprintf(hbuf, sizeof(hbuf), "Giữ %.1fs xác nhận • Quẹt phải",
+                char hbuf[48];
+                snprintf(hbuf, sizeof(hbuf), "Giữ %.1fs xác nhận",
                          (float)snap.cfg.parent_confirm_hold_ms / 1000.0f);
                 lv_label_set_text(s_parent_hold_hint, hbuf);
             } else {
-                lv_label_set_text(s_parent_hold_hint, "Chạm xác nhận • Quẹt phải về");
+                lv_label_set_text(s_parent_hold_hint, "Chạm để xác nhận");
             }
         } else {
-            lv_label_set_text(s_parent_hold_hint, "Quẹt phải để về Bé Thỏ");
+            lv_label_set_text(s_parent_hold_hint, "Quẹt phải để về");
         }
         lv_obj_set_style_text_color(s_parent_hold_hint, C_MUTED, 0);
     }
@@ -1458,16 +1689,17 @@ void gesture_hold_tick_cb(lv_timer_t *)
         if (pct > 100) pct = 100;
 
         bool positive = (s_hold_action == HOLD_APPROVE_GOOD || s_hold_action == HOLD_WALLET_PLUS);
-        lv_obj_set_style_arc_width(s_ring_arc, 12, LV_PART_INDICATOR);
-        lv_obj_set_style_arc_color(s_ring_arc, positive ? C_MINT : C_CORAL, LV_PART_INDICATOR);
+        lv_color_t ring_col = positive ? kStyleMint.fill : kStyleRose.fill;
+        lv_obj_set_style_arc_width(s_ring_arc, 10, LV_PART_INDICATOR);
+        lv_obj_set_style_arc_color(s_ring_arc, ring_col, LV_PART_INDICATOR);
         int sweep = (pct * 360) / 100;
         if (sweep < 8) sweep = 8;
         lv_arc_set_angles(s_ring_arc, 270, (270 + sweep) % 360);
 
-        char hbuf[48];
-        snprintf(hbuf, sizeof(hbuf), "Đang giữ xác nhận... %d%%", pct);
+        char hbuf[40];
+        snprintf(hbuf, sizeof(hbuf), "Đang giữ... %d%%", pct);
         lv_label_set_text(s_parent_hold_hint, hbuf);
-        lv_obj_set_style_text_color(s_parent_hold_hint, positive ? C_MINT : C_CORAL, 0);
+        lv_obj_set_style_text_color(s_parent_hold_hint, ring_col, 0);
 
         if (elapsed_ms >= hold_ms) {
             HoldAction act = s_hold_action;
@@ -1589,12 +1821,13 @@ void ui_tick_cb(lv_timer_t *)
     bool switch_open = (snap.mode == APP_MODE_PLAYING && snap.story_turn.switch_confirm_open);
     if (switch_open) {
         if (lv_obj_has_flag(s_switch_modal, LV_OBJ_FLAG_HIDDEN)) {
-            char wbuf[48];
-            snprintf(wbuf, sizeof(wbuf), "Tốn 1 cà rốt • còn %d", snap.wallet.carrots);
+            char wbuf[32];
+            snprintf(wbuf, sizeof(wbuf), "Còn %d", snap.wallet.carrots);
             lv_label_set_text(s_switch_wallet_lbl, wbuf);
             lv_obj_clear_flag(s_switch_modal, LV_OBJ_FLAG_HIDDEN);
             lv_obj_move_foreground(s_switch_modal);
-            lv_obj_move_foreground(s_ring_arc); /* progress ring frames the halves */
+            lv_obj_move_foreground(s_ring_arc);
+            lv_obj_move_foreground(s_status_dot);
             s_switch_opened_us = now;
             s_hint_until_us = 0;
         }
@@ -1620,7 +1853,7 @@ void ui_tick_cb(lv_timer_t *)
         lv_obj_clear_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
         apply_brightness(kBrightNormal);
         apply_screen_bg(kDarkParentHex);
-        lv_obj_set_style_arc_color(s_ring_arc, C_CARD, LV_PART_MAIN);
+        lv_obj_set_style_arc_color(s_ring_arc, C_RING_TRACK_DARK, LV_PART_MAIN);
         if (s_hold_action == HOLD_NONE) {
             lv_obj_set_style_arc_width(s_ring_arc, 8, LV_PART_INDICATOR);
             lv_arc_set_angles(s_ring_arc, 0, 0);
@@ -1632,8 +1865,8 @@ void ui_tick_cb(lv_timer_t *)
     if (snap.mode == APP_MODE_OTA) {
         lv_obj_clear_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
         apply_brightness(kBrightNormal);
-        apply_screen_bg(0x1A1D3A);
-        lv_obj_set_style_arc_color(s_ring_arc, C_CARD, LV_PART_MAIN);
+        apply_screen_bg(kDarkParentHex);
+        lv_obj_set_style_arc_color(s_ring_arc, C_RING_TRACK_DARK, LV_PART_MAIN);
         lv_obj_set_style_arc_color(s_ring_arc, C_SKY, LV_PART_INDICATOR);
         int sweep = (int)snap.ota_progress_pct * 360 / 100;
         lv_arc_set_angles(s_ring_arc, 270, (270 + (sweep > 0 ? sweep : 4)) % 360);
@@ -1646,7 +1879,7 @@ void ui_tick_cb(lv_timer_t *)
     }
 
     /* ---- Full-Screen Bunny Face Animation (25 FPS) ---- */
-    lv_obj_set_style_arc_color(s_ring_arc, lv_color_hex(0xE8D8C6), LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_ring_arc, C_RING_TRACK_LIGHT, LV_PART_MAIN);
     lv_obj_set_style_arc_width(s_ring_arc, 7, LV_PART_INDICATOR);
 
     uint8_t speak_lvl = app_state_get_speak_level();
@@ -1701,14 +1934,16 @@ void ui_tick_cb(lv_timer_t *)
     lv_obj_add_flag(s_chin_timer, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_chin_done_btn, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_chin_caption, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_listen_pill, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_top_caption, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_home_seg, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_play_hint, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_face_dots, LV_OBJ_FLAG_HIDDEN);
     lv_obj_clear_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
-    if (now >= s_flash_until_us) lv_obj_add_flag(s_flash, LV_OBJ_FLAG_HIDDEN);
+    bool flash_active = (now < s_flash_until_us);
+    if (!flash_active) lv_obj_add_flag(s_flash, LV_OBJ_FLAG_HIDDEN);
 
-    /* Paused story -> big Nói | Đổi halves (the confirm prompt takes priority) */
+    /* Paused story -> two soft pastel bean buttons below smiling face (confirm takes priority) */
     bool paused_ui = (snap.mode == APP_MODE_PLAYING && snap.play_paused && !switch_open);
     if (paused_ui) {
         lv_obj_clear_flag(s_pause_layer, LV_OBJ_FLAG_HIDDEN);
@@ -1718,8 +1953,15 @@ void ui_tick_cb(lv_timer_t *)
     } else {
         lv_obj_add_flag(s_pause_layer, LV_OBJ_FLAG_HIDDEN);
     }
-    bool compact_face = switch_open || paused_ui;
-    int face_dy = (snap.mode == APP_MODE_TASK_ACTIVE || snap.mode == APP_MODE_NO_CARROTS) ? kTaskFaceDy : 0;
+    bool hint_visible = (is_talking_face && snap.mode == APP_MODE_PLAYING && !paused_ui &&
+                         !switch_open && !flash_active && now < s_hint_until_us);
+
+    int face_dy = 0;
+    if (paused_ui) face_dy = kPausedFaceDy;
+    else if (switch_open) face_dy = kSwitchFaceDy;
+    else if (snap.mode == APP_MODE_TASK_ACTIVE || snap.mode == APP_MODE_NO_CARROTS) face_dy = kTaskFaceDy;
+    else if (hint_visible) face_dy = kHintFaceDy;
+    else if (snap.mode == APP_MODE_LISTENING) face_dy = kListenFaceDy;
 
     if (is_sleeping_face) {
         lv_obj_add_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
@@ -1746,11 +1988,11 @@ void ui_tick_cb(lv_timer_t *)
         } else {
             eye_l = eye_r = FACE_EYE_OPEN;
         }
-        lv_obj_align(s_chin_wallet, LV_ALIGN_CENTER, 0, 102);
+        lv_obj_align(s_chin_wallet, LV_ALIGN_CENTER, 0, 100);
         lv_obj_clear_flag(s_chin_wallet, LV_OBJ_FLAG_HIDDEN);
         if (!snap.backend_ok) {
             lv_label_set_text(s_chin_caption, snap.wifi_connected ? "Đang nối máy chủ..." : "Đang nối Wi-Fi...");
-            lv_obj_align(s_chin_caption, LV_ALIGN_CENTER, 0, 74);
+            lv_obj_align(s_chin_caption, LV_ALIGN_CENTER, 0, 70);
             lv_obj_clear_flag(s_chin_caption, LV_OBJ_FLAG_HIDDEN);
         }
     } else {
@@ -1759,21 +2001,20 @@ void ui_tick_cb(lv_timer_t *)
 
     if (is_talking_face) {
         eye_l = eye_r = (face_vis == FACE_VISUAL_TALKING_NIGHT) ? FACE_EYE_HALF : FACE_EYE_OPEN;
-        mouth = snap.play_paused ? FACE_MOUTH_SMILE : mouth_from_speak_level(speak_lvl);
+        mouth = (snap.play_paused || switch_open) ? FACE_MOUTH_SMILE : mouth_from_speak_level(speak_lvl);
         blush_opa = (face_vis == FACE_VISUAL_TALKING_NIGHT) ? 170 : 195;
         lv_obj_set_style_arc_color(s_ring_arc, C_PEACH, LV_PART_INDICATOR);
         int sweep = (int)snap.play_progress_pct * 360 / 100;
         lv_arc_set_angles(s_ring_arc, 270, (270 + (sweep > 0 ? sweep : 4)) % 360);
 
-        if (compact_face) {
-            lv_obj_add_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
+        if (paused_ui || switch_open) {
+            /* Full smiling bunny face looks softly down at the two pastel bean choices */
             use_forced_gaze = true;
             forced_gx = 0.0f;
-            forced_gy = 5.0f; /* look down at the two big choices */
-        } else if (snap.mode == APP_MODE_PLAYING && now < s_hint_until_us) {
-            lv_obj_add_flag(s_mouth, LV_OBJ_FLAG_HIDDEN);
+            forced_gy = 4.0f;
+        } else if (hint_visible) {
             lv_obj_clear_flag(s_play_hint, LV_OBJ_FLAG_HIDDEN);
-        } else if (snap.story_title[0]) {
+        } else if (!flash_active && snap.story_title[0]) {
             lv_label_set_text(s_chin_caption, snap.story_title);
             lv_obj_align(s_chin_caption, LV_ALIGN_CENTER, 0, 108);
             lv_obj_clear_flag(s_chin_caption, LV_OBJ_FLAG_HIDDEN);
@@ -1781,15 +2022,13 @@ void ui_tick_cb(lv_timer_t *)
     } else if (snap.mode == APP_MODE_LISTENING) {
         eye_l = eye_r = FACE_EYE_WIDE;
         mouth = FACE_MOUTH_OH;
-        blush_opa = 200;
+        blush_opa = 210;
         allow_glance = false;
         int sweep = 36 + (int)snap.mic_level * 324 / 100;
         int start = (270 - sweep / 2 + 360) % 360;
         lv_obj_set_style_arc_color(s_ring_arc, (s_anim_tick / 10) % 2 ? C_MINT : C_SKY, LV_PART_INDICATOR);
         lv_arc_set_angles(s_ring_arc, start, (start + sweep) % 360);
-        lv_label_set_text(s_chin_caption, "Thỏ đang nghe...");
-        lv_obj_align(s_chin_caption, LV_ALIGN_CENTER, 0, 106);
-        lv_obj_clear_flag(s_chin_caption, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_listen_pill, LV_OBJ_FLAG_HIDDEN);
     } else if (snap.mode == APP_MODE_THINKING) {
         eye_l = eye_r = FACE_EYE_LOOK_UP;
         allow_glance = false;
@@ -1833,7 +2072,7 @@ void ui_tick_cb(lv_timer_t *)
             eye_l = eye_r = ((s_anim_tick / 14) % 3 == 0) ? FACE_EYE_HAPPY : FACE_EYE_OPEN;
             mouth = ((s_anim_tick / 6) % 2 == 0) ? FACE_MOUTH_CHEW_1 : FACE_MOUTH_CHEW_2;
             lv_obj_clear_flag(s_prop_eat_carrot, LV_OBJ_FLAG_HIDDEN);
-            lv_obj_align(s_prop_eat_carrot, LV_ALIGN_CENTER, 58, 16 - ((s_anim_tick / 6) % 2) * 5);
+            lv_obj_align(s_prop_eat_carrot, LV_ALIGN_CENTER, 60, 10 - ((s_anim_tick / 6) % 2) * 5);
         } else if (snap.active_run.icon == TASK_ICON_BRUSH) {
             eye_l = eye_r = FACE_EYE_HAPPY;
             allow_blink = false;
@@ -1911,7 +2150,7 @@ void ui_tick_cb(lv_timer_t *)
         lv_obj_set_style_arc_color(s_ring_arc, C_CORAL, LV_PART_INDICATOR);
         lv_arc_set_angles(s_ring_arc, 0, 360);
         bool is_cap = (strcmp(snap.wallet.blocked_reason, "daily_cap") == 0);
-        lv_label_set_text(s_top_caption, is_cap ? "Hôm nay đủ rồi!" : "Hết cà rốt rồi!");
+        lv_label_set_text(s_top_caption, is_cap ? "Hôm nay đủ rồi!" : "Hết cà rốt!");
         lv_obj_clear_flag(s_top_caption, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(s_home_seg, LV_OBJ_FLAG_HIDDEN);
     }
@@ -1991,11 +2230,11 @@ void ui_tick_cb(lv_timer_t *)
         }
     }
 
-    /* Apply face sprites & positions cleanly */
+    /* Apply face sprites & positions cleanly (full face stays visible on all screens) */
     set_eyes(eye_l, eye_r);
     set_mouth(mouth);
 
-    int eye_base_y = (compact_face ? kCompactEyeY : -26 + face_dy) + breath_dy;
+    int eye_base_y = -26 + face_dy + breath_dy;
     int gx_i = (int)lroundf(s_gaze_cur_x);
     int gy_i = (int)lroundf(s_gaze_cur_y) + eye_base_y;
     if (gx_i != s_last_eye_gx || gy_i != s_last_eye_gy) {
@@ -2005,14 +2244,14 @@ void ui_tick_cb(lv_timer_t *)
         lv_obj_align(s_eye_r, LV_ALIGN_CENTER, 56 + gx_i, gy_i);
     }
 
-    int ny_i = (compact_face ? -2 : 4 + face_dy) + breath_dy + nose_dy;
+    int ny_i = 4 + face_dy + breath_dy + nose_dy;
     int my_i = 34 + face_dy + breath_dy;
     if (ny_i != s_last_nose_y || my_i != s_last_mouth_y) {
         s_last_nose_y = ny_i;
         s_last_mouth_y = my_i;
         lv_obj_align(s_nose, LV_ALIGN_CENTER, 0, ny_i);
         lv_obj_align(s_mouth, LV_ALIGN_CENTER, 0, my_i);
-        int cy_cheek = (compact_face ? 4 : 18 + face_dy) + breath_dy;
+        int cy_cheek = 18 + face_dy + breath_dy;
         lv_obj_align(s_blush_l, LV_ALIGN_CENTER, -78, cy_cheek);
         lv_obj_align(s_blush_r, LV_ALIGN_CENTER, 78, cy_cheek);
         lv_obj_align(s_whisk_l, LV_ALIGN_CENTER, -108, cy_cheek - 2);
@@ -2055,7 +2294,7 @@ void ui_init(void)
     lv_obj_clear_flag(s_ring_arc, LV_OBJ_FLAG_CLICKABLE);
     lv_obj_set_style_arc_width(s_ring_arc, 7, LV_PART_MAIN);
     lv_obj_set_style_arc_width(s_ring_arc, 7, LV_PART_INDICATOR);
-    lv_obj_set_style_arc_color(s_ring_arc, lv_color_hex(0xE8D8C6), LV_PART_MAIN);
+    lv_obj_set_style_arc_color(s_ring_arc, C_RING_TRACK_LIGHT, LV_PART_MAIN);
     lv_obj_set_style_arc_color(s_ring_arc, C_PEACH, LV_PART_INDICATOR);
     lv_obj_set_style_arc_rounded(s_ring_arc, true, LV_PART_INDICATOR);
 
@@ -2072,19 +2311,20 @@ void ui_init(void)
     build_parent_view(scr);
     build_ota_view(scr);
     build_switch_confirm_modal(scr);
-    /* Ring is a thin non-clickable band at the safe rim: keep it above the full-width bottom
-     * segments / parent tabs so countdown, story progress and the 1.5 s hold ring stay visible. */
+    /* Ring & status dot stay above screen layers so countdown, story progress and the 1.5 s
+     * hold ring remain crisp and unobstructed. */
     lv_obj_move_foreground(s_ring_arc);
+    lv_obj_move_foreground(s_status_dot);
 
     /* Floating notice pill inside upper safe area */
     s_notice_pill = lv_obj_create(scr);
-    lv_obj_set_style_radius(s_notice_pill, 14, 0);
-    lv_obj_set_style_bg_color(s_notice_pill, C_CARD_SOFT, 0);
+    lv_obj_set_style_radius(s_notice_pill, 16, 0);
+    lv_obj_set_style_bg_color(s_notice_pill, C_CARD, 0);
     lv_obj_set_style_bg_opa(s_notice_pill, LV_OPA_90, 0);
-    lv_obj_set_style_border_width(s_notice_pill, 1, 0);
-    lv_obj_set_style_border_color(s_notice_pill, C_PEACH, 0);
-    lv_obj_set_style_pad_hor(s_notice_pill, 12, 0);
-    lv_obj_set_style_pad_ver(s_notice_pill, 5, 0);
+    lv_obj_set_style_border_width(s_notice_pill, 2, 0);
+    lv_obj_set_style_border_color(s_notice_pill, kStyleCarrot.border, 0);
+    lv_obj_set_style_pad_hor(s_notice_pill, 14, 0);
+    lv_obj_set_style_pad_ver(s_notice_pill, 6, 0);
     lv_obj_set_size(s_notice_pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
     lv_obj_align(s_notice_pill, LV_ALIGN_CENTER, 0, -(kSafeR - 42));
     lv_obj_add_flag(s_notice_pill, LV_OBJ_FLAG_HIDDEN);
