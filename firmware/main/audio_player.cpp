@@ -606,6 +606,20 @@ void audio_player_play_sequence(const char *tts_url,
     if (s_player_task) xTaskNotifyGive(s_player_task);
 }
 
+void audio_player_stop_async(void)
+{
+    if (s_job_lock) {
+        xSemaphoreTake(s_job_lock, portMAX_DELAY);
+        s_job.pending = false;
+        xSemaphoreGive(s_job_lock);
+    }
+    s_job_pending.store(false);
+    s_stop_req.store(true);
+    s_paused.store(false);
+    app_state_set_play_paused(false);
+    app_state_set_speak_level(0);
+}
+
 void audio_player_stop_sync(void)
 {
     if (s_job_lock) {

@@ -497,13 +497,15 @@ def new_paused(show_targets=False) -> Image.Image:
     p.cloud_pill(0, -108, 148, 34, border_col=BTN_MINT[1], radius=17)
     p.ico_text(0, -108, "ICO_PLAY", "Chạm nghe", F16, INK, gap=5)
     # Two soft pastel bean buttons (112x64, radius 28) cleanly inside the ring
-    p.plush_btn(-61, 66, 112, 64, BTN_BLUSH, radius=28)
-    p.ico("ICO_MIC", -61, 54, 2)
-    p.text(-61, 80, "Nói", F18, INK_DARK)
+    p.plush_btn(-61, 62, 112, 64, BTN_BLUSH, radius=28)
+    p.ico("ICO_MIC", -61, 50, 2)
+    p.text(-61, 76, "Nói", F18, INK_DARK)
 
-    p.plush_btn(61, 66, 112, 64, BTN_CARROT, radius=28)
-    p.ico("ICO_NEXT", 61, 54, 2)
-    p.text(61, 80, "Đổi", F18, INK_DARK)
+    p.plush_btn(61, 62, 112, 64, BTN_CARROT, radius=28)
+    p.ico("ICO_NEXT", 61, 50, 2)
+    p.text(61, 76, "Đổi", F18, INK_DARK)
+
+    p.text(0, 114, "Quẹt xuống để về", F15, INK_SOFT)
 
     p.target(-C, -C, C, 26, "NGHE TIẾP", (34, 150, 88))
     p.target(-C, 26, -2, C, "NÓI", (220, 60, 100))

@@ -21,6 +21,8 @@ void audio_player_play_sequence(const char *tts_url,
 
 /* Synchronously stop any running playback and release I2S1 before mic capture or OTA. */
 void audio_player_stop_sync(void);
+/* Non-blocking stop safe to call from the LVGL UI task (releases speaker & clears active shortly). */
+void audio_player_stop_async(void);
 
 void audio_player_pause(void);
 void audio_player_resume(void);

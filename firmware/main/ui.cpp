@@ -861,6 +861,18 @@ void adjust_volume_with_flash(int delta)
     show_flash(ico, buf, kStyleSky.border);
 }
 
+/* Stop the paused story cleanly and return to the home/idle face (no carrot spent;
+ * clears audio_player active state so idle sleep and auto-OTA can run). */
+void exit_story_to_idle(void)
+{
+    audio_player_stop_async();
+    app_state_set_switch_confirm(false);
+    app_state_set_play_info("", "", false, 0);
+    app_state_set_mode(APP_MODE_IDLE);
+    s_hint_until_us = 0;
+    show_flash(UI_ICO_HOME, "Về nhà", kStyleCarrot.border);
+}
+
 void on_paused_talk(lv_event_t *)
 {
     if (!accept_tap()) return;
@@ -1139,14 +1151,14 @@ void build_face_layer(lv_obj_t *scr)
     }
 
     /* Story paused: full smiling face visible; tap upper face = resume; two soft pastel bean
-     * buttons below (Nói | Đổi) wrapped in edge-reaching ~145x124 px hit zones. */
+     * buttons below (Nói | Đổi) wrapped in edge-reaching ~145x124 px hit zones; swipe down = home. */
     s_pause_layer = make_passthrough_layer(s_face_layer);
     lv_obj_add_flag(s_pause_layer, LV_OBJ_FLAG_HIDDEN);
     {
         lv_obj_t *talk_vis = nullptr;
         lv_obj_t *b_talk = create_hit_zone_plush(
             s_pause_layer, -kCenter, kSplitHitTop, -2, kCenter,
-            -61, 66, 112, 64, kStyleBlush, 28, &talk_vis);
+            -61, 62, 112, 64, kStyleBlush, 28, &talk_vis);
         lv_obj_t *ti = add_ui_icon(talk_vis, UI_ICO_MIC);
         lv_obj_align(ti, LV_ALIGN_CENTER, 0, -12);
         lv_obj_t *tl = add_row_label(talk_vis, "Nói", &f20, C_INK_DARK);
@@ -1156,12 +1168,16 @@ void build_face_layer(lv_obj_t *scr)
         lv_obj_t *next_vis = nullptr;
         lv_obj_t *b_next = create_hit_zone_plush(
             s_pause_layer, 2, kSplitHitTop, kCenter, kCenter,
-            61, 66, 112, 64, kStyleCarrot, 28, &next_vis);
+            61, 62, 112, 64, kStyleCarrot, 28, &next_vis);
         lv_obj_t *ni = add_ui_icon(next_vis, UI_ICO_NEXT);
         lv_obj_align(ni, LV_ALIGN_CENTER, 0, -12);
         lv_obj_t *nl = add_row_label(next_vis, "Đổi", &f20, C_INK_DARK);
         lv_obj_align(nl, LV_ALIGN_CENTER, 0, 14);
         lv_obj_add_event_cb(b_next, on_paused_next, LV_EVENT_CLICKED, nullptr);
+
+        lv_obj_t *exit_hint = add_row_label(s_pause_layer, "Quẹt xuống để về", &f16, C_INK_SOFT);
+        lv_obj_clear_flag(exit_hint, LV_OBJ_FLAG_CLICKABLE);
+        lv_obj_align(exit_hint, LV_ALIGN_CENTER, 0, 114);
 
         s_resume_pill = create_cloud_pill(s_pause_layer, 148, 34, kStyleMint.border, 17);
         lv_obj_align(s_resume_pill, LV_ALIGN_CENTER, 0, -(kSafeR - 42));
@@ -1640,11 +1656,19 @@ void gesture_hold_tick_cb(lv_timer_t *)
                 bool story_gestures = (cur == APP_MODE_PLAYING && !switch_confirm_is_open());
 
                 if (story_gestures && ady >= kSwipeMinDx && ady * 10 > adx * 13) {
-                    /* Story: swipe up = louder, swipe down = quieter */
                     s_swipe_handled = true;
                     s_swipe_suppress_until_us = now + kSwipeSuppressUs;
                     wake_brightness();
-                    adjust_volume_with_flash(dy < 0 ? 12 : -12);
+                    if (snap_play_paused()) {
+                        /* Paused: swipe down = stop story & return home (no carrot spent);
+                         * volume up/down only applies while actively playing. */
+                        if (dy > 0) {
+                            exit_story_to_idle();
+                        }
+                    } else {
+                        /* Playing: swipe up = louder, swipe down = quieter */
+                        adjust_volume_with_flash(dy < 0 ? 12 : -12);
+                    }
                 } else if (adx >= kSwipeMinDx && adx * 10 > ady * 13) {
                     s_swipe_handled = true;
                     s_swipe_suppress_until_us = now + kSwipeSuppressUs;
@@ -1988,8 +2012,10 @@ void ui_tick_cb(lv_timer_t *)
         } else {
             eye_l = eye_r = FACE_EYE_OPEN;
         }
-        lv_obj_align(s_chin_wallet, LV_ALIGN_CENTER, 0, 100);
-        lv_obj_clear_flag(s_chin_wallet, LV_OBJ_FLAG_HIDDEN);
+        if (!flash_active) {
+            lv_obj_align(s_chin_wallet, LV_ALIGN_CENTER, 0, 100);
+            lv_obj_clear_flag(s_chin_wallet, LV_OBJ_FLAG_HIDDEN);
+        }
         if (!snap.backend_ok) {
             lv_label_set_text(s_chin_caption, snap.wifi_connected ? "Đang nối máy chủ..." : "Đang nối Wi-Fi...");
             lv_obj_align(s_chin_caption, LV_ALIGN_CENTER, 0, 70);
@@ -2316,21 +2342,26 @@ void ui_init(void)
     lv_obj_move_foreground(s_ring_arc);
     lv_obj_move_foreground(s_status_dot);
 
-    /* Floating notice pill inside upper safe area */
+    /* Floating notice pill inside upper safe area (wraps cleanly inside kSafeR) */
     s_notice_pill = lv_obj_create(scr);
     lv_obj_set_style_radius(s_notice_pill, 16, 0);
     lv_obj_set_style_bg_color(s_notice_pill, C_CARD, 0);
     lv_obj_set_style_bg_opa(s_notice_pill, LV_OPA_90, 0);
     lv_obj_set_style_border_width(s_notice_pill, 2, 0);
     lv_obj_set_style_border_color(s_notice_pill, kStyleCarrot.border, 0);
-    lv_obj_set_style_pad_hor(s_notice_pill, 14, 0);
+    lv_obj_set_style_pad_hor(s_notice_pill, 12, 0);
     lv_obj_set_style_pad_ver(s_notice_pill, 6, 0);
     lv_obj_set_size(s_notice_pill, LV_SIZE_CONTENT, LV_SIZE_CONTENT);
-    lv_obj_align(s_notice_pill, LV_ALIGN_CENTER, 0, -(kSafeR - 42));
+    lv_obj_set_style_max_width(s_notice_pill, 196, 0);
+    lv_obj_align(s_notice_pill, LV_ALIGN_CENTER, 0, -(kSafeR - 54));
+    lv_obj_clear_flag(s_notice_pill, LV_OBJ_FLAG_SCROLLABLE);
     lv_obj_add_flag(s_notice_pill, LV_OBJ_FLAG_HIDDEN);
 
     s_notice_lbl = lv_label_create(s_notice_pill);
     lv_label_set_text(s_notice_lbl, "");
+    lv_obj_set_style_max_width(s_notice_lbl, 168, 0);
+    lv_label_set_long_mode(s_notice_lbl, LV_LABEL_LONG_WRAP);
+    lv_obj_set_style_text_align(s_notice_lbl, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_notice_lbl, &f16, 0);
     lv_obj_set_style_text_color(s_notice_lbl, C_CREAM, 0);
 

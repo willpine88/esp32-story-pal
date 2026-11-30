@@ -199,7 +199,7 @@ void handle_next_story_action(const char *tts_url, bool free_preview)
     if (tts_url && tts_url[0]) {
         audio_player_play_sequence(tts_url, "", "", "", false);
     } else {
-        app_state_set_notice("BÃ© hÃ£y nÃ³i tÃªn chuyá»‡n má»›i nha!", 2500);
+        app_state_set_notice("Bé hãy nói tên chuyện mới nha!", 2500);
         app_state_set_mode(APP_MODE_IDLE);
     }
 }
@@ -265,7 +265,7 @@ void dispatch_voice_result(const voice_turn_result_t &res, bool was_playing)
                                          : (cfg.sleep_timer_minutes > 0 ? cfg.sleep_timer_minutes : 20);
         app_state_set_sleep_timer_minutes(mins);
         char msg[64];
-        snprintf(msg, sizeof(msg), "Háº¹n giá» ngá»§: %d phÃºt", mins);
+        snprintf(msg, sizeof(msg), "Hẹn giờ ngủ: %d phút", mins);
         app_state_set_notice(msg, 3000);
         audio_player_play_sequence(
             res.tts_url, s_last_story_id, s_last_story_url, s_last_story_title, false);
@@ -387,13 +387,13 @@ void vad_task(void *)
         }
 
         if (!net_client_is_wifi_ready()) {
-            app_state_set_notice("Äang káº¿t ná»‘i Wi-Fi...", 2500);
+            app_state_set_notice("Đang kết nối Wi-Fi...", 2500);
             s_busy.store(false);
             continue;
         }
 
         if (!s_wav_buf) {
-            app_state_set_notice("Thiáº¿u bá»™ nhá»› PSRAM", 2500);
+            app_state_set_notice("Thiếu bộ nhớ PSRAM", 2500);
             s_busy.store(false);
             continue;
         }
@@ -410,7 +410,7 @@ void vad_task(void *)
         app_state_set_mode(APP_MODE_LISTENING);
 
         if (!audio_hw_acquire_mic(kSampleRate, 1500)) {
-            app_state_set_notice("Micro Ä‘ang báº­n, thá»­ láº¡i nhÃ©!", 2500);
+            app_state_set_notice("Micro đang bận, thử lại nhé!", 2500);
             app_state_set_mode(APP_MODE_IDLE);
             s_busy.store(false);
             continue;
@@ -599,9 +599,9 @@ void vad_task(void *)
 
         if (!allow_send) {
             if (manual_stopped && elapsed_ms < kMinManualSendMs) {
-                app_state_set_notice("BÃ© nÃ³i dÃ i hÆ¡n má»™t chÃºt nha!", 2200);
+                app_state_set_notice("Bé nói dài hơn một chút nha!", 2200);
             } else {
-                app_state_set_notice("Thá» chÆ°a nghe tháº¥y tiáº¿ng bÃ© nÃ³i!", 2500);
+                app_state_set_notice("Thỏ chưa nghe thấy tiếng bé nói!", 2500);
             }
             app_state_set_mode(APP_MODE_IDLE);
             s_busy.store(false);
@@ -669,7 +669,7 @@ void vad_task(void *)
                  (long)((post_start_us - stop_us) / 1000), (long)((resp_us - post_start_us) / 1000),
                  (unsigned)wav_len, (unsigned long)meta.raw_bytes, res.turn_id);
         if (!posted) {
-            app_state_set_notice("ChÆ°a káº¿t ná»‘i Ä‘Æ°á»£c mÃ¡y chá»§ truyá»‡n!", 3000);
+            app_state_set_notice("Chưa kết nối được máy chủ truyện!", 3000);
             app_state_set_mode(APP_MODE_IDLE);
         } else {
             dispatch_voice_result(res, was_playing);
@@ -768,7 +768,7 @@ void voice_vad_trigger_next_story_ex(bool free_preview)
 
 bool voice_vad_has_prev_story(void)
 {
-    return s_prev_story_url[0] != ' ';
+    return s_prev_story_url[0] != '\0';
 }
 
 void voice_vad_trigger_prev_story_ex(bool free_preview)
@@ -780,7 +780,7 @@ void voice_vad_trigger_prev_story_ex(bool free_preview)
         return;
     }
     s_next_free_preview.store(free_preview);
-    s_prev_story_req.store(s_prev_story_url[0] != ' ');
+    s_prev_story_req.store(s_prev_story_url[0] != '\0');
     s_next_story_req.store(true);
     if (s_vad_task) xTaskNotifyGive(s_vad_task);
 }

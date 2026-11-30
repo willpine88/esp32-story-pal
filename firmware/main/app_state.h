@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define STORY_PAL_APP_VERSION "0.6.1"
+#define STORY_PAL_APP_VERSION "0.6.2"
 #define MAX_MISSION_TASKS 4
 
 typedef enum {
