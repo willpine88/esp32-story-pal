@@ -41,6 +41,8 @@ from .models import (
     ParentMissionOverviewResponse,
     ParentSettings,
     ParentSettingsUpdate,
+    PowerEventEntry,
+    PowerEventRequest,
     SeriesCapPruneRemovedItem,
     SeriesCapPruneResponse,
     StoryInfo,
@@ -330,6 +332,7 @@ def create_app(
         *,
         fw: str = "",
         mode: str = "",
+        pm: str = "",
         bat_present: Optional[str] = None,
         bat_pct: Optional[int] = None,
         bat_mv: Optional[int] = None,
@@ -358,11 +361,13 @@ def create_app(
             time_to_full_min=bat_ttf if (bat_ttf is not None and 0 <= bat_ttf <= 10000) else None,
             fw_version=fw,
             mode=mode,
+            power_mode=pm,
         )
         if logged:
             logger.info(
-                "Device battery telemetry: fw=%s present=%s pct=%s mv=%s chg=%s full=%s usb=%s ma=%s",
+                "Device battery telemetry: fw=%s pm=%s present=%s pct=%s mv=%s chg=%s full=%s usb=%s ma=%s",
                 snap.fw_version or "-",
+                snap.power_mode or "-",
                 snap.present,
                 snap.percent,
                 snap.voltage_mv,
@@ -397,6 +402,7 @@ def create_app(
     async def get_device_config(
         fw: str = Query(default="", max_length=48),
         mode: str = Query(default="", max_length=24),
+        pm: str = Query(default="", max_length=24),
         bat_present: Optional[str] = Query(default=None),
         bat_pct: Optional[int] = Query(default=None),
         bat_mv: Optional[int] = Query(default=None),
@@ -410,6 +416,7 @@ def create_app(
         _record_battery_from_query(
             fw=fw,
             mode=mode,
+            pm=pm,
             bat_present=bat_present,
             bat_pct=bat_pct,
             bat_mv=bat_mv,
@@ -447,6 +454,8 @@ def create_app(
             daily_listening_cap=settings.daily_listening_cap,
             parent_confirm_hold_ms=settings.parent_confirm_hold_ms,
             screen_rotation=settings.screen_rotation,
+            battery_dim_minutes=settings.battery_dim_minutes,
+            battery_sleep_minutes=settings.battery_sleep_minutes,
             low_battery_tts_url=low_bat_tts_url,
         )
 
@@ -813,6 +822,39 @@ def create_app(
 
     # ---- Device Mission, Wallet & Listening Rules Endpoints ----
 
+    @app.post(
+        "/api/device/power_event",
+        response_model=PowerEventEntry,
+        dependencies=[Depends(verify_device_token)],
+    )
+    async def device_power_event(body: PowerEventRequest) -> PowerEventEntry:
+        entry = storage.record_power_event(
+            event=body.event,
+            power_mode=body.power_mode,
+            reason=body.reason,
+            fw_version=body.fw,
+            bat_present=body.bat_present,
+            bat_pct=body.bat_pct,
+            bat_mv=body.bat_mv,
+            bat_chg=body.bat_chg,
+            bat_ma=body.bat_ma,
+            sleep_duration_sec=body.sleep_duration_sec,
+            sleep_avg_ma=body.sleep_avg_ma,
+        )
+        logger.info(
+            "Device power_event: event=%s pm=%s reason=%s fw=%s pct=%s mv=%s ma=%s sleep_dur=%ds sleep_ma=%s",
+            entry.event,
+            entry.power_mode,
+            entry.reason or "-",
+            body.fw or "-",
+            entry.bat_pct,
+            entry.bat_mv,
+            entry.bat_ma,
+            entry.sleep_duration_sec,
+            entry.sleep_avg_ma,
+        )
+        return entry
+
     @app.get(
         "/api/device/missions/sync",
         response_model=DeviceMissionSyncResponse,
@@ -820,6 +862,7 @@ def create_app(
     )
     async def device_missions_sync(
         fw: str = Query(default="", max_length=48),
+        pm: str = Query(default="", max_length=24),
         bat_present: Optional[str] = Query(default=None),
         bat_pct: Optional[int] = Query(default=None),
         bat_mv: Optional[int] = Query(default=None),
@@ -832,6 +875,7 @@ def create_app(
     ) -> DeviceMissionSyncResponse:
         _record_battery_from_query(
             fw=fw,
+            pm=pm,
             bat_present=bat_present,
             bat_pct=bat_pct,
             bat_mv=bat_mv,
@@ -985,6 +1029,7 @@ def create_app(
         return DeviceBatteryResponse(
             current=storage.get_latest_battery(),
             history=storage.list_battery_history(limit=limit),
+            power_events=storage.list_power_events(limit=12),
         )
 
     @app.get("/api/parent/skills")

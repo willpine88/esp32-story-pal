@@ -152,6 +152,8 @@ class ParentSettings(BaseModel):
     streak_bonus_carrots: int = Field(default=1, ge=0, le=5)
     parent_confirm_hold_ms: int = Field(default=1500, ge=0, le=5000)
     screen_rotation: ScreenRotation = 90
+    battery_dim_minutes: int = Field(default=2, ge=0, le=60)
+    battery_sleep_minutes: int = Field(default=10, ge=0, le=180)
     max_episodes_per_series: int = Field(default=3, ge=0, le=50)
 
     @model_validator(mode="after")
@@ -194,6 +196,8 @@ class ParentSettingsUpdate(BaseModel):
     streak_bonus_carrots: Optional[int] = Field(default=None, ge=0, le=5)
     parent_confirm_hold_ms: Optional[int] = Field(default=None, ge=0, le=5000)
     screen_rotation: Optional[ScreenRotation] = None
+    battery_dim_minutes: Optional[int] = Field(default=None, ge=0, le=60)
+    battery_sleep_minutes: Optional[int] = Field(default=None, ge=0, le=180)
     max_episodes_per_series: Optional[int] = Field(default=None, ge=0, le=50)
 
 
@@ -267,6 +271,10 @@ class BatteryTelemetry(BaseModel):
     time_to_full_min: Optional[int] = None
     fw_version: str = ""
     mode: str = ""
+    power_mode: str = "awake"
+    last_power_event: str = ""
+    last_power_event_at: str = ""
+    last_sleep_avg_ma: Optional[int] = None
     updated_at: str = ""
 
 
@@ -281,9 +289,40 @@ class BatteryHistoryPoint(BaseModel):
     current_ma: Optional[int] = None
 
 
+PowerEventKind = Literal["sleep", "wake", "poweroff", "critical_poweroff", "dim"]
+
+
+class PowerEventRequest(BaseModel):
+    event: PowerEventKind
+    power_mode: str = Field(default="awake", max_length=24)
+    reason: str = Field(default="", max_length=32)
+    fw: str = Field(default="", max_length=48)
+    bat_present: Optional[bool] = None
+    bat_pct: Optional[int] = Field(default=None, ge=0, le=100)
+    bat_mv: Optional[int] = Field(default=None, ge=0, le=6000)
+    bat_chg: Optional[bool] = None
+    bat_ma: Optional[int] = Field(default=None, ge=-10000, le=10000)
+    sleep_duration_sec: int = Field(default=0, ge=0, le=604800)
+    sleep_avg_ma: int = Field(default=0, ge=-10000, le=10000)
+
+
+class PowerEventEntry(BaseModel):
+    id: int
+    recorded_at: str
+    event: str
+    power_mode: str = ""
+    reason: str = ""
+    bat_pct: Optional[int] = None
+    bat_mv: Optional[int] = None
+    bat_ma: Optional[int] = None
+    sleep_duration_sec: int = 0
+    sleep_avg_ma: Optional[int] = None
+
+
 class DeviceBatteryResponse(BaseModel):
     current: Optional[BatteryTelemetry] = None
     history: list[BatteryHistoryPoint] = Field(default_factory=list)
+    power_events: list[PowerEventEntry] = Field(default_factory=list)
 
 
 class DeviceConfigResponse(BaseModel):
@@ -304,6 +343,8 @@ class DeviceConfigResponse(BaseModel):
     daily_listening_cap: int = 6
     parent_confirm_hold_ms: int = 1500
     screen_rotation: ScreenRotation = 90
+    battery_dim_minutes: int = 2
+    battery_sleep_minutes: int = 10
     low_battery_tts_url: str = ""
 
 
@@ -448,6 +489,8 @@ class MissionRules(BaseModel):
     daily_listening_cap: int = 6
     parent_confirm_hold_ms: int = 1500
     screen_rotation: ScreenRotation = 90
+    battery_dim_minutes: int = 2
+    battery_sleep_minutes: int = 10
     max_daily_deduction: int = 2
     onboarding_days: int = 7
     streak_bonus_days: int = 3

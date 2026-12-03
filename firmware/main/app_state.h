@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define STORY_PAL_APP_VERSION "0.7.0"
+#define STORY_PAL_APP_VERSION "0.8.0"
 #define MAX_MISSION_TASKS 4
 
 typedef enum {
@@ -26,6 +26,8 @@ typedef enum {
     APP_MODE_TASK_RESULT,
     APP_MODE_NO_CARROTS,
     APP_MODE_PARENT_HOME,
+    APP_MODE_POWER_MENU,
+    APP_MODE_POWER_TRANSITION,
 } app_mode_t;
 
 typedef enum {
@@ -50,8 +52,33 @@ typedef struct {
     int daily_listening_cap;
     int parent_confirm_hold_ms;
     int screen_rotation;
+    int battery_dim_minutes;
+    int battery_sleep_minutes;
     char low_battery_tts_url[128];
 } device_config_t;
+
+typedef enum {
+    POWER_MODE_AWAKE = 0,
+    POWER_MODE_DIM,
+    POWER_MODE_SLEEPING,
+    POWER_MODE_OFF,
+} power_mode_t;
+
+typedef enum {
+    POWER_TRANSITION_NONE = 0,
+    POWER_TRANSITION_SLEEP,
+    POWER_TRANSITION_POWEROFF,
+    POWER_TRANSITION_CRITICAL_OFF,
+} power_transition_kind_t;
+
+typedef struct {
+    power_mode_t mode;
+    power_transition_kind_t transition_kind;
+    bool on_battery;
+    bool low_fps_idle;
+    bool wifi_modem_sleep;
+    int last_sleep_avg_ma;
+} power_state_t;
 
 typedef enum {
     BATTERY_LEVEL_UNKNOWN = 0,
@@ -181,6 +208,7 @@ typedef struct {
     mission_result_state_t result_view;
     story_turn_state_t story_turn;
     battery_state_t battery;
+    power_state_t power;
 } app_state_snapshot_t;
 
 void app_state_init(void);
@@ -229,6 +257,9 @@ void app_state_get_story_turn(story_turn_state_t *out);
 
 void app_state_set_battery(const battery_state_t *bat);
 void app_state_get_battery(battery_state_t *out);
+void app_state_set_power(const power_state_t *pwr);
+void app_state_get_power(power_state_t *out);
+const char *power_mode_name(power_mode_t pm);
 void app_state_flush_nvs(void);
 
 void utf8_copy(char *dst, size_t cap, const char *src);

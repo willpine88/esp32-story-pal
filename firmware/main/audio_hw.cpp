@@ -37,9 +37,12 @@ bool audio_hw_init(void)
     if (!s_i2s_mutex) return false;
 
     xSemaphoreTake(s_i2s_mutex, portMAX_DELAY);
+    gpio_set_direction(BSP_AUDIO_PA, GPIO_MODE_OUTPUT);
+    gpio_set_level(BSP_AUDIO_PA, 0);
     if (!s_codec_ready) {
         esp_err_t err = bsp_extra_codec_init();
         s_codec_ready = (err == ESP_OK);
+        gpio_set_level(BSP_AUDIO_PA, 0);
         if (s_codec_ready) {
             ESP_LOGI(TAG, "ES8311 + ES7210 codec initialized on shared I2S1");
         } else {

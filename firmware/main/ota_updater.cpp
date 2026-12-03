@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "mbedtls/sha256.h"
 #include "net_client.h"
+#include "power_mgr.h"
 
 static const char *TAG = "ota_updater";
 
@@ -55,6 +56,7 @@ bool perform_ota_update(const ota_latest_info_t &info)
     }
 
     audio_player_stop_sync();
+    power_mgr_boost_now();
     app_state_set_ota_progress(info.version, 0);
     app_state_set_mode(APP_MODE_OTA);
 

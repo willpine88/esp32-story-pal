@@ -7,7 +7,7 @@ else()
     set(SDKCONFIG_DEFAULTS "sdkconfig.defaults")
 endif()
 
-set(PROJECT_VER "0.7.0")
+set(PROJECT_VER "0.8.0")
 set(COMPONENTS main)
 set(IDF_TARGET esp32s3)
 

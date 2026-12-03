@@ -1,0 +1,131 @@
+/* SPDX-License-Identifier: Apache-2.0
+ * Host unit tests for firmware/main/power_policy.h. */
+#include <cstdio>
+#include "power_policy.h"
+
+namespace {
+
+int g_failures = 0;
+
+#define CHECK(cond, msg)                                                                  \
+    do {                                                                                  \
+        if (!(cond)) {                                                                    \
+            std::fprintf(stderr, "FAIL [%s:%d]: %s\n", __FILE__, __LINE__, (msg));        \
+            g_failures++;                                                                 \
+        }                                                                                 \
+    } while (0)
+
+battery_state_t make_bat(bool present, bool usb, int pct, int mv)
+{
+    battery_state_t b = {};
+    b.valid = true;
+    b.gauge_ok = true;
+    b.present = present;
+    b.usb_present = usb;
+    b.charging = usb && present && pct < 100;
+    b.charge_done = usb && present && pct >= 100;
+    b.percent = pct;
+    b.voltage_mv = mv;
+    return b;
+}
+
+sleep_activity_t make_act(app_mode_t mode, bool audio = false, bool task = false, bool pending = false)
+{
+    sleep_activity_t a = {};
+    a.mode = mode;
+    a.audio_active = audio;
+    a.active_task = task;
+    a.pending_task = pending;
+    return a;
+}
+
+void test_usb_keeps_full_performance_and_never_auto_sleeps()
+{
+    auto bat = make_bat(true, true, 80, 4050);
+    auto act = make_act(APP_MODE_IDLE);
+    auto ev = power_policy_eval(&bat, &act, 3600LL * 1000000LL, 0, 2, 10);
+    CHECK(!ev.on_battery, "charging on USB is not on_battery");
+    CHECK(ev.want_high_perf, "USB keeps high perf");
+    CHECK(!ev.want_modem_sleep, "USB keeps WIFI_PS_NONE");
+    CHECK(!ev.dim_active && !ev.should_auto_sleep, "USB never triggers battery dim/auto-sleep");
+}
+
+void test_battery_inactivity_dim_and_auto_sleep()
+{
+    auto bat = make_bat(true, false, 65, 3860);
+    auto act = make_act(APP_MODE_IDLE);
+    int64_t t0 = 100LL * 1000000LL;
+
+    /* 30s idle: modem sleep + low fps, not dimmed yet */
+    auto e1 = power_policy_eval(&bat, &act, t0 + 30LL * 1000000LL, t0, 2, 10);
+    CHECK(e1.on_battery && e1.want_modem_sleep && e1.want_low_fps, "30s battery idle enables modem sleep + low fps");
+    CHECK(!e1.dim_active && !e1.should_auto_sleep, "30s should not dim or sleep");
+
+    /* 2 min idle: dimmed, not sleeping yet */
+    auto e2 = power_policy_eval(&bat, &act, t0 + 120LL * 1000000LL, t0, 2, 10);
+    CHECK(e2.dim_active && e2.power_mode == POWER_MODE_DIM, "2 min idle should dim");
+    CHECK(!e2.should_auto_sleep, "2 min should not sleep yet (needs 2+10=12 min)");
+
+    /* 12 min idle: auto-sleep triggers */
+    auto e3 = power_policy_eval(&bat, &act, t0 + 720LL * 1000000LL, t0, 2, 10);
+    CHECK(e3.should_auto_sleep, "12 min idle (2 dim + 10 sleep) should auto-sleep");
+}
+
+void test_story_and_tasks_block_battery_dim_and_sleep()
+{
+    auto bat = make_bat(true, false, 60, 3840);
+    int64_t t0 = 10LL * 1000000LL;
+    int64_t t_late = t0 + 3600LL * 1000000LL;
+
+    /* Story playing */
+    auto a_play = make_act(APP_MODE_PLAYING, true);
+    auto ep = power_policy_eval(&bat, &a_play, t_late, t0, 2, 10);
+    CHECK(ep.want_high_perf && !ep.want_modem_sleep, "story playback requires high perf");
+    CHECK(!ep.dim_active && !ep.should_auto_sleep, "story never triggers battery auto-sleep");
+
+    /* Active mission task */
+    auto a_task = make_act(APP_MODE_TASK_ACTIVE, false, true, false);
+    auto et = power_policy_eval(&bat, &a_task, t_late, t0, 2, 10);
+    CHECK(!et.dim_active && !et.should_auto_sleep, "active task never triggers battery auto-sleep");
+
+    /* Pending parent approval */
+    auto a_pend = make_act(APP_MODE_IDLE, false, false, true);
+    auto epend = power_policy_eval(&bat, &a_pend, t_late, t0, 2, 10);
+    CHECK(!epend.dim_active && !epend.should_auto_sleep, "pending approval never triggers battery auto-sleep");
+}
+
+void test_critical_cutoff_and_wake_lockout()
+{
+    auto bat_low_pct = make_bat(true, false, 4, 3490);
+    CHECK(power_policy_is_critical_cutoff(&bat_low_pct), "<5% triggers critical cutoff");
+    CHECK(power_policy_should_refuse_wake(&bat_low_pct), "4% refuses full wake");
+
+    auto bat_low_mv = make_bat(true, false, 7, 3380);
+    CHECK(power_policy_is_critical_cutoff(&bat_low_mv), "<3.4V triggers critical cutoff");
+    CHECK(power_policy_should_refuse_wake(&bat_low_mv), "3.38V refuses full wake");
+
+    /* Plugging USB charger allows waking immediately even at 4% */
+    auto bat_usb = make_bat(true, true, 4, 3650);
+    CHECK(!power_policy_is_critical_cutoff(&bat_usb), "charging on USB never cuts off");
+    CHECK(!power_policy_should_refuse_wake(&bat_usb), "charging on USB allows full wake");
+
+    /* Above recovery threshold allows wake */
+    auto bat_ok = make_bat(true, false, 10, 3620);
+    CHECK(!power_policy_should_refuse_wake(&bat_ok), "10% / 3.62V allows full wake");
+}
+
+} // namespace
+
+int main()
+{
+    test_usb_keeps_full_performance_and_never_auto_sleeps();
+    test_battery_inactivity_dim_and_auto_sleep();
+    test_story_and_tasks_block_battery_dim_and_sleep();
+    test_critical_cutoff_and_wake_lockout();
+    if (g_failures == 0) {
+        std::printf("ALL POWER POLICY TESTS PASSED\n");
+        return 0;
+    }
+    std::fprintf(stderr, "%d FAILURE(S)\n", g_failures);
+    return 1;
+}

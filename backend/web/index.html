@@ -116,6 +116,7 @@
               <span class="battery-submeta" id="bat-details">Đang chờ thiết bị báo pin...</span>
             </div>
             <progress class="bat-meter bat-usb" id="bat-meter" max="100" value="0"></progress>
+            <p class="item-meta bat-power-meta" id="bat-power-meta"></p>
           </div>
           <div class="battery-history-wrap" id="bat-history-wrap">
             <div class="battery-history-hdr">
@@ -455,6 +456,14 @@
           <label class="field">
             <span>Hẹn giờ ngủ mặc định (phút, 0 = tắt)</span>
             <input type="number" id="sleep-timer" min="0" max="180" step="5" value="20">
+          </label>
+          <label class="field">
+            <span>Tự mờ màn hình khi dùng pin (phút, 0 = tắt)</span>
+            <input type="number" id="battery-dim-minutes" min="0" max="60" step="1" value="2">
+          </label>
+          <label class="field">
+            <span>Tự ngủ tiết kiệm pin sau khi mờ (phút, 0 = tắt)</span>
+            <input type="number" id="battery-sleep-minutes" min="0" max="180" step="1" value="10">
           </label>
           <label class="field">
             <span>Giữ xác nhận duyệt trên máy (ms, 0 = tắt)</span>

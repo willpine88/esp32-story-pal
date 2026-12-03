@@ -26,6 +26,7 @@
   const batPercent = document.getElementById("bat-percent");
   const batDetails = document.getElementById("bat-details");
   const batMeter = document.getElementById("bat-meter");
+  const batPowerMeta = document.getElementById("bat-power-meta");
   const batHistoryRange = document.getElementById("bat-history-range");
   const batSparkline = document.getElementById("bat-sparkline");
 
@@ -98,6 +99,8 @@
   const maxVolVal = document.getElementById("max-volume-val");
   const screenRotationSelect = document.getElementById("screen-rotation");
   const sleepTimerInput = document.getElementById("sleep-timer");
+  const batteryDimMinutesInput = document.getElementById("battery-dim-minutes");
+  const batterySleepMinutesInput = document.getElementById("battery-sleep-minutes");
   const vadSilenceInput = document.getElementById("vad-silence");
   const vadThresholdInput = document.getElementById("vad-threshold");
   const activeSkillSelect = document.getElementById("active-skill");
@@ -467,9 +470,21 @@
     batSparkline.appendChild(svg);
   }
 
+  function powerEventLabel(ev) {
+    const map = {
+      sleep: "Vào chế độ ngủ",
+      wake: "Thức dậy",
+      poweroff: "Tắt nguồn",
+      critical_poweroff: "Tự tắt bảo vệ pin",
+      dim: "Mờ màn hình tiết kiệm pin",
+    };
+    return map[ev] || ev || "";
+  }
+
   function renderBatteryStatus(payload) {
     const cur = payload && payload.current ? payload.current : null;
     const history = payload && Array.isArray(payload.history) ? payload.history : [];
+    const powerEvents = payload && Array.isArray(payload.power_events) ? payload.power_events : [];
 
     batStateBadge.className = "badge";
     batMeter.className = "bat-meter";
@@ -480,6 +495,7 @@
       batUpdatedAt.textContent = "Chưa nhận từ thiết bị";
       batPercent.textContent = "—";
       batDetails.textContent = "Thiết bị sẽ tự gửi thông tin pin khi kết nối (fw ≥ 0.7.0).";
+      batPowerMeta.textContent = "";
       batMeter.classList.add("bat-usb");
       batMeter.value = 0;
       renderBatterySparkline([]);
@@ -490,9 +506,38 @@
     const parts = [];
     if (cur.fw_version) parts.push("fw v" + cur.fw_version);
 
+    const pwrMetaParts = [];
+    if (cur.last_power_event) {
+      const evLabel = powerEventLabel(cur.last_power_event);
+      let evTime = "";
+      if (cur.last_power_event_at) {
+        const edt = new Date(cur.last_power_event_at);
+        if (!Number.isNaN(edt.getTime())) {
+          evTime = " (" + edt.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" }) + ")";
+        }
+      }
+      pwrMetaParts.push("Trạng thái nguồn gần nhất: " + evLabel + evTime);
+    } else if (powerEvents.length > 0) {
+      pwrMetaParts.push("Gần nhất: " + powerEventLabel(powerEvents[0].event));
+    }
+    if (typeof cur.last_sleep_avg_ma === "number" && cur.last_sleep_avg_ma !== 0) {
+      pwrMetaParts.push("Dòng khi ngủ: " + cur.last_sleep_avg_ma + " mA");
+    }
+    batPowerMeta.textContent = pwrMetaParts.join(" • ");
+
+    const pm = cur.power_mode || "awake";
+
     if (!cur.present) {
-      batStateBadge.classList.add("badge-usb");
-      batStateBadge.textContent = "Nguồn USB";
+      if (pm === "sleeping") {
+        batStateBadge.classList.add("badge-sleep");
+        batStateBadge.textContent = "Đang ngủ";
+      } else if (pm === "off") {
+        batStateBadge.classList.add("badge-off");
+        batStateBadge.textContent = "Đã tắt nguồn";
+      } else {
+        batStateBadge.classList.add("badge-usb");
+        batStateBadge.textContent = "Nguồn USB";
+      }
       batPercent.textContent = "USB";
       parts.unshift("Không gắn pin • Đang chạy bằng nguồn USB");
       batDetails.textContent = parts.join(" • ");
@@ -506,7 +551,15 @@
     batPercent.textContent = String(pct) + "%";
     batMeter.value = pct;
 
-    if (cur.charge_done) {
+    if (pm === "off") {
+      batStateBadge.classList.add("badge-off");
+      batStateBadge.textContent = "Đã tắt nguồn";
+      batMeter.classList.add(pct < 8 ? "bat-crit" : (pct < 20 ? "bat-low" : "bat-ok"));
+    } else if (pm === "sleeping") {
+      batStateBadge.classList.add("badge-sleep");
+      batStateBadge.textContent = "Đang ngủ";
+      batMeter.classList.add(pct < 20 ? "bat-low" : "bat-ok");
+    } else if (cur.charge_done) {
       batStateBadge.classList.add("badge-safe");
       batStateBadge.textContent = "Pin đầy (USB)";
       batMeter.classList.add("bat-ok");
@@ -522,6 +575,10 @@
       batStateBadge.classList.add("badge-low");
       batStateBadge.textContent = "Pin yếu (<20%)";
       batMeter.classList.add("bat-low");
+    } else if (pm === "dim") {
+      batStateBadge.classList.add("badge-sleep");
+      batStateBadge.textContent = "Tiết kiệm pin (mờ)";
+      batMeter.classList.add("bat-ok");
     } else {
       batStateBadge.classList.add("badge-safe");
       batStateBadge.textContent = "Đang dùng pin";
@@ -1364,6 +1421,8 @@
     maxVolVal.textContent = String(settings.max_volume);
     screenRotationSelect.value = String(settings.screen_rotation ?? 90);
     sleepTimerInput.value = String(settings.sleep_timer_minutes);
+    batteryDimMinutesInput.value = String(settings.battery_dim_minutes ?? 2);
+    batterySleepMinutesInput.value = String(settings.battery_sleep_minutes ?? 10);
     vadSilenceInput.value = String(settings.vad_silence_ms);
     vadThresholdInput.value = String(settings.vad_threshold);
 
@@ -1657,6 +1716,8 @@
         screen_rotation: Number(screenRotationSelect.value),
         max_volume: Number(maxVolInput.value),
         sleep_timer_minutes: Number(sleepTimerInput.value),
+        battery_dim_minutes: Number(batteryDimMinutesInput.value),
+        battery_sleep_minutes: Number(batterySleepMinutesInput.value),
         parent_confirm_hold_ms: Number(parentConfirmHoldMsInput.value),
         active_skill: activeSkillSelect.value,
       },

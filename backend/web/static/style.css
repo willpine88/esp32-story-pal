@@ -1045,6 +1045,21 @@ audio {
   color: #1f628f;
 }
 
+.badge-sleep {
+  background: #eee9fd;
+  color: #553c9a;
+}
+
+.badge-off {
+  background: #ece8e5;
+  color: #574a44;
+}
+
+.bat-power-meta {
+  margin: 7px 0 0;
+  font-size: 0.8rem;
+}
+
 @media (max-width: 720px) {
   .battery-main {
     grid-template-columns: 1fr;

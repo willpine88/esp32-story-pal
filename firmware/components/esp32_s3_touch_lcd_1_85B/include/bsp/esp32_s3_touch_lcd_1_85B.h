@@ -117,6 +117,9 @@ void bsp_display_rotate(lv_display_t *disp, lv_disp_rotation_t rotation);
  * CST816S touch coordinate transform. Caller must hold bsp_display_lock(). */
 esp_err_t bsp_display_set_rotation_deg(int degrees);
 int bsp_display_get_rotation_deg(void);
+/* Put ST77916 panel + backlight into low-power sleep (DISPOFF + SLPIN) or wake (SLPOUT + DISPON).
+ * Caller must hold bsp_display_lock(). */
+esp_err_t bsp_display_sleep(bool enter_sleep);
 
 #ifdef __cplusplus
 }

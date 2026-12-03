@@ -246,6 +246,14 @@ def make_mouth_grid(kind: str) -> list[list[str]]:
         put(g, 3, 7, "h")
         put(g, 9, 8, "h")
 
+    elif kind == "YAWN":
+        # Big cozy sleepy yawn oval with cute rosy tongue & tiny gleam
+        fill_oval(g, 8.5, 5.6, 4.6, 5.1, "o")
+        fill_oval(g, 8.5, 5.6, 3.4, 3.9, "k")
+        fill_oval(g, 8.5, 7.6, 2.5, 1.9, "r")
+        put(g, 6, 3, "h")
+        put(g, 7, 3, "h")
+
     return g
 
 
@@ -526,6 +534,38 @@ def make_part_grids() -> dict[str, list[list[str]]]:
         ".....oo.....",
     ]]
 
+    # Cozy crescent moon (sleep icon, 12x12)
+    parts["ICO_MOON"] = [list(r) for r in [
+        "....oooo....",
+        "..ooyggo..h.",
+        ".oyyggo.....",
+        ".oyggo...o..",
+        "oyyggo......",
+        "oygggo......",
+        "oygggo......",
+        "oyygggo...o.",
+        ".oyggggooo..",
+        ".ooygggggo..",
+        "...oooooo...",
+        "............",
+    ]]
+
+    # Classic crisp power icon (power off, 12x12)
+    parts["ICO_POWER"] = [list(r) for r in [
+        ".....oo.....",
+        "....orho....",
+        "..oo.or.oo..",
+        ".orroororro.",
+        "oroo.or.ooro",
+        "oro..oo..oro",
+        "oro......oro",
+        "oro......oro",
+        ".oro....oro.",
+        ".ooroooooor.",
+        "...oooooo...",
+        "............",
+    ]]
+
     # ---- 16x10 Pixel-Art Battery & USB Plug Icons (scale 2 -> 32x20, scale 3 -> 48x30) ----
     def make_battery_icon(fill_cols: int, top_ch: str, body_ch: str, bolt: bool = False) -> list[list[str]]:
         g = new_grid(16, 10)
@@ -625,6 +665,7 @@ MOUTH_KINDS = [
     "CHEW_2",
     "FOAM_1",
     "FOAM_2",
+    "YAWN",
 ]
 
 

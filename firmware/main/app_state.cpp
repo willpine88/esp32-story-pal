@@ -142,6 +142,8 @@ void app_state_init(void)
     s_state.cfg.daily_listening_cap = 6;
     s_state.cfg.parent_confirm_hold_ms = 1500;
     s_state.cfg.screen_rotation = 90;
+    s_state.cfg.battery_dim_minutes = 2;
+    s_state.cfg.battery_sleep_minutes = 10;
     utf8_copy(s_state.cfg.active_skill, sizeof(s_state.cfg.active_skill), "fairy_tale");
     day_slot_config_defaults(&s_state.cfg.day_slots);
     utf8_copy(s_state.backend_host, sizeof(s_state.backend_host), CONFIG_STORY_PAL_SERVER_HOST);
@@ -192,6 +194,8 @@ const char *app_mode_name(app_mode_t mode)
     case APP_MODE_TASK_RESULT:  return "result";
     case APP_MODE_NO_CARROTS:   return "nocarrot";
     case APP_MODE_PARENT_HOME:  return "parent";
+    case APP_MODE_POWER_MENU:   return "power";
+    case APP_MODE_POWER_TRANSITION: return "pwr_go";
     default:                    return "other";
     }
 }
@@ -329,6 +333,8 @@ void app_state_set_config(const device_config_t *cfg)
     s_state.cfg.daily_listening_cap = clamp_int(s_state.cfg.daily_listening_cap, 1, 30);
     s_state.cfg.parent_confirm_hold_ms = clamp_int(s_state.cfg.parent_confirm_hold_ms, 0, 5000);
     s_state.cfg.screen_rotation = normalize_screen_rotation(s_state.cfg.screen_rotation);
+    s_state.cfg.battery_dim_minutes = clamp_int(s_state.cfg.battery_dim_minutes, 0, 60);
+    s_state.cfg.battery_sleep_minutes = clamp_int(s_state.cfg.battery_sleep_minutes, 0, 180);
     if (s_state.cfg.screen_rotation != prev_rot) {
         rot_changed = true;
         new_rot = s_state.cfg.screen_rotation;
@@ -622,6 +628,33 @@ void app_state_get_battery(battery_state_t *out)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     *out = s_state.battery;
     xSemaphoreGive(s_lock);
+}
+
+void app_state_set_power(const power_state_t *pwr)
+{
+    if (!pwr || !s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_state.power = *pwr;
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_get_power(power_state_t *out)
+{
+    if (!out || !s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    *out = s_state.power;
+    xSemaphoreGive(s_lock);
+}
+
+const char *power_mode_name(power_mode_t pm)
+{
+    switch (pm) {
+    case POWER_MODE_AWAKE:    return "awake";
+    case POWER_MODE_DIM:      return "dim";
+    case POWER_MODE_SLEEPING: return "sleeping";
+    case POWER_MODE_OFF:      return "off";
+    default:                  return "awake";
+    }
 }
 
 void app_state_flush_nvs(void)

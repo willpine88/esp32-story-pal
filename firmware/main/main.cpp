@@ -13,6 +13,7 @@
 #include "net_client.h"
 #include "nvs_flash.h"
 #include "ota_updater.h"
+#include "power_mgr.h"
 #include "time_of_day.h"
 #include "ui.h"
 #include "voice_vad.h"
@@ -47,6 +48,7 @@ extern "C" void app_main(void)
     voice_vad_init();
 
     ESP_ERROR_CHECK(bsp_display_start() ? ESP_OK : ESP_FAIL);
+    power_mgr_early_boot_guard();
     if (bsp_display_lock(UINT32_MAX)) {
         ui_init();
         bsp_display_unlock();
@@ -57,6 +59,7 @@ extern "C" void app_main(void)
     net_client_start();
     mission_mgr_start();
     ota_updater_init();
+    power_mgr_start();
 
     ESP_LOGI(TAG, "Startup complete (free PSRAM=%u KB)",
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));

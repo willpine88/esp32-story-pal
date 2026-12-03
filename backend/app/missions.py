@@ -337,6 +337,8 @@ class MissionService:
             streak_bonus_carrots=settings.streak_bonus_carrots,
             parent_confirm_hold_ms=settings.parent_confirm_hold_ms,
             screen_rotation=settings.screen_rotation,
+            battery_dim_minutes=settings.battery_dim_minutes,
+            battery_sleep_minutes=settings.battery_sleep_minutes,
         )
 
     @staticmethod

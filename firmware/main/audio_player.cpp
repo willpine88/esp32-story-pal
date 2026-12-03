@@ -18,6 +18,7 @@
 #include "freertos/task.h"
 #include "mission_mgr.h"
 #include "net_client.h"
+#include "power_mgr.h"
 
 static const char *TAG = "audio_player";
 
@@ -590,6 +591,7 @@ void audio_player_play_sequence(const char *tts_url,
 {
     audio_player_stop_sync();
     app_state_touch_activity();
+    power_mgr_boost_now();
     s_first_audio_us.store(0);
 
     xSemaphoreTake(s_job_lock, portMAX_DELAY);

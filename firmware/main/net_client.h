@@ -51,6 +51,12 @@ typedef struct {
 
 void net_client_start(void);
 bool net_client_is_wifi_ready(void);
+void net_client_suspend_for_sleep(void);
+void net_client_resume_from_sleep(void);
+bool net_client_set_modem_sleep(bool enable);
+bool net_client_post_power_event(const char *event, const char *power_mode,
+                                 const char *reason, int sleep_duration_sec,
+                                 int sleep_avg_ma);
 
 /* Build full http://<resolved-host>:<port><path> URL into out_buf. */
 void net_client_build_url(const char *path, char *out_buf, size_t cap);

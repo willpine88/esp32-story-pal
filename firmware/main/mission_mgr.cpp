@@ -225,6 +225,8 @@ void do_sync_once(char *http_buf, size_t buf_cap)
         const cJSON *r_cap = cJSON_GetObjectItemCaseSensitive(jrules, "daily_listening_cap");
         const cJSON *r_hold = cJSON_GetObjectItemCaseSensitive(jrules, "parent_confirm_hold_ms");
         const cJSON *r_rot = cJSON_GetObjectItemCaseSensitive(jrules, "screen_rotation");
+        const cJSON *r_bdim = cJSON_GetObjectItemCaseSensitive(jrules, "battery_dim_minutes");
+        const cJSON *r_bslp = cJSON_GetObjectItemCaseSensitive(jrules, "battery_sleep_minutes");
         if (cJSON_IsNumber(r_prev)) cfg.preview_free_sec = r_prev->valueint;
         if (cJSON_IsNumber(r_maxp)) cfg.max_previews_per_turn = r_maxp->valueint;
         if (cJSON_IsNumber(r_spc)) cfg.stars_per_carrot = r_spc->valueint;
@@ -234,6 +236,8 @@ void do_sync_once(char *http_buf, size_t buf_cap)
             int r = r_rot->valueint;
             if (r == 0 || r == 90 || r == 180 || r == 270) cfg.screen_rotation = r;
         }
+        if (cJSON_IsNumber(r_bdim)) cfg.battery_dim_minutes = r_bdim->valueint;
+        if (cJSON_IsNumber(r_bslp)) cfg.battery_sleep_minutes = r_bslp->valueint;
         app_state_set_config(&cfg);
     }
 

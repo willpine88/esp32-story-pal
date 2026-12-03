@@ -29,6 +29,7 @@
 #include "mission_mgr.h"
 #include "nvs.h"
 #include "ota_updater.h"
+#include "power_mgr.h"
 #include "sdkconfig.h"
 #include "sleep_policy.h"
 #include "time_of_day.h"
@@ -45,6 +46,8 @@ constexpr int kScreen = 360;
 constexpr int kCenter = kScreen / 2;
 constexpr int kSafeR = CONFIG_STORY_PAL_FACE_SAFE_RADIUS; /* default 150 px (Ø300 px) */
 constexpr int kBrightNormal = 88;
+constexpr int kBrightBattery = 55;
+constexpr int kBrightBatteryDim = 18;
 constexpr int kBrightDimPlay = 22;
 constexpr int kBrightCritical = 28;
 constexpr int64_t kAutoDimAfterUs = 25LL * 1000000LL;
@@ -137,6 +140,8 @@ enum UiIcon {
     UI_ICO_VOL_MUTE,
     UI_ICO_ARROWS_LR,
     UI_ICO_ARROWS_UD,
+    UI_ICO_MOON,
+    UI_ICO_POWER,
     UI_ICO_COUNT,
 };
 
@@ -236,6 +241,12 @@ bool s_long_fired = false;
 lv_obj_t *s_switch_modal = nullptr;
 lv_obj_t *s_switch_wallet_lbl = nullptr;
 
+/* Power Screen overlay (swipe UP from home/idle): Ngủ | Tắt nguồn (1.5s hold) + Quay lại */
+lv_obj_t *s_power_layer = nullptr;
+lv_obj_t *s_power_hdr = nullptr;
+lv_obj_t *s_power_sub = nullptr;
+int64_t s_power_opened_us = 0;
+
 /* OTA View widgets */
 lv_obj_t *s_ota_pct_lbl = nullptr;
 lv_obj_t *s_ota_ver_lbl = nullptr;
@@ -289,6 +300,7 @@ enum HoldAction {
     HOLD_APPROVE_BAD,
     HOLD_WALLET_PLUS,
     HOLD_WALLET_MINUS,
+    HOLD_POWER_OFF,
 };
 HoldAction s_hold_action = HOLD_NONE;
 int64_t s_hold_start_us = 0;
@@ -412,6 +424,8 @@ void init_face_assets(void)
         {kFacePart_ICO_VOL_MUTE, FACE_PART_ICO_VOL_MUTE_W, FACE_PART_ICO_VOL_MUTE_H},
         {kFacePart_ICO_ARROWS_LR, FACE_PART_ICO_ARROWS_LR_W, FACE_PART_ICO_ARROWS_LR_H},
         {kFacePart_ICO_ARROWS_UD, FACE_PART_ICO_ARROWS_UD_W, FACE_PART_ICO_ARROWS_UD_H},
+        {kFacePart_ICO_MOON, FACE_PART_ICO_MOON_W, FACE_PART_ICO_MOON_H},
+        {kFacePart_ICO_POWER, FACE_PART_ICO_POWER_W, FACE_PART_ICO_POWER_H},
     };
     for (int i = 0; i < UI_ICO_COUNT; i++) {
         if (!expand_rect_bitmap(kIcons[i].src, kIcons[i].w, kIcons[i].h, 2, &s_ui_ico_dsc[i])) return;
@@ -464,9 +478,13 @@ void wake_brightness(void)
 {
     app_state_touch_activity();
     battery_state_t bat;
+    power_state_t pwr;
     app_state_get_battery(&bat);
+    app_state_get_power(&pwr);
     bool crit = bat.valid && bat.present && !bat.usb_present && bat.level == BATTERY_LEVEL_CRITICAL;
-    apply_brightness(crit ? kBrightCritical : kBrightNormal);
+    if (crit) apply_brightness(kBrightCritical);
+    else if (pwr.on_battery) apply_brightness(kBrightBattery);
+    else apply_brightness(kBrightNormal);
 }
 
 BatIcon select_battery_icon(const battery_state_t &bat, int anim_tick)
@@ -812,6 +830,9 @@ void execute_hold_action(HoldAction act)
         mission_mgr_adjust_wallet(-1);
         mission_mgr_play_chime(MISSION_CHIME_BELL);
         break;
+    case HOLD_POWER_OFF:
+        power_mgr_request_poweroff("manual", false);
+        break;
     default: break;
     }
 }
@@ -877,6 +898,78 @@ void close_parent_screen(void)
     app_mode_t target = s_parent_return_mode;
     if (target == APP_MODE_PARENT_HOME) target = APP_MODE_IDLE;
     app_state_set_mode(target);
+}
+
+void open_power_screen(void)
+{
+    cancel_parent_hold();
+    s_power_opened_us = esp_timer_get_time();
+    if (s_power_hdr) lv_label_set_text(s_power_hdr, "Nghỉ ngơi?");
+    if (s_power_sub) {
+        device_config_t cfg;
+        app_state_get_config(&cfg);
+        int hold_ms = cfg.parent_confirm_hold_ms > 0 ? cfg.parent_confirm_hold_ms : 1500;
+        char sb[48];
+        snprintf(sb, sizeof(sb), "Giữ %.1fs để tắt nguồn", (float)hold_ms / 1000.0f);
+        lv_label_set_text(s_power_sub, sb);
+        lv_obj_set_style_text_color(s_power_sub, C_INK_SOFT, 0);
+    }
+    app_state_set_mode(APP_MODE_POWER_MENU);
+}
+
+void close_power_screen(void)
+{
+    cancel_parent_hold();
+    app_state_set_mode(APP_MODE_IDLE);
+}
+
+void on_power_sleep_click(lv_event_t *)
+{
+    if (esp_timer_get_time() - s_power_opened_us < 400000LL) return;
+    if (!accept_tap()) return;
+    wake_brightness();
+    power_mgr_request_sleep("manual");
+}
+
+void on_power_cancel_click(lv_event_t *)
+{
+    if (esp_timer_get_time() - s_power_opened_us < 300000LL) return;
+    if (!accept_tap()) return;
+    wake_brightness();
+    close_power_screen();
+}
+
+void on_power_off_hold(lv_event_t *e)
+{
+    if (esp_timer_get_time() - s_power_opened_us < 400000LL) return;
+    lv_event_code_t code = lv_event_get_code(e);
+    device_config_t cfg;
+    app_state_get_config(&cfg);
+    int hold_ms = cfg.parent_confirm_hold_ms > 0 ? cfg.parent_confirm_hold_ms : 1500;
+
+    if (code == LV_EVENT_PRESSED) {
+        wake_brightness();
+        s_hold_action = HOLD_POWER_OFF;
+        s_hold_start_us = esp_timer_get_time();
+        s_hold_fired = false;
+    } else if (code == LV_EVENT_RELEASED || code == LV_EVENT_PRESS_LOST) {
+        if (s_hold_action == HOLD_POWER_OFF) {
+            int64_t held_ms = (esp_timer_get_time() - s_hold_start_us) / 1000LL;
+            bool fired = s_hold_fired;
+            cancel_parent_hold();
+            if (s_power_sub) {
+                char sb[48];
+                snprintf(sb, sizeof(sb), "Giữ %.1fs để tắt nguồn", (float)hold_ms / 1000.0f);
+                lv_label_set_text(s_power_sub, sb);
+                lv_obj_set_style_text_color(s_power_sub, C_INK_SOFT, 0);
+            }
+            if (!fired && !is_swipe_suppressed() && held_ms >= 30 && held_ms < hold_ms) {
+                char msg[64];
+                snprintf(msg, sizeof(msg), "Giữ %.1fs để tắt nguồn!", (float)hold_ms / 1000.0f);
+                app_state_set_notice(msg, 1800);
+            }
+        }
+    }
 }
 
 /* ---- Face & Control Event Callbacks ---- */
@@ -1403,6 +1496,64 @@ void build_switch_confirm_modal(lv_obj_t *scr)
     lv_obj_add_event_cb(btn_no, on_switch_no, LV_EVENT_CLICKED, nullptr);
 }
 
+void build_power_layer(lv_obj_t *scr)
+{
+    /* Swipe-UP Power Menu overlay on top of the yawning bunny face.
+     * Two large pastel beans (Ngủ | Tắt nguồn with 1.5 s hold ring) + bottom Quay lại pill. */
+    s_power_layer = make_passthrough_layer(scr);
+    lv_obj_add_flag(s_power_layer, LV_OBJ_FLAG_HIDDEN);
+
+    s_power_hdr = lv_label_create(s_power_layer);
+    lv_label_set_text(s_power_hdr, "Nghỉ ngơi?");
+    lv_obj_set_style_text_font(s_power_hdr, &f20, 0);
+    lv_obj_set_style_text_color(s_power_hdr, C_INK, 0);
+    lv_obj_align(s_power_hdr, LV_ALIGN_CENTER, 0, -(kSafeR - 36));
+    lv_obj_clear_flag(s_power_hdr, LV_OBJ_FLAG_CLICKABLE);
+
+    s_power_sub = lv_label_create(s_power_layer);
+    lv_label_set_text(s_power_sub, "Giữ 1.5s để tắt nguồn");
+    lv_obj_set_style_text_font(s_power_sub, &f16, 0);
+    lv_obj_set_style_text_color(s_power_sub, C_INK_SOFT, 0);
+    lv_obj_align(s_power_sub, LV_ALIGN_CENTER, 0, -(kSafeR - 58));
+    lv_obj_clear_flag(s_power_sub, LV_OBJ_FLAG_CLICKABLE);
+
+    /* Left: Lavender plush bean = Ngủ (Light Sleep, short tap) */
+    lv_obj_t *sleep_vis = nullptr;
+    lv_obj_t *btn_sleep = create_hit_zone_plush(
+        s_power_layer, -kCenter, kSplitHitTop, -2, 98,
+        -61, 60, 112, 64, kStyleLav, 28, &sleep_vis);
+    {
+        lv_obj_t *mi = add_ui_icon(sleep_vis, UI_ICO_MOON);
+        lv_obj_align(mi, LV_ALIGN_CENTER, 0, -13);
+        lv_obj_t *ml = add_row_label(sleep_vis, "Ngủ", &f20, C_INK_DARK);
+        lv_obj_align(ml, LV_ALIGN_CENTER, 0, 14);
+    }
+    lv_obj_add_event_cb(btn_sleep, on_power_sleep_click, LV_EVENT_CLICKED, nullptr);
+
+    /* Right: Rose plush bean = Tắt nguồn (Deepest Sleep, 1.5 s hold ring confirm) */
+    lv_obj_t *off_vis = nullptr;
+    lv_obj_t *btn_off = create_hit_zone_plush(
+        s_power_layer, 2, kSplitHitTop, kCenter, 98,
+        61, 60, 112, 64, kStyleRose, 28, &off_vis);
+    {
+        lv_obj_t *pi = add_ui_icon(off_vis, UI_ICO_POWER);
+        lv_obj_align(pi, LV_ALIGN_CENTER, 0, -13);
+        lv_obj_t *pl = add_row_label(off_vis, "Tắt nguồn", &f16, C_INK_DARK);
+        lv_obj_align(pl, LV_ALIGN_CENTER, 0, 14);
+    }
+    lv_obj_add_event_cb(btn_off, on_power_off_hold, LV_EVENT_ALL, nullptr);
+
+    /* Bottom clickable Quay lại pill + swipe-down hint */
+    lv_obj_t *btn_back = create_cloud_pill(s_power_layer, 118, 30, C_CLOUD_BORDER, 15);
+    lv_obj_add_flag(btn_back, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_set_ext_click_area(btn_back, 14);
+    lv_obj_align(btn_back, LV_ALIGN_CENTER, 0, 116);
+    lv_obj_t *bl = add_row_label(btn_back, "Quay lại", &f16, C_INK);
+    lv_obj_center(bl);
+    lv_obj_add_event_cb(btn_back, on_any_btn_pressed, LV_EVENT_PRESSED, nullptr);
+    lv_obj_add_event_cb(btn_back, on_power_cancel_click, LV_EVENT_CLICKED, nullptr);
+}
+
 void build_ota_view(lv_obj_t *scr)
 {
     s_view_ota = make_fullscreen_layer(scr);
@@ -1920,6 +2071,18 @@ void gesture_hold_tick_cb(lv_timer_t *)
                         /* Playing: swipe up = louder, swipe down = quieter */
                         adjust_volume_with_flash(dy < 0 ? 12 : -12);
                     }
+                } else if (!story_gestures && ady >= kSwipeMinDx && ady * 10 > adx * 13) {
+                    s_swipe_handled = true;
+                    s_swipe_suppress_until_us = now + kSwipeSuppressUs;
+                    wake_brightness();
+                    if (dy < 0 && (cur == APP_MODE_IDLE || cur == APP_MODE_SLEEP) &&
+                        !audio_player_is_active()) {
+                        /* Home/Idle swipe UP -> Power Menu (Ngủ / Tắt nguồn) */
+                        open_power_screen();
+                    } else if (dy > 0 && cur == APP_MODE_POWER_MENU) {
+                        /* Power Menu swipe DOWN -> return to Home */
+                        close_power_screen();
+                    }
                 } else if (adx >= kSwipeMinDx && adx * 10 > ady * 13) {
                     s_swipe_handled = true;
                     s_swipe_suppress_until_us = now + kSwipeSuppressUs;
@@ -1950,9 +2113,13 @@ void gesture_hold_tick_cb(lv_timer_t *)
         }
     }
 
-    /* Press-and-hold filling confirmation ring on Parent screen */
+    /* Press-and-hold filling confirmation ring (Parent actions + Power Off button) */
     if (s_hold_action != HOLD_NONE && !s_hold_fired) {
-        if (app_state_get_mode() != APP_MODE_PARENT_HOME) {
+        app_mode_t cur_m = app_state_get_mode();
+        bool valid_mode = (s_hold_action == HOLD_POWER_OFF)
+                              ? (cur_m == APP_MODE_POWER_MENU)
+                              : (cur_m == APP_MODE_PARENT_HOME);
+        if (!valid_mode) {
             cancel_parent_hold();
             return;
         }
@@ -1964,7 +2131,8 @@ void gesture_hold_tick_cb(lv_timer_t *)
         if (pct > 100) pct = 100;
 
         bool positive = (s_hold_action == HOLD_APPROVE_GOOD || s_hold_action == HOLD_WALLET_PLUS);
-        lv_color_t ring_col = positive ? kStyleMint.fill : kStyleRose.fill;
+        lv_color_t ring_col = positive ? kStyleMint.fill : kStyleRose.border;
+        lv_obj_clear_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
         lv_obj_set_style_arc_width(s_ring_arc, 10, LV_PART_INDICATOR);
         lv_obj_set_style_arc_color(s_ring_arc, ring_col, LV_PART_INDICATOR);
         int sweep = (pct * 360) / 100;
@@ -1973,10 +2141,17 @@ void gesture_hold_tick_cb(lv_timer_t *)
 
         char hbuf[40];
         snprintf(hbuf, sizeof(hbuf), "Đang giữ... %d%%", pct);
-        if (s_p_bat_strip) lv_obj_add_flag(s_p_bat_strip, LV_OBJ_FLAG_HIDDEN);
-        lv_obj_clear_flag(s_parent_hold_hint, LV_OBJ_FLAG_HIDDEN);
-        lv_label_set_text(s_parent_hold_hint, hbuf);
-        lv_obj_set_style_text_color(s_parent_hold_hint, ring_col, 0);
+        if (s_hold_action == HOLD_POWER_OFF) {
+            if (s_power_sub) {
+                lv_label_set_text(s_power_sub, hbuf);
+                lv_obj_set_style_text_color(s_power_sub, C_CRIT_RED, 0);
+            }
+        } else {
+            if (s_p_bat_strip) lv_obj_add_flag(s_p_bat_strip, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_clear_flag(s_parent_hold_hint, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(s_parent_hold_hint, hbuf);
+            lv_obj_set_style_text_color(s_parent_hold_hint, ring_col, 0);
+        }
 
         if (elapsed_ms >= hold_ms) {
             HoldAction act = s_hold_action;
@@ -2054,10 +2229,11 @@ void ui_tick_cb(lv_timer_t *)
     const day_slot_info_t *sinfo = time_of_day_slot_info(slot);
 
     /* Mode transition bookkeeping */
-    if (snap.mode != s_last_mode) {
+    bool mode_changed = (snap.mode != s_last_mode);
+    if (mode_changed) {
         s_last_mode = snap.mode;
         s_mode_entered_us = now;
-        if (snap.mode != APP_MODE_PARENT_HOME) cancel_parent_hold();
+        if (snap.mode != APP_MODE_PARENT_HOME && snap.mode != APP_MODE_POWER_MENU) cancel_parent_hold();
         if (snap.mode == APP_MODE_PLAYING && s_hint_shown < kHintTimes) {
             s_hint_until_us = now + kHintUs;
             s_hint_shown++;
@@ -2132,8 +2308,9 @@ void ui_tick_cb(lv_timer_t *)
                    snap.battery.level == BATTERY_LEVEL_LOW;
 
     if (snap.mode == APP_MODE_PARENT_HOME) {
+        if (s_power_layer) lv_obj_add_flag(s_power_layer, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
-        apply_brightness(bat_crit ? kBrightCritical : kBrightNormal);
+        apply_brightness(bat_crit ? kBrightCritical : (snap.power.on_battery ? kBrightBattery : kBrightNormal));
         apply_screen_bg(kDarkParentHex);
         lv_obj_set_style_arc_color(s_ring_arc, C_RING_TRACK_DARK, LV_PART_MAIN);
         if (s_hold_action == HOLD_NONE) {
@@ -2145,8 +2322,9 @@ void ui_tick_cb(lv_timer_t *)
     }
 
     if (snap.mode == APP_MODE_OTA) {
+        if (s_power_layer) lv_obj_add_flag(s_power_layer, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
-        apply_brightness(bat_crit ? kBrightCritical : kBrightNormal);
+        apply_brightness(bat_crit ? kBrightCritical : (snap.power.on_battery ? kBrightBattery : kBrightNormal));
         apply_screen_bg(kDarkParentHex);
         lv_obj_set_style_arc_color(s_ring_arc, C_RING_TRACK_DARK, LV_PART_MAIN);
         lv_obj_set_style_arc_color(s_ring_arc, C_SKY, LV_PART_INDICATOR);
@@ -2160,9 +2338,26 @@ void ui_tick_cb(lv_timer_t *)
         return;
     }
 
-    /* ---- Full-Screen Bunny Face Animation (25 FPS) ---- */
+    /* Power Menu overlay visibility */
+    bool power_menu_open = (snap.mode == APP_MODE_POWER_MENU);
+    if (s_power_layer) {
+        if (power_menu_open) {
+            if (lv_obj_has_flag(s_power_layer, LV_OBJ_FLAG_HIDDEN)) {
+                lv_obj_clear_flag(s_power_layer, LV_OBJ_FLAG_HIDDEN);
+                lv_obj_move_foreground(s_power_layer);
+                lv_obj_move_foreground(s_ring_arc);
+                lv_obj_move_foreground(s_status_dot);
+            }
+        } else if (!lv_obj_has_flag(s_power_layer, LV_OBJ_FLAG_HIDDEN)) {
+            lv_obj_add_flag(s_power_layer, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
+
+    /* ---- Full-Screen Bunny Face Animation (25 FPS active / 5 FPS idle on battery) ---- */
     lv_obj_set_style_arc_color(s_ring_arc, C_RING_TRACK_LIGHT, LV_PART_MAIN);
-    lv_obj_set_style_arc_width(s_ring_arc, 7, LV_PART_INDICATOR);
+    if (s_hold_action == HOLD_NONE) {
+        lv_obj_set_style_arc_width(s_ring_arc, 7, LV_PART_INDICATOR);
+    }
 
     uint8_t speak_lvl = app_state_get_speak_level();
     sleep_activity_t act = {};
@@ -2178,29 +2373,43 @@ void ui_tick_cb(lv_timer_t *)
 
     /* Fur colour by time of day & activity (clean solid fur, no busy scenery) */
     uint32_t fur_hex = kFurDayHex;
-    if (is_sleeping_face) {
+    if (is_sleeping_face || snap.mode == APP_MODE_POWER_TRANSITION) {
         fur_hex = kFurNightHex;
-    } else if (face_vis == FACE_VISUAL_TALKING_NIGHT ||
+    } else if (power_menu_open || face_vis == FACE_VISUAL_TALKING_NIGHT ||
                (face_vis == FACE_VISUAL_IDLE_AWAKE &&
                 (slot == DAY_SLOT_EVENING || slot == DAY_SLOT_NIGHT))) {
         fur_hex = kFurEveningHex;
     }
     apply_screen_bg(fur_hex);
 
-    /* Backlight dimming (capped at kBrightCritical when battery <8% to prevent brownout) */
-    int target_bright = kBrightNormal;
-    if (is_sleeping_face && snap.mode == APP_MODE_SLEEP) {
+    /* Backlight dimming (on USB keeps full 88%; on battery uses 55% awake / 18% inactivity dim) */
+    int base_bright = snap.power.on_battery ? kBrightBattery : kBrightNormal;
+    int target_bright = base_bright;
+    if (snap.mode == APP_MODE_POWER_TRANSITION) {
+        target_bright = snap.power.on_battery ? 28 : 42;
+    } else if (is_sleeping_face && snap.mode == APP_MODE_SLEEP) {
         target_bright = sinfo->sleep_brightness;
     } else if (is_talking_face && snap.mode == APP_MODE_PLAYING) {
         bool dim = !snap.play_paused && !switch_open &&
                    (now - snap.last_touch_us) >= kAutoDimAfterUs &&
                    (now - snap.play_started_us) >= kAutoDimAfterUs;
-        target_bright = dim ? kBrightDimPlay : kBrightNormal;
+        target_bright = dim ? kBrightDimPlay : base_bright;
+    } else if (snap.power.on_battery && snap.power.mode == POWER_MODE_DIM &&
+               (snap.mode == APP_MODE_IDLE || snap.mode == APP_MODE_SLEEP)) {
+        target_bright = kBrightBatteryDim;
     }
     if (bat_crit && target_bright > kBrightCritical) {
         target_bright = kBrightCritical;
     }
     apply_brightness(target_bright);
+
+    /* Throttle redundant idle redraws to 5 FPS on battery when no active animation/touch is running */
+    bool notice_up = !lv_obj_has_flag(s_notice_pill, LV_OBJ_FLAG_HIDDEN);
+    if (!mode_changed && snap.power.low_fps_idle && !notice_up && now >= s_flash_until_us &&
+        now >= s_touch_gaze_until_us && s_blink_start_us == 0 && s_nose_twitch_start_us == 0 &&
+        (is_sleeping_face || face_vis == FACE_VISUAL_IDLE_AWAKE) && (s_anim_tick % 5 != 0)) {
+        return;
+    }
 
     /* Base expression per state */
     face_eye_t eye_l = FACE_EYE_OPEN;
@@ -2243,14 +2452,13 @@ void ui_tick_cb(lv_timer_t *)
                          !switch_open && !flash_active && now < s_hint_until_us);
 
     int face_dy = 0;
-    if (paused_ui) face_dy = kPausedFaceDy;
+    if (paused_ui || power_menu_open) face_dy = kPausedFaceDy;
     else if (switch_open) face_dy = kSwitchFaceDy;
     else if (snap.mode == APP_MODE_TASK_ACTIVE || snap.mode == APP_MODE_NO_CARROTS) face_dy = kTaskFaceDy;
     else if (hint_visible) face_dy = kHintFaceDy;
     else if (snap.mode == APP_MODE_LISTENING) face_dy = kListenFaceDy;
 
     /* Update compact top battery pill on idle/sleep (and only on low/critical while playing a story) */
-    bool notice_up = !lv_obj_has_flag(s_notice_pill, LV_OBJ_FLAG_HIDDEN);
     bool show_bat_pill = false;
     if (snap.battery.valid && !notice_up) {
         if (is_sleeping_face || face_vis == FACE_VISUAL_IDLE_AWAKE) {
@@ -2505,6 +2713,37 @@ void ui_tick_cb(lv_timer_t *)
         lv_label_set_text(s_top_caption, is_cap ? "Hôm nay đủ rồi!" : "Hết cà rốt!");
         lv_obj_clear_flag(s_top_caption, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(s_home_seg, LV_OBJ_FLAG_HIDDEN);
+    } else if (snap.mode == APP_MODE_POWER_MENU) {
+        /* Cozy yawning bunny face while choosing Ngủ or Tắt nguồn */
+        eye_l = eye_r = FACE_EYE_HALF;
+        mouth = ((s_anim_tick / 36) % 3 == 0) ? FACE_MOUTH_SMILE : FACE_MOUTH_YAWN;
+        blush_opa = 150;
+        allow_glance = false;
+        use_forced_gaze = true;
+        forced_gx = 0.0f;
+        forced_gy = 3.0f;
+        if (s_hold_action == HOLD_NONE) {
+            lv_obj_add_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
+            lv_arc_set_angles(s_ring_arc, 0, 0);
+        }
+    } else if (snap.mode == APP_MODE_POWER_TRANSITION) {
+        /* Short goodbye / falling-asleep transition before hardware sleep / power off */
+        bool is_crit_off = (snap.power.transition_kind == POWER_TRANSITION_CRITICAL_OFF);
+        bool is_off = (snap.power.transition_kind == POWER_TRANSITION_POWEROFF);
+        eye_l = eye_r = FACE_EYE_CLOSED;
+        mouth = is_crit_off ? FACE_MOUTH_SOFT_SAD : FACE_MOUTH_SMILE;
+        blush_opa = 115;
+        allow_blink = false;
+        allow_glance = false;
+        breath_dy = (int)(3.0f * sinf((float)s_anim_tick * 0.08f));
+        lv_obj_clear_flag(s_prop_zzz, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_align(s_prop_zzz, LV_ALIGN_CENTER, 76, -78 - ((s_anim_tick / 10) % 3) * 4);
+        lv_obj_add_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
+        lv_label_set_text(s_chin_caption,
+                          is_crit_off ? "Pin cạn! Cắm sạc nhé!"
+                                      : (is_off ? "Tạm biệt bé nhé!" : "Thỏ đi ngủ đây..."));
+        lv_obj_align(s_chin_caption, LV_ALIGN_CENTER, 0, 96);
+        lv_obj_clear_flag(s_chin_caption, LV_OBJ_FLAG_HIDDEN);
     }
 
     /* Random realistic blink overlay (160ms: HALF -> CLOSED -> CLOSED -> HALF) */
@@ -2663,6 +2902,7 @@ void ui_init(void)
     build_parent_view(scr);
     build_ota_view(scr);
     build_switch_confirm_modal(scr);
+    build_power_layer(scr);
     /* Ring & status dot stay above screen layers so countdown, story progress and the 1.5 s
      * hold ring remain crisp and unobstructed. */
     lv_obj_move_foreground(s_ring_arc);

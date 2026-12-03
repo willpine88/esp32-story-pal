@@ -432,4 +432,58 @@ def test_device_battery_telemetry_and_history(tmp_path: Path) -> None:
     assert b3["current"]["usb_present"] is True
     assert b3["current"]["percent"] is None
     assert len(b3["history"]) == 3
+
+    # Power events (sleep / wake / poweroff) & configurable battery dim/sleep settings
+    r_set = client.post(
+        "/api/parent/settings",
+        json={"battery_dim_minutes": 3, "battery_sleep_minutes": 15},
+    )
+    assert r_set.status_code == 200
+    assert r_set.json()["battery_dim_minutes"] == 3
+    assert r_set.json()["battery_sleep_minutes"] == 15
+
+    r_cfg2 = client.get("/api/device/config?fw=0.8.0", headers=headers)
+    assert r_cfg2.status_code == 200
+    assert r_cfg2.json()["battery_dim_minutes"] == 3
+    assert r_cfg2.json()["battery_sleep_minutes"] == 15
+
+    r_slp = client.post(
+        "/api/device/power_event",
+        json={
+            "event": "sleep",
+            "power_mode": "sleeping",
+            "reason": "manual",
+            "fw": "0.8.0",
+            "bat_present": True,
+            "bat_pct": 65,
+            "bat_mv": 3860,
+            "bat_ma": -140,
+        },
+        headers=headers,
+    )
+    assert r_slp.status_code == 200
+    r_wake = client.post(
+        "/api/device/power_event",
+        json={
+            "event": "wake",
+            "power_mode": "awake",
+            "reason": "touch",
+            "fw": "0.8.0",
+            "bat_present": True,
+            "bat_pct": 64,
+            "bat_mv": 3855,
+            "bat_ma": -135,
+            "sleep_duration_sec": 600,
+            "sleep_avg_ma": -14,
+        },
+        headers=headers,
+    )
+    assert r_wake.status_code == 200
+    b4 = client.get("/api/parent/device/battery").json()
+    assert b4["current"]["power_mode"] == "awake"
+    assert b4["current"]["last_power_event"] == "wake"
+    assert b4["current"]["last_sleep_avg_ma"] == -14
+    assert len(b4["power_events"]) == 2
+    assert b4["power_events"][0]["event"] == "wake"
+    assert b4["power_events"][1]["event"] == "sleep"
     app.state.storage.close()

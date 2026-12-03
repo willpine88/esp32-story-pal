@@ -21,7 +21,7 @@ from pathlib import Path
 
 from PIL import Image, ImageDraw
 
-from generate_face_assets import FUR_DAY, grid_to_img, load_font, make_part_grids
+from generate_face_assets import FUR_DAY, FUR_EVENING, FUR_NIGHT, grid_to_img, load_font, make_part_grids
 from render_touch_targets_preview import (
     BTN_CARROT,
     BTN_LAV,
@@ -52,6 +52,7 @@ from render_touch_targets_preview import (
 )
 
 OUT_PNG = Path(__file__).resolve().parent / "preview_battery_states.png"
+OUT_POWER_PNG = Path(__file__).resolve().parent / "preview_power_and_battery.png"
 PARTS = make_part_grids()
 CRIT_RED = (201, 58, 92)
 MINT_TXT = (126, 223, 181)
@@ -175,7 +176,7 @@ def render_parent_system_big_battery() -> Image.Image:
     p.text_left(-50, cy + 11, "4.02V • +280mA • ~38p", F13, PARENT_MUTED)
 
     # System info lines
-    p.text(0, 4, "v0.7.0 (OTA OK) • 11:35 Trưa\n192.168.88.239 (-45 dBm) • 90°", F13, CREAM)
+    p.text(0, 4, "v0.8.0 (OTA OK) • 11:35 Trưa\n192.168.88.239 (-45 dBm) • 90°", F13, CREAM)
 
     # OTA button
     p.plush_btn(0, 42, 188, 38, BTN_CARROT, radius=19, shadow_dy=3)
@@ -184,6 +185,42 @@ def render_parent_system_big_battery() -> Image.Image:
     draw_parent_dock(p, 2)
     p.page_dots(1, dark=True)
     p.ring(PARENT_RING_TRACK, 0, width=7)
+    p.status_dot()
+    return p.finish()
+
+
+def render_power_menu(*, hold_pct: int = 0) -> Image.Image:
+    p = Panel(bg=FUR_EVENING)
+    p.face(eye="HALF", mouth="YAWN", dy=-28, gaze_y=3, blush_alpha=0.58)
+    p.text(0, -(SAFE_R - 36), "Nghỉ ngơi?", F20, INK)
+    if hold_pct > 0:
+        p.text(0, -(SAFE_R - 58), f"Đang giữ... {hold_pct}%", F15, CRIT_RED)
+        p.ring(BTN_ROSE[1], int(360 * hold_pct / 100), width=10)
+    else:
+        p.text(0, -(SAFE_R - 58), "Giữ 1.5s để tắt nguồn", F15, INK_SOFT)
+
+    # Left: Lavender bean = Ngủ
+    p.plush_btn(-61, 60, 112, 64, BTN_LAV, radius=28)
+    p.ico("ICO_MOON", -61, 47, scale=2)
+    p.text(-61, 74, "Ngủ", F20, INK_DARK)
+
+    # Right: Rose bean = Tắt nguồn
+    p.plush_btn(61, 60, 112, 64, BTN_ROSE, radius=28)
+    p.ico("ICO_POWER", 61, 47, scale=2)
+    p.text(61, 74, "Tắt nguồn", F15, INK_DARK)
+
+    # Bottom Quay lại pill
+    p.cloud_pill(0, 116, 118, 30, CLOUD_BORDER, radius=15)
+    p.text(0, 116, "Quay lại", F15, INK)
+    p.status_dot()
+    return p.finish()
+
+
+def render_power_transition(caption: str, *, sad: bool = False) -> Image.Image:
+    p = Panel(bg=FUR_NIGHT)
+    p.face(eye="CLOSED", mouth="SOFT_SAD" if sad else "SMILE", blush_alpha=0.45)
+    p.paste(grid_to_img(PARTS["ZZZ"], 3), 76, -80)
+    p.text(0, 96, caption, F16, INK_SOFT)
     p.status_dot()
     return p.finish()
 
@@ -209,16 +246,7 @@ def main() -> None:
             ),
         ),
         (
-            "3. Full (100% • charge done)",
-            render_home_state(
-                ico_name="ICO_BAT_FULL",
-                label="100%",
-                border_col=BTN_MINT[1],
-                txt_col=INK,
-            ),
-        ),
-        (
-            "4. Low (<20% • sleepy/hungry)",
+            "3. Low (<20% • sleepy/hungry)",
             render_home_state(
                 ico_name="ICO_BAT_LOW",
                 label="14%",
@@ -231,7 +259,7 @@ def main() -> None:
             ),
         ),
         (
-            "5. Critical (<8% • dim + guard)",
+            "4. Critical (<8% • dim + guard)",
             render_home_state(
                 ico_name="ICO_BAT_CRIT",
                 label="6%",
@@ -246,7 +274,7 @@ def main() -> None:
             ),
         ),
         (
-            "6. No Battery (USB only)",
+            "5. No Battery (USB only)",
             render_home_state(
                 ico_name="ICO_USB_PLUG",
                 label="USB",
@@ -255,16 +283,41 @@ def main() -> None:
             ),
         ),
         (
-            "7. Parent • Việc (Battery Strip)",
+            "6. Parent • Việc (Battery Strip)",
             render_parent_missions_with_battery(),
         ),
         (
-            "8. Parent • Máy (Big Battery Card)",
+            "7. Parent • Máy (Big Battery Card)",
             render_parent_system_big_battery(),
+        ),
+        (
+            "8. Full (100% • charge done)",
+            render_home_state(
+                ico_name="ICO_BAT_FULL",
+                label="100%",
+                border_col=BTN_MINT[1],
+                txt_col=INK,
+            ),
+        ),
+        (
+            "9. Swipe UP → Power Menu",
+            render_power_menu(hold_pct=0),
+        ),
+        (
+            "10. Hold 1.5s → Tắt nguồn",
+            render_power_menu(hold_pct=65),
+        ),
+        (
+            "11. Transition → Ngủ",
+            render_power_transition("Thỏ đi ngủ đây..."),
+        ),
+        (
+            "12. Transition → Tắt nguồn",
+            render_power_transition("Tạm biệt bé nhé!"),
         ),
     ]
 
-    cols, rows = 4, 2
+    cols, rows = 4, 3
     pad = 24
     title_h = 56
     cap_h = 34
@@ -278,7 +331,7 @@ def main() -> None:
     title_font = load_font(22, bold=True)
     cap_font = load_font(15, bold=True)
 
-    header = "Bé Thỏ v0.7.0 — Battery UI States (360×360 Round, Safe R = 150 px)"
+    header = "Bé Thỏ v0.8.0 — Power Menu & Battery UI States (360×360 Round, Safe R = 150 px)"
     hb = draw.textbbox((0, 0), header, font=title_font)
     draw.text(((sheet_w - (hb[2] - hb[0])) // 2, 16), header, font=title_font, fill=(255, 246, 232, 255))
 
@@ -291,8 +344,10 @@ def main() -> None:
         cw = cb[2] - cb[0]
         draw.text((x + (SCR - cw) // 2, y + SCR + 8), caption, font=cap_font, fill=(224, 214, 236, 255))
 
-    sheet.convert("RGB").save(OUT_PNG)
-    print(f"Generated: {OUT_PNG} ({sheet_w}x{sheet_h})")
+    rgb = sheet.convert("RGB")
+    rgb.save(OUT_PNG)
+    rgb.save(OUT_POWER_PNG)
+    print(f"Generated: {OUT_PNG} & {OUT_POWER_PNG} ({sheet_w}x{sheet_h})")
 
 
 if __name__ == "__main__":

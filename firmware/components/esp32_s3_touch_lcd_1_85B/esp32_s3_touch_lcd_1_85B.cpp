@@ -1454,6 +1454,38 @@ int bsp_display_get_rotation_deg(void)
     return display_rotation_deg;
 }
 
+esp_err_t bsp_display_sleep(bool enter_sleep)
+{
+    if (!panel || !lcd_io) return ESP_ERR_INVALID_STATE;
+    if (enter_sleep) {
+        bsp_display_backlight_off();
+        /* Drain any in-flight QSPI DMA transfer before issuing DISPOFF + SLPIN. */
+        esp_lcd_panel_io_tx_param(lcd_io, -1, nullptr, 0);
+        esp_err_t ret = esp_lcd_panel_disp_on_off(panel, false);
+        if (ret != ESP_OK) return ret;
+        /* ST77916 QSPI write command opcode (0x02) + SLPIN (0x10). */
+        const int cmd_slpin = (0x02 << 24) | (0x10 << 8);
+        ret = esp_lcd_panel_io_tx_param(lcd_io, cmd_slpin, nullptr, 0);
+        vTaskDelay(pdMS_TO_TICKS(10));
+        return ret;
+    }
+
+    /* Wake: ST77916 QSPI SLPOUT (0x11) requires 120 ms before DISPON. */
+    const int cmd_slpout = (0x02 << 24) | (0x11 << 8);
+    esp_err_t ret = esp_lcd_panel_io_tx_param(lcd_io, cmd_slpout, nullptr, 0);
+    if (ret != ESP_OK) return ret;
+    vTaskDelay(pdMS_TO_TICKS(120));
+    ret = esp_lcd_panel_disp_on_off(panel, true);
+    if (ret != ESP_OK) return ret;
+    if (display) {
+        lv_obj_t *scr = lv_display_get_screen_active(display);
+        if (scr) lv_obj_invalidate(scr);
+        lv_refr_now(display);
+        esp_lcd_panel_io_tx_param(lcd_io, -1, nullptr, 0);
+    }
+    return ESP_OK;
+}
+
 void bsp_display_rotate(lv_display_t *disp, lv_disp_rotation_t rotation)
 {
     (void)disp;

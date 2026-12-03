@@ -19,6 +19,7 @@
 #include "freertos/task.h"
 #include "mission_mgr.h"
 #include "net_client.h"
+#include "power_mgr.h"
 
 static const char *TAG = "voice_vad";
 
@@ -757,6 +758,7 @@ bool voice_vad_init(void)
 void voice_vad_trigger(void)
 {
     app_state_touch_activity();
+    power_mgr_boost_now();
     app_mode_t mode = app_state_get_mode();
     if (mode == APP_MODE_LISTENING) {
         s_manual_stop.store(true);
@@ -764,7 +766,8 @@ void voice_vad_trigger(void)
     }
     if (mode == APP_MODE_THINKING || mode == APP_MODE_OTA ||
         mode == APP_MODE_TASK_ACTIVE || mode == APP_MODE_TASK_PENDING ||
-        mode == APP_MODE_PARENT_HOME || s_busy.load()) {
+        mode == APP_MODE_PARENT_HOME || mode == APP_MODE_POWER_MENU ||
+        mode == APP_MODE_POWER_TRANSITION || s_busy.load()) {
         return;
     }
     if (mode == APP_MODE_IDLE || mode == APP_MODE_SLEEP || mode == APP_MODE_REJECT) {

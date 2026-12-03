@@ -5,6 +5,7 @@ idf_component_register(
         "audio_hw.cpp"
         "audio_player.cpp"
         "battery_mgr.cpp"
+        "power_mgr.cpp"
         "net_client.cpp"
         "mission_mgr.cpp"
         "time_of_day.cpp"
@@ -18,6 +19,7 @@ idf_component_register(
     REQUIRES esp32_s3_touch_lcd_1_85B bsp_extra
     PRIV_REQUIRES
         esp_timer
+        esp_pm
         esp_wifi
         esp_netif
         esp_event

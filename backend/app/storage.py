@@ -16,10 +16,12 @@ from .models import (
     HistoryEntry,
     ParentSettings,
     ParentSettingsUpdate,
+    PowerEventEntry,
 )
 
 DEFAULT_VAD_SILENCE_MS = 950
 BATTERY_HISTORY_MAX_ROWS = 288
+POWER_EVENTS_MAX_ROWS = 40
 BATTERY_HISTORY_INTERVAL_SEC = 300.0
 BATTERY_HISTORY_DELTA_INTERVAL_SEC = 60.0
 
@@ -195,10 +197,25 @@ class Storage:
                     current_ma INTEGER,
                     time_to_empty_min INTEGER,
                     time_to_full_min INTEGER,
+                    power_mode TEXT NOT NULL DEFAULT 'awake',
+                    last_power_event TEXT NOT NULL DEFAULT '',
+                    last_power_event_at TEXT NOT NULL DEFAULT '',
+                    last_sleep_avg_ma INTEGER,
                     updated_at TEXT NOT NULL
                 )
                 """
             )
+            existing_cols = {
+                str(r["name"]) for r in cur.execute("PRAGMA table_info(device_telemetry)").fetchall()
+            }
+            for col_name, col_def in (
+                ("power_mode", "TEXT NOT NULL DEFAULT 'awake'"),
+                ("last_power_event", "TEXT NOT NULL DEFAULT ''"),
+                ("last_power_event_at", "TEXT NOT NULL DEFAULT ''"),
+                ("last_sleep_avg_ma", "INTEGER"),
+            ):
+                if col_name not in existing_cols:
+                    cur.execute(f"ALTER TABLE device_telemetry ADD COLUMN {col_name} {col_def}")
             cur.execute(
                 """
                 CREATE TABLE IF NOT EXISTS battery_history (
@@ -216,6 +233,25 @@ class Storage:
             )
             cur.execute(
                 "CREATE INDEX IF NOT EXISTS idx_battery_history_id ON battery_history(id DESC)"
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS power_events (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recorded_at TEXT NOT NULL,
+                    event TEXT NOT NULL,
+                    power_mode TEXT NOT NULL DEFAULT '',
+                    reason TEXT NOT NULL DEFAULT '',
+                    bat_pct INTEGER,
+                    bat_mv INTEGER,
+                    bat_ma INTEGER,
+                    sleep_duration_sec INTEGER NOT NULL DEFAULT 0,
+                    sleep_avg_ma INTEGER
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_power_events_id ON power_events(id DESC)"
             )
             self._conn.commit()
 
@@ -483,6 +519,7 @@ class Storage:
         time_to_full_min: Optional[int] = None,
         fw_version: str = "",
         mode: str = "",
+        power_mode: str = "",
     ) -> tuple[BatteryTelemetry, bool]:
         """Persist latest device battery telemetry and append a throttled history point.
 
@@ -499,19 +536,27 @@ class Storage:
         history_appended = False
         with self._lock:
             prev_row = self._conn.execute(
-                "SELECT fw_version, mode FROM device_telemetry WHERE id = 1"
+                "SELECT fw_version, mode, power_mode, last_power_event, last_power_event_at, last_sleep_avg_ma "
+                "FROM device_telemetry WHERE id = 1"
             ).fetchone()
             eff_fw = fw_version.strip() or (str(prev_row["fw_version"]) if prev_row else "")
             eff_mode = mode.strip() or (str(prev_row["mode"]) if prev_row else "")
+            default_pm = "charging" if (charging or charge_done) else "awake"
+            eff_pm = power_mode.strip() or default_pm
+            prev_evt = str(prev_row["last_power_event"]) if prev_row else ""
+            prev_evt_at = str(prev_row["last_power_event_at"]) if prev_row else ""
+            prev_sleep_ma = prev_row["last_sleep_avg_ma"] if prev_row else None
 
             self._conn.execute(
                 """
                 INSERT INTO device_telemetry (
                     id, fw_version, mode, present, percent, voltage_mv,
                     charging, charge_done, usb_present, current_ma,
-                    time_to_empty_min, time_to_full_min, updated_at
+                    time_to_empty_min, time_to_full_min,
+                    power_mode, last_power_event, last_power_event_at, last_sleep_avg_ma,
+                    updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     fw_version = excluded.fw_version,
                     mode = excluded.mode,
@@ -524,6 +569,7 @@ class Storage:
                     current_ma = excluded.current_ma,
                     time_to_empty_min = excluded.time_to_empty_min,
                     time_to_full_min = excluded.time_to_full_min,
+                    power_mode = excluded.power_mode,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -538,6 +584,10 @@ class Storage:
                     clean_ma,
                     clean_tte,
                     clean_ttf,
+                    eff_pm[:24],
+                    prev_evt,
+                    prev_evt_at,
+                    prev_sleep_ma,
                     now,
                 ),
             )
@@ -637,6 +687,149 @@ class Storage:
             for r in reversed(rows)
         ]
 
+    def record_power_event(
+        self,
+        *,
+        event: str,
+        power_mode: str,
+        reason: str = "",
+        fw_version: str = "",
+        bat_present: Optional[bool] = None,
+        bat_pct: Optional[int] = None,
+        bat_mv: Optional[int] = None,
+        bat_chg: Optional[bool] = None,
+        bat_ma: Optional[int] = None,
+        sleep_duration_sec: int = 0,
+        sleep_avg_ma: int = 0,
+    ) -> PowerEventEntry:
+        now = utc_now_iso()
+        clean_sleep_ma = int(sleep_avg_ma) if sleep_avg_ma != 0 else None
+        with self._lock:
+            cur = self._conn.execute(
+                """
+                INSERT INTO power_events (
+                    recorded_at, event, power_mode, reason,
+                    bat_pct, bat_mv, bat_ma, sleep_duration_sec, sleep_avg_ma
+                )
+                VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+                """,
+                (
+                    now,
+                    event[:24],
+                    power_mode[:24],
+                    reason[:32],
+                    bat_pct,
+                    bat_mv,
+                    bat_ma,
+                    max(0, int(sleep_duration_sec)),
+                    clean_sleep_ma,
+                ),
+            )
+            row_id = int(cur.lastrowid)
+            self._conn.execute(
+                """
+                DELETE FROM power_events
+                WHERE id NOT IN (SELECT id FROM power_events ORDER BY id DESC LIMIT ?)
+                """,
+                (POWER_EVENTS_MAX_ROWS,),
+            )
+
+            prev = self._conn.execute(
+                "SELECT * FROM device_telemetry WHERE id = 1"
+            ).fetchone()
+            if prev:
+                self._conn.execute(
+                    """
+                    UPDATE device_telemetry
+                    SET power_mode = ?,
+                        last_power_event = ?,
+                        last_power_event_at = ?,
+                        last_sleep_avg_ma = COALESCE(?, last_sleep_avg_ma),
+                        fw_version = CASE WHEN ? != '' THEN ? ELSE fw_version END,
+                        percent = COALESCE(?, percent),
+                        voltage_mv = COALESCE(?, voltage_mv),
+                        current_ma = COALESCE(?, current_ma),
+                        updated_at = ?
+                    WHERE id = 1
+                    """,
+                    (
+                        power_mode[:24],
+                        event[:24],
+                        now,
+                        clean_sleep_ma,
+                        fw_version.strip()[:48],
+                        fw_version.strip()[:48],
+                        bat_pct,
+                        bat_mv,
+                        bat_ma,
+                        now,
+                    ),
+                )
+            else:
+                self._conn.execute(
+                    """
+                    INSERT INTO device_telemetry (
+                        id, fw_version, mode, present, percent, voltage_mv,
+                        charging, charge_done, usb_present, current_ma,
+                        power_mode, last_power_event, last_power_event_at, last_sleep_avg_ma,
+                        updated_at
+                    )
+                    VALUES (1, ?, '', ?, ?, ?, ?, 0, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        fw_version.strip()[:48],
+                        1 if bat_present else 0,
+                        bat_pct,
+                        bat_mv,
+                        1 if bat_chg else 0,
+                        1 if (bat_chg or bat_present is False) else 0,
+                        bat_ma,
+                        power_mode[:24],
+                        event[:24],
+                        now,
+                        clean_sleep_ma,
+                        now,
+                    ),
+                )
+            self._conn.commit()
+            ev_row = self._conn.execute(
+                "SELECT * FROM power_events WHERE id = ?", (row_id,)
+            ).fetchone()
+        return PowerEventEntry(
+            id=int(ev_row["id"]),
+            recorded_at=str(ev_row["recorded_at"]),
+            event=str(ev_row["event"]),
+            power_mode=str(ev_row["power_mode"]),
+            reason=str(ev_row["reason"]),
+            bat_pct=int(ev_row["bat_pct"]) if ev_row["bat_pct"] is not None else None,
+            bat_mv=int(ev_row["bat_mv"]) if ev_row["bat_mv"] is not None else None,
+            bat_ma=int(ev_row["bat_ma"]) if ev_row["bat_ma"] is not None else None,
+            sleep_duration_sec=int(ev_row["sleep_duration_sec"]),
+            sleep_avg_ma=int(ev_row["sleep_avg_ma"]) if ev_row["sleep_avg_ma"] is not None else None,
+        )
+
+    def list_power_events(self, limit: int = 12) -> list[PowerEventEntry]:
+        safe_limit = max(1, min(int(limit), POWER_EVENTS_MAX_ROWS))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM power_events ORDER BY id DESC LIMIT ?", (safe_limit,)
+            ).fetchall()
+        return [
+            PowerEventEntry(
+                id=int(r["id"]),
+                recorded_at=str(r["recorded_at"]),
+                event=str(r["event"]),
+                power_mode=str(r["power_mode"]),
+                reason=str(r["reason"]),
+                bat_pct=int(r["bat_pct"]) if r["bat_pct"] is not None else None,
+                bat_mv=int(r["bat_mv"]) if r["bat_mv"] is not None else None,
+                bat_ma=int(r["bat_ma"]) if r["bat_ma"] is not None else None,
+                sleep_duration_sec=int(r["sleep_duration_sec"]),
+                sleep_avg_ma=int(r["sleep_avg_ma"]) if r["sleep_avg_ma"] is not None else None,
+            )
+            for r in rows
+        ]
+
     @staticmethod
     def _row_to_battery(row: sqlite3.Row) -> BatteryTelemetry:
         return BatteryTelemetry(
@@ -651,6 +844,10 @@ class Storage:
             time_to_full_min=int(row["time_to_full_min"]) if row["time_to_full_min"] is not None else None,
             fw_version=str(row["fw_version"] or ""),
             mode=str(row["mode"] or ""),
+            power_mode=str(row["power_mode"] or "awake"),
+            last_power_event=str(row["last_power_event"] or ""),
+            last_power_event_at=str(row["last_power_event_at"] or ""),
+            last_sleep_avg_ma=int(row["last_sleep_avg_ma"]) if row["last_sleep_avg_ma"] is not None else None,
             updated_at=str(row["updated_at"] or ""),
         )
 

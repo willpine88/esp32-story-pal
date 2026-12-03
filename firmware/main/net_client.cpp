@@ -30,6 +30,7 @@ SemaphoreHandle_t s_host_lock = nullptr;
 char s_resolved_host[64] = CONFIG_STORY_PAL_SERVER_FALLBACK_IP;
 char s_resolved_label[64] = CONFIG_STORY_PAL_SERVER_HOST;
 volatile bool s_wifi_up = false;
+volatile bool s_suspended_for_sleep = false;
 bool s_ota_marked_valid = false;
 esp_netif_t *s_netif = nullptr;
 
@@ -126,11 +127,13 @@ void on_wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
         esp_wifi_connect();
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         auto *ev = (wifi_event_sta_disconnected_t *)data;
-        ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%d), retrying", ev->reason);
         s_wifi_up = false;
         app_state_set_wifi(false, "", 0);
         app_state_set_backend(CONFIG_STORY_PAL_SERVER_HOST, false);
-        esp_wifi_connect();
+        if (!s_suspended_for_sleep) {
+            ESP_LOGW(TAG, "Wi-Fi disconnected (reason=%d), retrying", ev->reason);
+            esp_wifi_connect();
+        }
     } else if (base == IP_EVENT && id == IP_EVENT_STA_GOT_IP) {
         auto *ev = (ip_event_got_ip_t *)data;
         char ip_buf[20];
@@ -260,7 +263,60 @@ void net_client_start(void)
 
 bool net_client_is_wifi_ready(void)
 {
-    return s_wifi_up;
+    return s_wifi_up && !s_suspended_for_sleep;
+}
+
+void net_client_suspend_for_sleep(void)
+{
+    s_suspended_for_sleep = true;
+    s_wifi_up = false;
+    app_state_set_wifi(false, "", 0);
+    app_state_set_backend(s_resolved_label, false);
+    esp_wifi_stop();
+}
+
+void net_client_resume_from_sleep(void)
+{
+    s_suspended_for_sleep = false;
+    esp_err_t err = esp_wifi_start();
+    if (err != ESP_OK) {
+        ESP_LOGW(TAG, "esp_wifi_start on wake returned %s", esp_err_to_name(err));
+    }
+}
+
+bool net_client_set_modem_sleep(bool enable)
+{
+    if (s_suspended_for_sleep) return false;
+    return esp_wifi_set_ps(enable ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE) == ESP_OK;
+}
+
+bool net_client_post_power_event(const char *event, const char *power_mode,
+                                 const char *reason, int sleep_duration_sec,
+                                 int sleep_avg_ma)
+{
+    if (!net_client_is_wifi_ready() || !event || !event[0]) return false;
+    battery_state_t bat;
+    app_state_get_battery(&bat);
+    char body[320];
+    if (bat.valid && bat.present) {
+        snprintf(body, sizeof(body),
+                 "{\"event\":\"%s\",\"power_mode\":\"%s\",\"reason\":\"%s\",\"fw\":\"%s\","
+                 "\"bat_present\":true,\"bat_pct\":%d,\"bat_mv\":%d,\"bat_chg\":%s,\"bat_ma\":%d,"
+                 "\"sleep_duration_sec\":%d,\"sleep_avg_ma\":%d}",
+                 event, power_mode ? power_mode : "awake", reason ? reason : "",
+                 STORY_PAL_APP_VERSION, bat.percent, bat.voltage_mv,
+                 bat.charging ? "true" : "false", bat.average_current_ma,
+                 sleep_duration_sec, sleep_avg_ma);
+    } else {
+        snprintf(body, sizeof(body),
+                 "{\"event\":\"%s\",\"power_mode\":\"%s\",\"reason\":\"%s\",\"fw\":\"%s\","
+                 "\"bat_present\":false,\"sleep_duration_sec\":%d,\"sleep_avg_ma\":%d}",
+                 event, power_mode ? power_mode : "awake", reason ? reason : "",
+                 STORY_PAL_APP_VERSION, sleep_duration_sec, sleep_avg_ma);
+    }
+    char resp[96];
+    int status = 0;
+    return net_client_post_json("/api/device/power_event", body, 1800, resp, sizeof(resp), &status);
 }
 
 void net_client_build_url(const char *path, char *out_buf, size_t cap)
@@ -294,10 +350,13 @@ void net_client_append_battery_query(char *path_buf, size_t cap)
     if (len + 4 >= cap) return;
     const char *sep = strchr(path_buf, '?') ? "&" : "?";
     if (bat.present) {
+        power_state_t pwr;
+        app_state_get_power(&pwr);
+        const char *pm = (bat.charging || bat.charge_done) ? "charging" : power_mode_name(pwr.mode);
         int n = snprintf(path_buf + len, cap - len,
-                         "%sbat_present=1&bat_pct=%d&bat_mv=%d&bat_chg=%d&bat_full=%d&bat_usb=%d&bat_ma=%d",
+                         "%sbat_present=1&bat_pct=%d&bat_mv=%d&bat_chg=%d&bat_full=%d&bat_usb=%d&bat_ma=%d&pm=%s",
                          sep, bat.percent, bat.voltage_mv, bat.charging ? 1 : 0,
-                         bat.charge_done ? 1 : 0, bat.usb_present ? 1 : 0, bat.average_current_ma);
+                         bat.charge_done ? 1 : 0, bat.usb_present ? 1 : 0, bat.average_current_ma, pm);
         if (n > 0 && len + (size_t)n < cap) {
             len += (size_t)n;
             if (bat.time_to_empty_min >= 0) {
@@ -310,7 +369,7 @@ void net_client_append_battery_query(char *path_buf, size_t cap)
         }
     } else {
         snprintf(path_buf + len, cap - len,
-                 "%sbat_present=0&bat_chg=0&bat_full=0&bat_usb=%d",
+                 "%sbat_present=0&bat_chg=0&bat_full=0&bat_usb=%d&pm=awake",
                  sep, bat.usb_present ? 1 : 0);
     }
 }
@@ -427,6 +486,8 @@ bool net_client_fetch_config(void)
     const cJSON *j_cap = cJSON_GetObjectItemCaseSensitive(root, "daily_listening_cap");
     const cJSON *j_hold = cJSON_GetObjectItemCaseSensitive(root, "parent_confirm_hold_ms");
     const cJSON *j_rot = cJSON_GetObjectItemCaseSensitive(root, "screen_rotation");
+    const cJSON *j_bdim = cJSON_GetObjectItemCaseSensitive(root, "battery_dim_minutes");
+    const cJSON *j_bslp = cJSON_GetObjectItemCaseSensitive(root, "battery_sleep_minutes");
     const cJSON *j_low_bat_tts = cJSON_GetObjectItemCaseSensitive(root, "low_battery_tts_url");
 
     if (cJSON_IsNumber(j_vol)) cfg.max_volume = j_vol->valueint;
@@ -444,6 +505,8 @@ bool net_client_fetch_config(void)
         int r = j_rot->valueint;
         if (r == 0 || r == 90 || r == 180 || r == 270) cfg.screen_rotation = r;
     }
+    if (cJSON_IsNumber(j_bdim)) cfg.battery_dim_minutes = j_bdim->valueint;
+    if (cJSON_IsNumber(j_bslp)) cfg.battery_sleep_minutes = j_bslp->valueint;
     if (cJSON_IsString(j_low_bat_tts) && j_low_bat_tts->valuestring[0]) {
         utf8_copy(cfg.low_battery_tts_url, sizeof(cfg.low_battery_tts_url), j_low_bat_tts->valuestring);
     }
