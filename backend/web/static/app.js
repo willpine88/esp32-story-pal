@@ -101,6 +101,7 @@
   const sleepTimerInput = document.getElementById("sleep-timer");
   const batteryDimMinutesInput = document.getElementById("battery-dim-minutes");
   const batterySleepMinutesInput = document.getElementById("battery-sleep-minutes");
+  const batteryCapacityMahInput = document.getElementById("battery-capacity-mah");
   const vadSilenceInput = document.getElementById("vad-silence");
   const vadThresholdInput = document.getElementById("vad-threshold");
   const activeSkillSelect = document.getElementById("active-skill");
@@ -591,6 +592,12 @@
     if (typeof cur.current_ma === "number") {
       const sign = cur.current_ma > 0 ? "+" : "";
       parts.splice(1, 0, sign + cur.current_ma + " mA");
+    }
+    if (typeof cur.full_charge_mah === "number" && cur.full_charge_mah > 0) {
+      const capStr = typeof cur.remaining_mah === "number"
+        ? cur.remaining_mah + "/" + cur.full_charge_mah + " mAh"
+        : cur.full_charge_mah + " mAh";
+      parts.push(capStr);
     }
     if (cur.charging && cur.time_to_full_min) {
       const eta = formatEtaMinutes(cur.time_to_full_min);
@@ -1423,6 +1430,9 @@
     sleepTimerInput.value = String(settings.sleep_timer_minutes);
     batteryDimMinutesInput.value = String(settings.battery_dim_minutes ?? 2);
     batterySleepMinutesInput.value = String(settings.battery_sleep_minutes ?? 10);
+    if (batteryCapacityMahInput) {
+      batteryCapacityMahInput.value = String(settings.battery_capacity_mah ?? 1100);
+    }
     vadSilenceInput.value = String(settings.vad_silence_ms);
     vadThresholdInput.value = String(settings.vad_threshold);
 
@@ -1718,6 +1728,7 @@
         sleep_timer_minutes: Number(sleepTimerInput.value),
         battery_dim_minutes: Number(batteryDimMinutesInput.value),
         battery_sleep_minutes: Number(batterySleepMinutesInput.value),
+        battery_capacity_mah: batteryCapacityMahInput ? Number(batteryCapacityMahInput.value) : 1100,
         parent_confirm_hold_ms: Number(parentConfirmHoldMsInput.value),
         active_skill: activeSkillSelect.value,
       },

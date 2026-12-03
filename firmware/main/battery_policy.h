@@ -29,6 +29,9 @@ typedef struct {
     int voltage_mv;
     int current_ma;
     int average_current_ma;
+    int remaining_mah;
+    int full_mah;
+    int design_mah;
     uint16_t battery_status;   /* BQ27220 0x0A: bit0=DSG, bit3=BATTPRES, bit9=FC */
     int time_to_empty_min;     /* -1 if 0xFFFF / invalid */
     int time_to_full_min;      /* -1 if 0xFFFF / invalid */
@@ -235,6 +238,9 @@ static inline void battery_policy_ingest(battery_policy_ctx_t *ctx, const batter
     st.voltage_mv = s->voltage_mv;
     st.current_ma = s->current_ma;
     st.average_current_ma = s->average_current_ma;
+    st.remaining_mah = s->remaining_mah;
+    st.full_mah = s->full_mah;
+    st.design_mah = s->design_mah;
     st.time_to_empty_min = (!usb_present && s->time_to_empty_min >= 0 && s->time_to_empty_min < 0xFFFF)
                                ? s->time_to_empty_min
                                : -1;

@@ -50,6 +50,7 @@ void battery_task(void *)
     bool gauge_inited = false;
     int init_attempts = 0;
     int consecutive_errors = 0;
+    int applied_cap_mah = 0;
     battery_level_t last_logged_level = BATTERY_LEVEL_UNKNOWN;
     int last_logged_pct = -99;
     int64_t last_log_us = 0;
@@ -57,12 +58,31 @@ void battery_task(void *)
     while (true) {
         int64_t now_us = esp_timer_get_time();
 
+        device_config_t cfg_cur;
+        app_state_get_config(&cfg_cur);
+        int want_cap = cfg_cur.battery_capacity_mah;
+        if (want_cap < BSP_BATTERY_MIN_CAPACITY_MAH || want_cap > BSP_BATTERY_MAX_CAPACITY_MAH) {
+            want_cap = BSP_BATTERY_DEFAULT_CAPACITY_MAH;
+        }
+        if (want_cap != applied_cap_mah) {
+            if (bsp_battery_set_design_capacity((uint16_t)want_cap) == ESP_OK) {
+                bool was_inited = gauge_inited;
+                applied_cap_mah = want_cap;
+                gauge_inited = false;
+                if (was_inited) {
+                    /* Reset SOC smoother so the new capacity profile takes effect immediately. */
+                    battery_policy_init(&s_ctx);
+                    ESP_LOGI(TAG, "Re-programming BQ27220 for updated battery capacity: %d mAh", want_cap);
+                }
+            }
+        }
+
         if (!gauge_inited) {
             esp_err_t init_err = bsp_battery_init();
             init_attempts++;
             if (init_err == ESP_OK) {
                 gauge_inited = true;
-                ESP_LOGI(TAG, "BQ27220 initialized on shared I2C bus (0x55)");
+                ESP_LOGI(TAG, "BQ27220 initialized on shared I2C bus (0x55, target=%d mAh)", applied_cap_mah);
             } else {
                 ESP_LOGW(TAG, "BQ27220 init attempt %d failed: %s",
                          init_attempts, esp_err_to_name(init_err));
@@ -93,6 +113,9 @@ void battery_task(void *)
             sample.voltage_mv = (int)raw.voltage_mv;
             sample.current_ma = (int)raw.current_ma;
             sample.average_current_ma = (int)raw.average_current_ma;
+            sample.remaining_mah = (int)raw.remaining_mah;
+            sample.full_mah = (int)raw.full_mah;
+            sample.design_mah = (int)raw.design_mah;
             sample.battery_status = raw.battery_status;
             sample.time_to_empty_min = raw.time_to_empty_min == 0xFFFF ? -1 : (int)raw.time_to_empty_min;
             sample.time_to_full_min = raw.time_to_full_min == 0xFFFF ? -1 : (int)raw.time_to_full_min;
@@ -111,9 +134,10 @@ void battery_task(void *)
                 last_logged_pct = st.percent;
                 last_log_us = now_us;
                 if (st.present) {
-                    ESP_LOGI(TAG, "Battery: %d%% (raw=%d%%) %dmV avg=%dmA cur=%dmA state=%s usb=%d tte=%dm ttf=%dm T=%.1fC flags=0x%04x",
+                    ESP_LOGI(TAG, "Battery: %d%% (raw=%d%%) %dmV avg=%dmA cur=%dmA cap=%d/%d/%dmAh state=%s usb=%d tte=%dm ttf=%dm T=%.1fC flags=0x%04x",
                              st.percent, st.raw_percent, st.voltage_mv, st.average_current_ma,
-                             st.current_ma, battery_level_name(st.level), st.usb_present ? 1 : 0,
+                             st.current_ma, st.remaining_mah, st.full_mah, st.design_mah,
+                             battery_level_name(st.level), st.usb_present ? 1 : 0,
                              st.time_to_empty_min, st.time_to_full_min, st.temperature_c,
                              (unsigned)raw.battery_status);
                 } else {

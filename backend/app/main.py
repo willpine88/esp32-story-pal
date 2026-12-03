@@ -342,6 +342,9 @@ def create_app(
         bat_ma: Optional[int] = None,
         bat_tte: Optional[int] = None,
         bat_ttf: Optional[int] = None,
+        bat_rem: Optional[int] = None,
+        bat_fcc: Optional[int] = None,
+        bat_dc: Optional[int] = None,
     ) -> Optional[BatteryTelemetry]:
         if bat_present is None:
             return None
@@ -359,13 +362,16 @@ def create_app(
             current_ma=bat_ma if (bat_ma is not None and -10000 <= bat_ma <= 10000) else None,
             time_to_empty_min=bat_tte if (bat_tte is not None and 0 <= bat_tte <= 10000) else None,
             time_to_full_min=bat_ttf if (bat_ttf is not None and 0 <= bat_ttf <= 10000) else None,
+            remaining_mah=bat_rem if (bat_rem is not None and 0 <= bat_rem <= 20000) else None,
+            full_charge_mah=bat_fcc if (bat_fcc is not None and 0 < bat_fcc <= 20000) else None,
+            design_capacity_mah=bat_dc if (bat_dc is not None and 0 < bat_dc <= 20000) else None,
             fw_version=fw,
             mode=mode,
             power_mode=pm,
         )
         if logged:
             logger.info(
-                "Device battery telemetry: fw=%s pm=%s present=%s pct=%s mv=%s chg=%s full=%s usb=%s ma=%s",
+                "Device battery telemetry: fw=%s pm=%s present=%s pct=%s mv=%s chg=%s full=%s usb=%s ma=%s rem=%s fcc=%s dc=%s",
                 snap.fw_version or "-",
                 snap.power_mode or "-",
                 snap.present,
@@ -375,6 +381,9 @@ def create_app(
                 snap.charge_done,
                 snap.usb_present,
                 snap.current_ma,
+                snap.remaining_mah,
+                snap.full_charge_mah,
+                snap.design_capacity_mah,
             )
         return snap
 
@@ -412,6 +421,9 @@ def create_app(
         bat_ma: Optional[int] = Query(default=None),
         bat_tte: Optional[int] = Query(default=None),
         bat_ttf: Optional[int] = Query(default=None),
+        bat_rem: Optional[int] = Query(default=None),
+        bat_fcc: Optional[int] = Query(default=None),
+        bat_dc: Optional[int] = Query(default=None),
     ) -> DeviceConfigResponse:
         _record_battery_from_query(
             fw=fw,
@@ -426,6 +438,9 @@ def create_app(
             bat_ma=bat_ma,
             bat_tte=bat_tte,
             bat_ttf=bat_ttf,
+            bat_rem=bat_rem,
+            bat_fcc=bat_fcc,
+            bat_dc=bat_dc,
         )
         settings = storage.get_settings()
         ota_meta = ota_manager.get_latest()
@@ -456,6 +471,7 @@ def create_app(
             screen_rotation=settings.screen_rotation,
             battery_dim_minutes=settings.battery_dim_minutes,
             battery_sleep_minutes=settings.battery_sleep_minutes,
+            battery_capacity_mah=settings.battery_capacity_mah,
             low_battery_tts_url=low_bat_tts_url,
         )
 
@@ -872,6 +888,9 @@ def create_app(
         bat_ma: Optional[int] = Query(default=None),
         bat_tte: Optional[int] = Query(default=None),
         bat_ttf: Optional[int] = Query(default=None),
+        bat_rem: Optional[int] = Query(default=None),
+        bat_fcc: Optional[int] = Query(default=None),
+        bat_dc: Optional[int] = Query(default=None),
     ) -> DeviceMissionSyncResponse:
         _record_battery_from_query(
             fw=fw,
@@ -885,6 +904,9 @@ def create_app(
             bat_ma=bat_ma,
             bat_tte=bat_tte,
             bat_ttf=bat_ttf,
+            bat_rem=bat_rem,
+            bat_fcc=bat_fcc,
+            bat_dc=bat_dc,
         )
         return missions.get_device_sync()
 

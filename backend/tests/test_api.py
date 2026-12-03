@@ -433,19 +433,41 @@ def test_device_battery_telemetry_and_history(tmp_path: Path) -> None:
     assert b3["current"]["percent"] is None
     assert len(b3["history"]) == 3
 
-    # Power events (sleep / wake / poweroff) & configurable battery dim/sleep settings
+    # Power events (sleep / wake / poweroff) & configurable battery dim/sleep/capacity settings
+    r_init_set = client.get("/api/parent/settings")
+    assert r_init_set.status_code == 200
+    assert r_init_set.json()["battery_capacity_mah"] == 1100
+
     r_set = client.post(
         "/api/parent/settings",
-        json={"battery_dim_minutes": 3, "battery_sleep_minutes": 15},
+        json={"battery_dim_minutes": 3, "battery_sleep_minutes": 15, "battery_capacity_mah": 1500},
     )
     assert r_set.status_code == 200
     assert r_set.json()["battery_dim_minutes"] == 3
     assert r_set.json()["battery_sleep_minutes"] == 15
+    assert r_set.json()["battery_capacity_mah"] == 1500
 
-    r_cfg2 = client.get("/api/device/config?fw=0.8.0", headers=headers)
+    # Reject out-of-range battery capacity (<200 or >10000 mAh)
+    assert client.post("/api/parent/settings", json={"battery_capacity_mah": 50}).status_code == 422
+
+    r_cfg2 = client.get(
+        "/api/device/config?fw=0.8.2&bat_present=1&bat_pct=90&bat_mv=4050&bat_chg=0&bat_full=0&bat_usb=0&bat_ma=-160&bat_tte=370&bat_rem=990&bat_fcc=1100&bat_dc=1100",
+        headers=headers,
+    )
     assert r_cfg2.status_code == 200
     assert r_cfg2.json()["battery_dim_minutes"] == 3
     assert r_cfg2.json()["battery_sleep_minutes"] == 15
+    assert r_cfg2.json()["battery_capacity_mah"] == 1500
+
+    r_sync_cap = client.get("/api/device/missions/sync?fw=0.8.2", headers=headers)
+    assert r_sync_cap.status_code == 200
+    assert r_sync_cap.json()["rules"]["battery_capacity_mah"] == 1500
+
+    b_cap = client.get("/api/parent/device/battery").json()
+    assert b_cap["current"]["remaining_mah"] == 990
+    assert b_cap["current"]["full_charge_mah"] == 1100
+    assert b_cap["current"]["design_capacity_mah"] == 1100
+    assert b_cap["current"]["time_to_empty_min"] == 370
 
     r_slp = client.post(
         "/api/device/power_event",

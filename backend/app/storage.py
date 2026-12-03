@@ -201,6 +201,9 @@ class Storage:
                     last_power_event TEXT NOT NULL DEFAULT '',
                     last_power_event_at TEXT NOT NULL DEFAULT '',
                     last_sleep_avg_ma INTEGER,
+                    remaining_mah INTEGER,
+                    full_charge_mah INTEGER,
+                    design_capacity_mah INTEGER,
                     updated_at TEXT NOT NULL
                 )
                 """
@@ -213,6 +216,9 @@ class Storage:
                 ("last_power_event", "TEXT NOT NULL DEFAULT ''"),
                 ("last_power_event_at", "TEXT NOT NULL DEFAULT ''"),
                 ("last_sleep_avg_ma", "INTEGER"),
+                ("remaining_mah", "INTEGER"),
+                ("full_charge_mah", "INTEGER"),
+                ("design_capacity_mah", "INTEGER"),
             ):
                 if col_name not in existing_cols:
                     cur.execute(f"ALTER TABLE device_telemetry ADD COLUMN {col_name} {col_def}")
@@ -517,6 +523,9 @@ class Storage:
         current_ma: Optional[int] = None,
         time_to_empty_min: Optional[int] = None,
         time_to_full_min: Optional[int] = None,
+        remaining_mah: Optional[int] = None,
+        full_charge_mah: Optional[int] = None,
+        design_capacity_mah: Optional[int] = None,
         fw_version: str = "",
         mode: str = "",
         power_mode: str = "",
@@ -532,11 +541,15 @@ class Storage:
         clean_ma = int(current_ma) if current_ma is not None else None
         clean_tte = int(time_to_empty_min) if (time_to_empty_min is not None and time_to_empty_min >= 0) else None
         clean_ttf = int(time_to_full_min) if (time_to_full_min is not None and time_to_full_min >= 0) else None
+        clean_rem = int(remaining_mah) if (remaining_mah is not None and remaining_mah >= 0) else None
+        clean_fcc = int(full_charge_mah) if (full_charge_mah is not None and full_charge_mah > 0) else None
+        clean_dc = int(design_capacity_mah) if (design_capacity_mah is not None and design_capacity_mah > 0) else None
 
         history_appended = False
         with self._lock:
             prev_row = self._conn.execute(
-                "SELECT fw_version, mode, power_mode, last_power_event, last_power_event_at, last_sleep_avg_ma "
+                "SELECT fw_version, mode, power_mode, last_power_event, last_power_event_at, last_sleep_avg_ma, "
+                "remaining_mah, full_charge_mah, design_capacity_mah "
                 "FROM device_telemetry WHERE id = 1"
             ).fetchone()
             eff_fw = fw_version.strip() or (str(prev_row["fw_version"]) if prev_row else "")
@@ -546,6 +559,9 @@ class Storage:
             prev_evt = str(prev_row["last_power_event"]) if prev_row else ""
             prev_evt_at = str(prev_row["last_power_event_at"]) if prev_row else ""
             prev_sleep_ma = prev_row["last_sleep_avg_ma"] if prev_row else None
+            eff_rem = clean_rem if clean_rem is not None else (prev_row["remaining_mah"] if (prev_row and present) else None)
+            eff_fcc = clean_fcc if clean_fcc is not None else (prev_row["full_charge_mah"] if (prev_row and present) else None)
+            eff_dc = clean_dc if clean_dc is not None else (prev_row["design_capacity_mah"] if (prev_row and present) else None)
 
             self._conn.execute(
                 """
@@ -554,9 +570,10 @@ class Storage:
                     charging, charge_done, usb_present, current_ma,
                     time_to_empty_min, time_to_full_min,
                     power_mode, last_power_event, last_power_event_at, last_sleep_avg_ma,
+                    remaining_mah, full_charge_mah, design_capacity_mah,
                     updated_at
                 )
-                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
                 ON CONFLICT(id) DO UPDATE SET
                     fw_version = excluded.fw_version,
                     mode = excluded.mode,
@@ -570,6 +587,9 @@ class Storage:
                     time_to_empty_min = excluded.time_to_empty_min,
                     time_to_full_min = excluded.time_to_full_min,
                     power_mode = excluded.power_mode,
+                    remaining_mah = excluded.remaining_mah,
+                    full_charge_mah = excluded.full_charge_mah,
+                    design_capacity_mah = excluded.design_capacity_mah,
                     updated_at = excluded.updated_at
                 """,
                 (
@@ -588,6 +608,9 @@ class Storage:
                     prev_evt,
                     prev_evt_at,
                     prev_sleep_ma,
+                    eff_rem,
+                    eff_fcc,
+                    eff_dc,
                     now,
                 ),
             )
@@ -842,6 +865,9 @@ class Storage:
             current_ma=int(row["current_ma"]) if row["current_ma"] is not None else None,
             time_to_empty_min=int(row["time_to_empty_min"]) if row["time_to_empty_min"] is not None else None,
             time_to_full_min=int(row["time_to_full_min"]) if row["time_to_full_min"] is not None else None,
+            remaining_mah=int(row["remaining_mah"]) if row["remaining_mah"] is not None else None,
+            full_charge_mah=int(row["full_charge_mah"]) if row["full_charge_mah"] is not None else None,
+            design_capacity_mah=int(row["design_capacity_mah"]) if row["design_capacity_mah"] is not None else None,
             fw_version=str(row["fw_version"] or ""),
             mode=str(row["mode"] or ""),
             power_mode=str(row["power_mode"] or "awake"),

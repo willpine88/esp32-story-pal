@@ -191,7 +191,7 @@ void do_sync_once(char *http_buf, size_t buf_cap)
         }
     }
 
-    char path[240];
+    char path[320];
     snprintf(path, sizeof(path), "/api/device/missions/sync?fw=%s", STORY_PAL_APP_VERSION);
     net_client_append_battery_query(path, sizeof(path));
     int status = 0;
@@ -227,6 +227,7 @@ void do_sync_once(char *http_buf, size_t buf_cap)
         const cJSON *r_rot = cJSON_GetObjectItemCaseSensitive(jrules, "screen_rotation");
         const cJSON *r_bdim = cJSON_GetObjectItemCaseSensitive(jrules, "battery_dim_minutes");
         const cJSON *r_bslp = cJSON_GetObjectItemCaseSensitive(jrules, "battery_sleep_minutes");
+        const cJSON *r_bcap = cJSON_GetObjectItemCaseSensitive(jrules, "battery_capacity_mah");
         if (cJSON_IsNumber(r_prev)) cfg.preview_free_sec = r_prev->valueint;
         if (cJSON_IsNumber(r_maxp)) cfg.max_previews_per_turn = r_maxp->valueint;
         if (cJSON_IsNumber(r_spc)) cfg.stars_per_carrot = r_spc->valueint;
@@ -238,6 +239,9 @@ void do_sync_once(char *http_buf, size_t buf_cap)
         }
         if (cJSON_IsNumber(r_bdim)) cfg.battery_dim_minutes = r_bdim->valueint;
         if (cJSON_IsNumber(r_bslp)) cfg.battery_sleep_minutes = r_bslp->valueint;
+        if (cJSON_IsNumber(r_bcap) && r_bcap->valueint >= 200 && r_bcap->valueint <= 10000) {
+            cfg.battery_capacity_mah = r_bcap->valueint;
+        }
         app_state_set_config(&cfg);
     }
 

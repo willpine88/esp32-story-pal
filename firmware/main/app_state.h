@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define STORY_PAL_APP_VERSION "0.8.1"
+#define STORY_PAL_APP_VERSION "0.8.2"
 #define MAX_MISSION_TASKS 4
 
 typedef enum {
@@ -54,6 +54,7 @@ typedef struct {
     int screen_rotation;
     int battery_dim_minutes;
     int battery_sleep_minutes;
+    int battery_capacity_mah;
     char low_battery_tts_url[128];
 } device_config_t;
 
@@ -103,6 +104,9 @@ typedef struct {
     int voltage_mv;
     int current_ma;
     int average_current_ma;
+    int remaining_mah;          /* BQ27220 RemainingCapacity() in mAh (0 if N/A) */
+    int full_mah;               /* BQ27220 FullChargeCapacity() in mAh (0 if N/A) */
+    int design_mah;             /* BQ27220 DesignCapacity() in mAh (0 if N/A) */
     int time_to_empty_min;      /* -1 if N/A */
     int time_to_full_min;       /* -1 if N/A */
     float temperature_c;

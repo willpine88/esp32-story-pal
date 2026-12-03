@@ -125,6 +125,9 @@ bool read_quick_battery(battery_state_t *out)
     s.voltage_mv = (int)raw.voltage_mv;
     s.current_ma = (int)raw.current_ma;
     s.average_current_ma = (int)raw.average_current_ma;
+    s.remaining_mah = (int)raw.remaining_mah;
+    s.full_mah = (int)raw.full_mah;
+    s.design_mah = (int)raw.design_mah;
     s.battery_status = raw.battery_status;
     s.time_to_empty_min = raw.time_to_empty_min == 0xFFFF ? -1 : (int)raw.time_to_empty_min;
     s.time_to_full_min = raw.time_to_full_min == 0xFFFF ? -1 : (int)raw.time_to_full_min;
@@ -485,6 +488,12 @@ void power_mgr_early_boot_guard(void)
     }
 
     /* Critical-battery wake lockout: refuse full boot unless charging or above threshold. */
+    device_config_t cfg_boot;
+    app_state_get_config(&cfg_boot);
+    if (cfg_boot.battery_capacity_mah >= BSP_BATTERY_MIN_CAPACITY_MAH &&
+        cfg_boot.battery_capacity_mah <= BSP_BATTERY_MAX_CAPACITY_MAH) {
+        bsp_battery_set_design_capacity((uint16_t)cfg_boot.battery_capacity_mah);
+    }
     if (bsp_battery_init() == ESP_OK) {
         battery_state_t bat = {};
         if (read_quick_battery(&bat) && power_policy_should_refuse_wake(&bat)) {

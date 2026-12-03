@@ -54,7 +54,17 @@ typedef struct {
     float temperature_c; /* Gauge-reported battery temperature, not ambient. */
     uint16_t battery_status, operation_status;
 } bsp_battery_data_t;
-/* Verify/apply the factory 3.7 V / 500 mAh cell profile once before sampling.
+#define BSP_BATTERY_DEFAULT_CAPACITY_MAH 1100
+#define BSP_BATTERY_MIN_CAPACITY_MAH     200
+#define BSP_BATTERY_MAX_CAPACITY_MAH     10000
+
+/* Set target 1S 3.7 V LiPo design capacity (200..10000 mAh, default 1100 mAh).
+ * If different from the currently applied BQ27220 profile, marks the profile
+ * dirty so the next bsp_battery_init() updates DesignCapacity (0x929F) and
+ * seeds FullChargeCapacity (0x929D) via CFGUPDATE mode. */
+esp_err_t bsp_battery_set_design_capacity(uint16_t capacity_mah);
+uint16_t bsp_battery_get_design_capacity(void);
+/* Verify/apply the configured 3.7 V LiPo cell profile once before sampling.
  * Matching parameters and learned full-charge capacity are preserved. */
 esp_err_t bsp_battery_init(void);
 /* On failure, *data is unchanged. Check present/initialized before using values. */

@@ -154,6 +154,7 @@ class ParentSettings(BaseModel):
     screen_rotation: ScreenRotation = 90
     battery_dim_minutes: int = Field(default=2, ge=0, le=60)
     battery_sleep_minutes: int = Field(default=10, ge=0, le=180)
+    battery_capacity_mah: int = Field(default=1100, ge=200, le=10000)
     max_episodes_per_series: int = Field(default=3, ge=0, le=50)
 
     @model_validator(mode="after")
@@ -198,6 +199,7 @@ class ParentSettingsUpdate(BaseModel):
     screen_rotation: Optional[ScreenRotation] = None
     battery_dim_minutes: Optional[int] = Field(default=None, ge=0, le=60)
     battery_sleep_minutes: Optional[int] = Field(default=None, ge=0, le=180)
+    battery_capacity_mah: Optional[int] = Field(default=None, ge=200, le=10000)
     max_episodes_per_series: Optional[int] = Field(default=None, ge=0, le=50)
 
 
@@ -269,6 +271,9 @@ class BatteryTelemetry(BaseModel):
     current_ma: Optional[int] = None
     time_to_empty_min: Optional[int] = None
     time_to_full_min: Optional[int] = None
+    remaining_mah: Optional[int] = None
+    full_charge_mah: Optional[int] = None
+    design_capacity_mah: Optional[int] = None
     fw_version: str = ""
     mode: str = ""
     power_mode: str = "awake"
@@ -345,6 +350,7 @@ class DeviceConfigResponse(BaseModel):
     screen_rotation: ScreenRotation = 90
     battery_dim_minutes: int = 2
     battery_sleep_minutes: int = 10
+    battery_capacity_mah: int = 1100
     low_battery_tts_url: str = ""
 
 
@@ -491,6 +497,7 @@ class MissionRules(BaseModel):
     screen_rotation: ScreenRotation = 90
     battery_dim_minutes: int = 2
     battery_sleep_minutes: int = 10
+    battery_capacity_mah: int = 1100
     max_daily_deduction: int = 2
     onboarding_days: int = 7
     streak_bonus_days: int = 3

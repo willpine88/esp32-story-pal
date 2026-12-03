@@ -242,16 +242,16 @@ qmi8658_dev_t *bsp_imu_get_handle(void)
     return bsp_imu_init() == ESP_OK ? &imu : nullptr;
 }
 
-// Production 3.7 V / 500 mAh cell: preserve the original factory CEDV profile.
+// Configurable 1S 3.7 V LiPo cell (default 1100 mAh): preserve the 3.7 V CEDV curve.
 // Data-memory values are big-endian; standard command words are little-endian.
-// Full-charge capacity is seeded only when migrating a mismatched profile.
-// It is deliberately excluded from the comparison to preserve learned capacity.
-static constexpr uint16_t BATTERY_DESIGN_MAH = 500;
+// Full-charge capacity (0x929D) is seeded only when migrating a mismatched profile;
+// it is deliberately excluded from the comparison to preserve learned capacity.
+static uint16_t battery_target_design_mah = BSP_BATTERY_DEFAULT_CAPACITY_MAH;
 struct BatteryParameter { uint16_t address, value; uint8_t size; };
-static constexpr BatteryParameter battery_profile[] = {
+static constexpr BatteryParameter battery_profile_static[] = {
     {0x929b, 0x0d11, 2}, // CCT, SC, FCC_LIM, FC_FOR_VDQ, IGNORE_SD
-    {0x929f, BATTERY_DESIGN_MAH, 2},
-    {0x926d, 0, 2}, {0x926b, 200, 2}, {0x9268, 20, 1},
+    {0x926d, 0, 2},      // Reserve Capacity (0 mAh)
+    {0x9268, 20, 1},     // Self Discharge Rate (0.05 %/day)
     {0x92b4, 3490, 2}, {0x92b7, 3511, 2}, {0x92ba, 3535, 2},
     {0x92a7, 3670, 2}, {0x92a9, 115, 2}, {0x92ab, 968, 2},
     {0x92ad, 4547, 2}, {0x92af, 4764, 2}, {0x92b1, 11, 1}, {0x92b2, 0, 1},
@@ -260,6 +260,12 @@ static constexpr BatteryParameter battery_profile[] = {
     {0x92c9, 3794, 2}, {0x92cb, 3753, 2}, {0x92cd, 3677, 2},
     {0x92cf, 3574, 2}, {0x92d1, 3490, 2},
 };
+
+static uint16_t battery_near_full_for(uint16_t design_mah)
+{
+    uint16_t third = design_mah / 3;
+    return third < 200 ? third : 200;
+}
 
 static esp_err_t battery_read_word(uint8_t reg, uint16_t &word)
 {
@@ -324,8 +330,20 @@ static esp_err_t battery_write_parameter(const BatteryParameter &parameter)
 
 static esp_err_t battery_apply_profile(bool &updated)
 {
+    const uint16_t target_mah = battery_target_design_mah;
+    const BatteryParameter dynamic_params[] = {
+        {0x929f, target_mah, 2},                     // Design Capacity (mAh)
+        {0x926b, battery_near_full_for(target_mah), 2}, // Near Full (mAh)
+    };
+
     bool matches = true;
-    for (const auto &parameter : battery_profile) {
+    for (const auto &parameter : dynamic_params) {
+        uint16_t value = 0;
+        esp_err_t ret = battery_read_parameter(parameter, value);
+        if (ret != ESP_OK) return ret;
+        if (value != parameter.value) matches = false;
+    }
+    for (const auto &parameter : battery_profile_static) {
         uint16_t value = 0;
         esp_err_t ret = battery_read_parameter(parameter, value);
         if (ret != ESP_OK) return ret;
@@ -334,9 +352,9 @@ static esp_err_t battery_apply_profile(bool &updated)
     uint16_t design = 0;
     esp_err_t ret = battery_read_word(0x3c, design);
     if (ret != ESP_OK) return ret;
-    if (matches && design == BATTERY_DESIGN_MAH) return ESP_OK;
+    if (matches && design == target_mah) return ESP_OK;
 
-    ESP_LOGI(TAG, "Applying factory 500 mAh battery profile (previous design: %u mAh)", design);
+    ESP_LOGI(TAG, "Applying %u mAh battery profile (previous design: %u mAh)", target_mah, design);
     uint16_t status = 0;
     ret = battery_read_word(0x3a, status);
     if (ret != ESP_OK) return ret;
@@ -346,10 +364,14 @@ static esp_err_t battery_apply_profile(bool &updated)
     }
     ret = battery_wait_status(0x0400, 0x0400);
     if (ret != ESP_OK) return ret;
-    // Initial FCC is 500 mAh; later learned values are not reset on each boot.
-    ret = battery_write_parameter({0x929d, BATTERY_DESIGN_MAH, 2});
+    // Seed initial Full Charge Capacity (0x929D) on profile migration; later learned values are preserved.
+    ret = battery_write_parameter({0x929d, target_mah, 2});
     if (ret != ESP_OK) return ret;
-    for (const auto &parameter : battery_profile) {
+    for (const auto &parameter : dynamic_params) {
+        ret = battery_write_parameter(parameter);
+        if (ret != ESP_OK) return ret;
+    }
+    for (const auto &parameter : battery_profile_static) {
         ret = battery_write_parameter(parameter);
         if (ret != ESP_OK) return ret;
     }
@@ -393,10 +415,32 @@ static esp_err_t battery_prepare_profile(void)
     ret = battery_read_word(0x3c, design);
     if (ret == ESP_OK) ret = battery_read_word(0x12, full);
     if (ret != ESP_OK) return ret;
-    if (design != BATTERY_DESIGN_MAH || full == 0) return ESP_ERR_INVALID_RESPONSE;
-    ESP_LOGI(TAG, "500 mAh battery profile %s; design=%u mAh, full=%u mAh",
+    if (design != battery_target_design_mah || full == 0) return ESP_ERR_INVALID_RESPONSE;
+    ESP_LOGI(TAG, "%u mAh battery profile %s; design=%u mAh, full=%u mAh",
+             battery_target_design_mah,
              updated ? "applied and verified" : "verified, no parameter writes", design, full);
     return ESP_OK;
+}
+
+esp_err_t bsp_battery_set_design_capacity(uint16_t capacity_mah)
+{
+    if (capacity_mah < BSP_BATTERY_MIN_CAPACITY_MAH || capacity_mah > BSP_BATTERY_MAX_CAPACITY_MAH) {
+        return ESP_ERR_INVALID_ARG;
+    }
+    ESP_RETURN_ON_ERROR(bsp_i2c_init(), TAG, "I2C");
+    SensorLock lock;
+    if (battery_target_design_mah != capacity_mah) {
+        ESP_LOGI(TAG, "Target battery design capacity updated: %u -> %u mAh",
+                 battery_target_design_mah, capacity_mah);
+        battery_target_design_mah = capacity_mah;
+        battery_profile_ready = false;
+    }
+    return ESP_OK;
+}
+
+uint16_t bsp_battery_get_design_capacity(void)
+{
+    return battery_target_design_mah;
 }
 
 esp_err_t bsp_battery_init(void)
@@ -463,8 +507,8 @@ esp_err_t bsp_battery_get_data(bsp_battery_data_t *data)
         sample.average_current_ma = average < 0x8000 ? average : int32_t(average) - 65536;
         sample.temperature_c = temperature / 10.0f - 273.15f;
         // Gauge RAM can reset when its supply is interrupted while USB keeps
-        // the MCU alive. Reapply the factory profile before publishing values.
-        if (sample.design_mah != BATTERY_DESIGN_MAH) {
+        // the MCU alive. Reapply the configured profile before publishing values.
+        if (sample.design_mah != battery_target_design_mah) {
             battery_profile_ready = false;
             return ESP_ERR_NOT_FINISHED;
         }

@@ -79,6 +79,9 @@ void load_wallet_nvs_locked(void)
         (v == 0 || v == 90 || v == 180 || v == 270)) {
         s_state.cfg.screen_rotation = (int)v;
     }
+    if (nvs_get_i32(h, "bat_cap_mah", &v) == ESP_OK && v >= 200 && v <= 10000) {
+        s_state.cfg.battery_capacity_mah = (int)v;
+    }
     nvs_close(h);
 }
 
@@ -98,6 +101,15 @@ void save_screen_rotation_nvs(int degrees)
     nvs_handle_t h = 0;
     if (nvs_open("mission", NVS_READWRITE, &h) != ESP_OK) return;
     nvs_set_i32(h, "screen_rot", degrees);
+    nvs_commit(h);
+    nvs_close(h);
+}
+
+void save_battery_capacity_nvs(int capacity_mah)
+{
+    nvs_handle_t h = 0;
+    if (nvs_open("mission", NVS_READWRITE, &h) != ESP_OK) return;
+    nvs_set_i32(h, "bat_cap_mah", capacity_mah);
     nvs_commit(h);
     nvs_close(h);
 }
@@ -144,6 +156,7 @@ void app_state_init(void)
     s_state.cfg.screen_rotation = 90;
     s_state.cfg.battery_dim_minutes = 2;
     s_state.cfg.battery_sleep_minutes = 10;
+    s_state.cfg.battery_capacity_mah = 1100;
     utf8_copy(s_state.cfg.active_skill, sizeof(s_state.cfg.active_skill), "fairy_tale");
     day_slot_config_defaults(&s_state.cfg.day_slots);
     utf8_copy(s_state.backend_host, sizeof(s_state.backend_host), CONFIG_STORY_PAL_SERVER_HOST);
@@ -321,8 +334,11 @@ void app_state_set_config(const device_config_t *cfg)
     if (!cfg || !s_lock) return;
     bool rot_changed = false;
     int new_rot = 90;
+    bool cap_changed = false;
+    int new_cap = 1100;
     xSemaphoreTake(s_lock, portMAX_DELAY);
     int prev_rot = s_state.cfg.screen_rotation;
+    int prev_cap = s_state.cfg.battery_capacity_mah;
     s_state.cfg = *cfg;
     s_state.cfg.max_volume = clamp_int(s_state.cfg.max_volume, 10, 100);
     s_state.cfg.sleep_timer_minutes = clamp_int(s_state.cfg.sleep_timer_minutes, 0, 180);
@@ -335,9 +351,18 @@ void app_state_set_config(const device_config_t *cfg)
     s_state.cfg.screen_rotation = normalize_screen_rotation(s_state.cfg.screen_rotation);
     s_state.cfg.battery_dim_minutes = clamp_int(s_state.cfg.battery_dim_minutes, 0, 60);
     s_state.cfg.battery_sleep_minutes = clamp_int(s_state.cfg.battery_sleep_minutes, 0, 180);
+    if (s_state.cfg.battery_capacity_mah <= 0) {
+        s_state.cfg.battery_capacity_mah = prev_cap > 0 ? prev_cap : 1100;
+    } else {
+        s_state.cfg.battery_capacity_mah = clamp_int(s_state.cfg.battery_capacity_mah, 200, 10000);
+    }
     if (s_state.cfg.screen_rotation != prev_rot) {
         rot_changed = true;
         new_rot = s_state.cfg.screen_rotation;
+    }
+    if (s_state.cfg.battery_capacity_mah != prev_cap) {
+        cap_changed = true;
+        new_cap = s_state.cfg.battery_capacity_mah;
     }
     if (!day_slot_config_is_valid(&s_state.cfg.day_slots)) {
         day_slot_config_defaults(&s_state.cfg.day_slots);
@@ -348,6 +373,9 @@ void app_state_set_config(const device_config_t *cfg)
     xSemaphoreGive(s_lock);
     if (rot_changed) {
         save_screen_rotation_nvs(new_rot);
+    }
+    if (cap_changed) {
+        save_battery_capacity_nvs(new_cap);
     }
 }
 

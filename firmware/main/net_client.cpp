@@ -196,7 +196,7 @@ void net_bootstrap_task(void *)
 
 bool http_get_json(const char *path, bool send_token, int timeout_ms, char *buf, size_t cap, int *status_out)
 {
-    char url[320];
+    char url[384];
     net_client_build_url(path, url, sizeof(url));
 
     HttpBuf hb = {buf, 0, cap};
@@ -370,6 +370,11 @@ void net_client_append_battery_query(char *path_buf, size_t cap)
             }
             if (bat.time_to_full_min >= 0) {
                 snprintf(path_buf + len, cap - len, "&bat_ttf=%d", bat.time_to_full_min);
+                len = strlen(path_buf);
+            }
+            if (bat.design_mah > 0) {
+                snprintf(path_buf + len, cap - len, "&bat_rem=%d&bat_fcc=%d&bat_dc=%d",
+                         bat.remaining_mah, bat.full_mah, bat.design_mah);
             }
         }
     } else {
@@ -459,7 +464,7 @@ bool net_client_fetch_config(void)
     } else {
         snprintf(time_buf, sizeof(time_buf), "unsynced");
     }
-    char path[240];
+    char path[320];
     snprintf(path, sizeof(path), "/api/device/config?fw=%s&mode=%s&slot=%s&time=%s",
              STORY_PAL_APP_VERSION, mode_short_name(cur_mode), sinfo->key, time_buf);
     net_client_append_battery_query(path, sizeof(path));
@@ -493,6 +498,7 @@ bool net_client_fetch_config(void)
     const cJSON *j_rot = cJSON_GetObjectItemCaseSensitive(root, "screen_rotation");
     const cJSON *j_bdim = cJSON_GetObjectItemCaseSensitive(root, "battery_dim_minutes");
     const cJSON *j_bslp = cJSON_GetObjectItemCaseSensitive(root, "battery_sleep_minutes");
+    const cJSON *j_bcap = cJSON_GetObjectItemCaseSensitive(root, "battery_capacity_mah");
     const cJSON *j_low_bat_tts = cJSON_GetObjectItemCaseSensitive(root, "low_battery_tts_url");
 
     if (cJSON_IsNumber(j_vol)) cfg.max_volume = j_vol->valueint;
@@ -512,6 +518,9 @@ bool net_client_fetch_config(void)
     }
     if (cJSON_IsNumber(j_bdim)) cfg.battery_dim_minutes = j_bdim->valueint;
     if (cJSON_IsNumber(j_bslp)) cfg.battery_sleep_minutes = j_bslp->valueint;
+    if (cJSON_IsNumber(j_bcap) && j_bcap->valueint >= 200 && j_bcap->valueint <= 10000) {
+        cfg.battery_capacity_mah = j_bcap->valueint;
+    }
     if (cJSON_IsString(j_low_bat_tts) && j_low_bat_tts->valuestring[0]) {
         utf8_copy(cfg.low_battery_tts_url, sizeof(cfg.low_battery_tts_url), j_low_bat_tts->valuestring);
     }

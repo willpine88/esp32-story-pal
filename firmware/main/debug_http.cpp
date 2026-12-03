@@ -65,11 +65,13 @@ esp_err_t handle_debug_display(httpd_req_t *req)
 
     battery_state_t bat = {};
     app_state_get_battery(&bat);
+    device_config_t cfg = {};
+    app_state_get_config(&cfg);
     power_state_t pwr = {};
     app_state_get_power(&pwr);
     app_mode_t mode = app_state_get_mode();
 
-    char buf[512];
+    char buf[768];
     snprintf(
         buf, sizeof(buf),
         "{\"ok\":true,\"fw\":\"%s\",\"wake_count\":%lu,\"last_wake_ok\":%s,"
@@ -78,6 +80,8 @@ esp_err_t handle_debug_display(httpd_req_t *req)
         "\"backlight_ok\":%s,\"touch_ok\":%s,\"touch_id\":\"0x%02X\","
         "\"rotation_deg\":%d,\"brightness\":%d,\"power_mode\":\"%s\","
         "\"mode\":\"%s\",\"bat_pct\":%d,\"bat_mv\":%d,\"bat_ma\":%d,"
+        "\"bat_rem_mah\":%d,\"bat_fcc_mah\":%d,\"bat_design_mah\":%d,"
+        "\"bat_cfg_mah\":%d,\"bat_tte_min\":%d,\"bat_ttf_min\":%d,"
         "\"last_sleep_avg_ma\":%d}",
         STORY_PAL_APP_VERSION,
         (unsigned long)diag.wake_count,
@@ -97,6 +101,12 @@ esp_err_t handle_debug_display(httpd_req_t *req)
         bat.percent,
         bat.voltage_mv,
         bat.average_current_ma,
+        bat.remaining_mah,
+        bat.full_mah,
+        bat.design_mah,
+        cfg.battery_capacity_mah,
+        bat.time_to_empty_min,
+        bat.time_to_full_min,
         pwr.last_sleep_avg_ma);
 
     httpd_resp_set_type(req, "application/json");
