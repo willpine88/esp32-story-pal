@@ -21,6 +21,13 @@
   const statModeSub = document.getElementById("stat-mode-sub");
   const statTimeslot = document.getElementById("stat-timeslot");
   const statTimeslotRange = document.getElementById("stat-timeslot-range");
+  const batStateBadge = document.getElementById("bat-state-badge");
+  const batUpdatedAt = document.getElementById("bat-updated-at");
+  const batPercent = document.getElementById("bat-percent");
+  const batDetails = document.getElementById("bat-details");
+  const batMeter = document.getElementById("bat-meter");
+  const batHistoryRange = document.getElementById("bat-history-range");
+  const batSparkline = document.getElementById("bat-sparkline");
 
   const onboardingBanner = document.getElementById("onboarding-banner");
   const walletCarrots = document.getElementById("wallet-carrots");
@@ -289,6 +296,7 @@
     if (tab === "overview") {
       await Promise.all([
         loadHealth(),
+        loadBatteryStatus(),
         loadMissionsOverview({ days: 7, includeConfig: false }),
         ensureSettingsLoaded(),
       ]);
@@ -344,6 +352,206 @@
     } catch (_err) {
       healthPill.textContent = "Mất kết nối";
       statStatus.textContent = "Mất kết nối";
+    }
+  }
+
+  // ---- Device Battery Status & History ----
+
+  function formatRelativeUpdated(isoStr) {
+    if (!isoStr) return "Chưa nhận từ thiết bị";
+    const dt = new Date(isoStr);
+    if (Number.isNaN(dt.getTime())) return isoStr;
+    const diffSec = Math.max(0, Math.floor((Date.now() - dt.getTime()) / 1000));
+    const hhmmss = dt.toLocaleTimeString("vi-VN", {
+      hour: "2-digit",
+      minute: "2-digit",
+      second: "2-digit",
+    });
+    if (diffSec < 60) return "Cập nhật " + hhmmss + " (" + diffSec + " giây trước)";
+    if (diffSec < 3600) return "Cập nhật " + hhmmss + " (" + Math.floor(diffSec / 60) + " phút trước)";
+    return "Cập nhật " + dt.toLocaleString("vi-VN", {
+      day: "2-digit",
+      month: "2-digit",
+      hour: "2-digit",
+      minute: "2-digit",
+    });
+  }
+
+  function formatEtaMinutes(mins) {
+    if (mins == null || mins <= 0 || mins > 1440) return "";
+    const h = Math.floor(mins / 60);
+    const m = mins % 60;
+    if (h > 0 && m > 0) return "~" + h + "g " + m + "p";
+    if (h > 0) return "~" + h + "g";
+    return "~" + m + "p";
+  }
+
+  function renderBatterySparkline(history) {
+    batSparkline.textContent = "";
+    const pts = (history || []).filter(function (p) {
+      return p && p.present && typeof p.percent === "number";
+    });
+    if (pts.length < 2) {
+      batHistoryRange.textContent = pts.length === 1 ? "1 mẫu" : "Chưa có lịch sử";
+      const note = document.createElement("span");
+      note.className = "item-meta";
+      note.textContent = pts.length === 1
+        ? "Đang tích lũy lịch sử pin..."
+        : "Chưa có điểm lịch sử pin.";
+      batSparkline.appendChild(note);
+      return;
+    }
+
+    const firstDt = new Date(pts[0].recorded_at);
+    const lastDt = new Date(pts[pts.length - 1].recorded_at);
+    const fmtHm = function (d) {
+      return Number.isNaN(d.getTime())
+        ? ""
+        : d.toLocaleTimeString("vi-VN", { hour: "2-digit", minute: "2-digit" });
+    };
+    batHistoryRange.textContent = fmtHm(firstDt) + " → " + fmtHm(lastDt) + " (" + pts.length + " điểm)";
+
+    const ns = "http://www.w3.org/2000/svg";
+    const W = 240;
+    const H = 46;
+    const padX = 5;
+    const padY = 5;
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("viewBox", "0 0 " + W + " " + H);
+    svg.setAttribute("preserveAspectRatio", "none");
+
+    // 20% low-battery reference guide line
+    const y20 = padY + (H - 2 * padY) * (1 - 0.2);
+    const guide = document.createElementNS(ns, "line");
+    guide.setAttribute("x1", String(padX));
+    guide.setAttribute("y1", y20.toFixed(1));
+    guide.setAttribute("x2", String(W - padX));
+    guide.setAttribute("y2", y20.toFixed(1));
+    guide.setAttribute("class", "bat-spark-grid");
+    svg.appendChild(guide);
+
+    const coords = pts.map(function (p, idx) {
+      const x = padX + ((W - 2 * padX) * idx) / (pts.length - 1);
+      const pct = Math.max(0, Math.min(100, p.percent));
+      const y = padY + (H - 2 * padY) * (1 - pct / 100);
+      return { x: x, y: y, chg: Boolean(p.charging || p.charge_done) };
+    });
+
+    const linePts = coords.map(function (c) {
+      return c.x.toFixed(1) + "," + c.y.toFixed(1);
+    }).join(" ");
+
+    const areaPts =
+      coords[0].x.toFixed(1) + "," + String(H - padY) + " " +
+      linePts + " " +
+      coords[coords.length - 1].x.toFixed(1) + "," + String(H - padY);
+
+    const area = document.createElementNS(ns, "polygon");
+    area.setAttribute("points", areaPts);
+    area.setAttribute("class", "bat-spark-area");
+    svg.appendChild(area);
+
+    const poly = document.createElementNS(ns, "polyline");
+    poly.setAttribute("points", linePts);
+    poly.setAttribute("class", "bat-spark-line");
+    svg.appendChild(poly);
+
+    const last = coords[coords.length - 1];
+    const dot = document.createElementNS(ns, "circle");
+    dot.setAttribute("cx", last.x.toFixed(1));
+    dot.setAttribute("cy", last.y.toFixed(1));
+    dot.setAttribute("r", "3.2");
+    dot.setAttribute("class", last.chg ? "bat-spark-dot-chg" : "bat-spark-dot");
+    svg.appendChild(dot);
+
+    batSparkline.appendChild(svg);
+  }
+
+  function renderBatteryStatus(payload) {
+    const cur = payload && payload.current ? payload.current : null;
+    const history = payload && Array.isArray(payload.history) ? payload.history : [];
+
+    batStateBadge.className = "badge";
+    batMeter.className = "bat-meter";
+
+    if (!cur) {
+      batStateBadge.classList.add("badge-neutral");
+      batStateBadge.textContent = "Chưa có dữ liệu";
+      batUpdatedAt.textContent = "Chưa nhận từ thiết bị";
+      batPercent.textContent = "—";
+      batDetails.textContent = "Thiết bị sẽ tự gửi thông tin pin khi kết nối (fw ≥ 0.7.0).";
+      batMeter.classList.add("bat-usb");
+      batMeter.value = 0;
+      renderBatterySparkline([]);
+      return;
+    }
+
+    batUpdatedAt.textContent = formatRelativeUpdated(cur.updated_at);
+    const parts = [];
+    if (cur.fw_version) parts.push("fw v" + cur.fw_version);
+
+    if (!cur.present) {
+      batStateBadge.classList.add("badge-usb");
+      batStateBadge.textContent = "Nguồn USB";
+      batPercent.textContent = "USB";
+      parts.unshift("Không gắn pin • Đang chạy bằng nguồn USB");
+      batDetails.textContent = parts.join(" • ");
+      batMeter.classList.add("bat-usb");
+      batMeter.value = 100;
+      renderBatterySparkline(history);
+      return;
+    }
+
+    const pct = typeof cur.percent === "number" ? cur.percent : 0;
+    batPercent.textContent = String(pct) + "%";
+    batMeter.value = pct;
+
+    if (cur.charge_done) {
+      batStateBadge.classList.add("badge-safe");
+      batStateBadge.textContent = "Pin đầy (USB)";
+      batMeter.classList.add("bat-ok");
+    } else if (cur.charging) {
+      batStateBadge.classList.add("badge-safe");
+      batStateBadge.textContent = "⚡ Đang sạc";
+      batMeter.classList.add("bat-charging");
+    } else if (pct < 8) {
+      batStateBadge.classList.add("badge-warn");
+      batStateBadge.textContent = "Pin rất yếu (<8%)";
+      batMeter.classList.add("bat-crit");
+    } else if (pct < 20) {
+      batStateBadge.classList.add("badge-low");
+      batStateBadge.textContent = "Pin yếu (<20%)";
+      batMeter.classList.add("bat-low");
+    } else {
+      batStateBadge.classList.add("badge-safe");
+      batStateBadge.textContent = "Đang dùng pin";
+      batMeter.classList.add("bat-ok");
+    }
+
+    if (typeof cur.voltage_mv === "number" && cur.voltage_mv > 0) {
+      parts.unshift((cur.voltage_mv / 1000).toFixed(2) + " V");
+    }
+    if (typeof cur.current_ma === "number") {
+      const sign = cur.current_ma > 0 ? "+" : "";
+      parts.splice(1, 0, sign + cur.current_ma + " mA");
+    }
+    if (cur.charging && cur.time_to_full_min) {
+      const eta = formatEtaMinutes(cur.time_to_full_min);
+      if (eta) parts.push("Đầy sau " + eta);
+    } else if (!cur.usb_present && cur.time_to_empty_min) {
+      const eta = formatEtaMinutes(cur.time_to_empty_min);
+      if (eta) parts.push("Còn " + eta);
+    }
+    batDetails.textContent = parts.join(" • ") || "—";
+    renderBatterySparkline(history);
+  }
+
+  async function loadBatteryStatus() {
+    try {
+      const data = await apiJson("/api/parent/device/battery?limit=48");
+      renderBatteryStatus(data);
+    } catch (_err) {
+      // Keep previous display on transient network hiccup
     }
   }
 
@@ -1521,6 +1729,9 @@
   setInterval(function () {
     if (!document.hidden && (activeTab === "overview" || activeTab === "tasks")) {
       loadMissionsOverview({ days: 7, includeConfig: false }).catch(function () {});
+      if (activeTab === "overview") {
+        loadBatteryStatus().catch(function () {});
+      }
     }
   }, 8000);
 

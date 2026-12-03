@@ -9,9 +9,19 @@ from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Optional
 
-from .models import CachedStoryItem, HistoryEntry, ParentSettings, ParentSettingsUpdate
+from .models import (
+    BatteryHistoryPoint,
+    BatteryTelemetry,
+    CachedStoryItem,
+    HistoryEntry,
+    ParentSettings,
+    ParentSettingsUpdate,
+)
 
 DEFAULT_VAD_SILENCE_MS = 950
+BATTERY_HISTORY_MAX_ROWS = 288
+BATTERY_HISTORY_INTERVAL_SEC = 300.0
+BATTERY_HISTORY_DELTA_INTERVAL_SEC = 60.0
 
 
 def utc_now_iso() -> str:
@@ -169,6 +179,43 @@ class Storage:
                     stories_completed INTEGER NOT NULL DEFAULT 0
                 )
                 """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS device_telemetry (
+                    id INTEGER PRIMARY KEY CHECK (id = 1),
+                    fw_version TEXT NOT NULL DEFAULT '',
+                    mode TEXT NOT NULL DEFAULT '',
+                    present INTEGER NOT NULL DEFAULT 0,
+                    percent INTEGER,
+                    voltage_mv INTEGER,
+                    charging INTEGER NOT NULL DEFAULT 0,
+                    charge_done INTEGER NOT NULL DEFAULT 0,
+                    usb_present INTEGER NOT NULL DEFAULT 0,
+                    current_ma INTEGER,
+                    time_to_empty_min INTEGER,
+                    time_to_full_min INTEGER,
+                    updated_at TEXT NOT NULL
+                )
+                """
+            )
+            cur.execute(
+                """
+                CREATE TABLE IF NOT EXISTS battery_history (
+                    id INTEGER PRIMARY KEY AUTOINCREMENT,
+                    recorded_at TEXT NOT NULL,
+                    present INTEGER NOT NULL DEFAULT 0,
+                    percent INTEGER,
+                    voltage_mv INTEGER,
+                    charging INTEGER NOT NULL DEFAULT 0,
+                    charge_done INTEGER NOT NULL DEFAULT 0,
+                    usb_present INTEGER NOT NULL DEFAULT 0,
+                    current_ma INTEGER
+                )
+                """
+            )
+            cur.execute(
+                "CREATE INDEX IF NOT EXISTS idx_battery_history_id ON battery_history(id DESC)"
             )
             self._conn.commit()
 
@@ -419,6 +466,193 @@ class Storage:
                 (safe_limit,),
             ).fetchall()
         return [(str(r["story_id"]), str(r["story_title"])) for r in rows]
+
+    # ---- Device Battery Telemetry & Bounded History ----
+
+    def record_battery_telemetry(
+        self,
+        *,
+        present: bool,
+        percent: Optional[int] = None,
+        voltage_mv: Optional[int] = None,
+        charging: bool = False,
+        charge_done: bool = False,
+        usb_present: bool = False,
+        current_ma: Optional[int] = None,
+        time_to_empty_min: Optional[int] = None,
+        time_to_full_min: Optional[int] = None,
+        fw_version: str = "",
+        mode: str = "",
+    ) -> tuple[BatteryTelemetry, bool]:
+        """Persist latest device battery telemetry and append a throttled history point.
+
+        Returns (latest_telemetry, history_appended).
+        """
+        now_dt = datetime.now(timezone.utc).replace(microsecond=0)
+        now = now_dt.isoformat()
+        clean_pct = max(0, min(100, int(percent))) if (present and percent is not None) else None
+        clean_mv = int(voltage_mv) if (voltage_mv is not None and voltage_mv >= 0) else None
+        clean_ma = int(current_ma) if current_ma is not None else None
+        clean_tte = int(time_to_empty_min) if (time_to_empty_min is not None and time_to_empty_min >= 0) else None
+        clean_ttf = int(time_to_full_min) if (time_to_full_min is not None and time_to_full_min >= 0) else None
+
+        history_appended = False
+        with self._lock:
+            prev_row = self._conn.execute(
+                "SELECT fw_version, mode FROM device_telemetry WHERE id = 1"
+            ).fetchone()
+            eff_fw = fw_version.strip() or (str(prev_row["fw_version"]) if prev_row else "")
+            eff_mode = mode.strip() or (str(prev_row["mode"]) if prev_row else "")
+
+            self._conn.execute(
+                """
+                INSERT INTO device_telemetry (
+                    id, fw_version, mode, present, percent, voltage_mv,
+                    charging, charge_done, usb_present, current_ma,
+                    time_to_empty_min, time_to_full_min, updated_at
+                )
+                VALUES (1, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                ON CONFLICT(id) DO UPDATE SET
+                    fw_version = excluded.fw_version,
+                    mode = excluded.mode,
+                    present = excluded.present,
+                    percent = excluded.percent,
+                    voltage_mv = excluded.voltage_mv,
+                    charging = excluded.charging,
+                    charge_done = excluded.charge_done,
+                    usb_present = excluded.usb_present,
+                    current_ma = excluded.current_ma,
+                    time_to_empty_min = excluded.time_to_empty_min,
+                    time_to_full_min = excluded.time_to_full_min,
+                    updated_at = excluded.updated_at
+                """,
+                (
+                    eff_fw[:48],
+                    eff_mode[:24],
+                    1 if present else 0,
+                    clean_pct,
+                    clean_mv,
+                    1 if charging else 0,
+                    1 if charge_done else 0,
+                    1 if usb_present else 0,
+                    clean_ma,
+                    clean_tte,
+                    clean_ttf,
+                    now,
+                ),
+            )
+
+            last_hist = self._conn.execute(
+                "SELECT * FROM battery_history ORDER BY id DESC LIMIT 1"
+            ).fetchone()
+            should_append = False
+            if last_hist is None:
+                should_append = True
+            else:
+                state_changed = (
+                    bool(last_hist["present"]) != present
+                    or bool(last_hist["charging"]) != charging
+                    or bool(last_hist["charge_done"]) != charge_done
+                    or bool(last_hist["usb_present"]) != usb_present
+                )
+                try:
+                    last_dt = datetime.fromisoformat(str(last_hist["recorded_at"]))
+                    age_sec = max(0.0, (now_dt - last_dt).total_seconds())
+                except ValueError:
+                    age_sec = BATTERY_HISTORY_INTERVAL_SEC + 1.0
+                pct_delta = (
+                    abs(int(last_hist["percent"]) - clean_pct)
+                    if (last_hist["percent"] is not None and clean_pct is not None)
+                    else 0
+                )
+                if state_changed or age_sec >= BATTERY_HISTORY_INTERVAL_SEC:
+                    should_append = True
+                elif pct_delta >= 2 and age_sec >= BATTERY_HISTORY_DELTA_INTERVAL_SEC:
+                    should_append = True
+
+            if should_append:
+                self._conn.execute(
+                    """
+                    INSERT INTO battery_history (
+                        recorded_at, present, percent, voltage_mv,
+                        charging, charge_done, usb_present, current_ma
+                    )
+                    VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    """,
+                    (
+                        now,
+                        1 if present else 0,
+                        clean_pct,
+                        clean_mv,
+                        1 if charging else 0,
+                        1 if charge_done else 0,
+                        1 if usb_present else 0,
+                        clean_ma,
+                    ),
+                )
+                self._conn.execute(
+                    """
+                    DELETE FROM battery_history
+                    WHERE id NOT IN (
+                        SELECT id FROM battery_history ORDER BY id DESC LIMIT ?
+                    )
+                    """,
+                    (BATTERY_HISTORY_MAX_ROWS,),
+                )
+                history_appended = True
+
+            self._conn.commit()
+            row = self._conn.execute(
+                "SELECT * FROM device_telemetry WHERE id = 1"
+            ).fetchone()
+        return self._row_to_battery(row), history_appended
+
+    def get_latest_battery(self) -> Optional[BatteryTelemetry]:
+        with self._lock:
+            row = self._conn.execute(
+                "SELECT * FROM device_telemetry WHERE id = 1"
+            ).fetchone()
+        if not row:
+            return None
+        return self._row_to_battery(row)
+
+    def list_battery_history(self, limit: int = 48) -> list[BatteryHistoryPoint]:
+        safe_limit = max(1, min(int(limit), BATTERY_HISTORY_MAX_ROWS))
+        with self._lock:
+            rows = self._conn.execute(
+                "SELECT * FROM battery_history ORDER BY id DESC LIMIT ?", (safe_limit,)
+            ).fetchall()
+        # Chronological order (oldest -> newest) for charts/sparklines
+        return [
+            BatteryHistoryPoint(
+                recorded_at=str(r["recorded_at"]),
+                present=bool(r["present"]),
+                percent=int(r["percent"]) if r["percent"] is not None else None,
+                voltage_mv=int(r["voltage_mv"]) if r["voltage_mv"] is not None else None,
+                charging=bool(r["charging"]),
+                charge_done=bool(r["charge_done"]),
+                usb_present=bool(r["usb_present"]),
+                current_ma=int(r["current_ma"]) if r["current_ma"] is not None else None,
+            )
+            for r in reversed(rows)
+        ]
+
+    @staticmethod
+    def _row_to_battery(row: sqlite3.Row) -> BatteryTelemetry:
+        return BatteryTelemetry(
+            present=bool(row["present"]),
+            percent=int(row["percent"]) if row["percent"] is not None else None,
+            voltage_mv=int(row["voltage_mv"]) if row["voltage_mv"] is not None else None,
+            charging=bool(row["charging"]),
+            charge_done=bool(row["charge_done"]),
+            usb_present=bool(row["usb_present"]),
+            current_ma=int(row["current_ma"]) if row["current_ma"] is not None else None,
+            time_to_empty_min=int(row["time_to_empty_min"]) if row["time_to_empty_min"] is not None else None,
+            time_to_full_min=int(row["time_to_full_min"]) if row["time_to_full_min"] is not None else None,
+            fw_version=str(row["fw_version"] or ""),
+            mode=str(row["mode"] or ""),
+            updated_at=str(row["updated_at"] or ""),
+        )
 
     @staticmethod
     def _row_to_story(row: sqlite3.Row) -> CachedStoryItem:

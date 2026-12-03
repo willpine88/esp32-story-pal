@@ -23,8 +23,10 @@ from .ai_client import AIClient, AIClientError
 from .config import AppConfig
 from .missions import MissionService
 from .models import (
+    BatteryTelemetry,
     CachedStoryItem,
     DailySummaryItem,
+    DeviceBatteryResponse,
     DeviceConfigResponse,
     DeviceMissionSyncResponse,
     HealthResponse,
@@ -319,10 +321,63 @@ def create_app(
 
     # ---- Health & Device Endpoints ----
 
+    def _parse_bool_flag(raw: Optional[str]) -> bool:
+        if raw is None:
+            return False
+        return raw.strip().lower() in ("1", "true", "yes", "on")
+
+    def _record_battery_from_query(
+        *,
+        fw: str = "",
+        mode: str = "",
+        bat_present: Optional[str] = None,
+        bat_pct: Optional[int] = None,
+        bat_mv: Optional[int] = None,
+        bat_chg: Optional[str] = None,
+        bat_full: Optional[str] = None,
+        bat_usb: Optional[str] = None,
+        bat_ma: Optional[int] = None,
+        bat_tte: Optional[int] = None,
+        bat_ttf: Optional[int] = None,
+    ) -> Optional[BatteryTelemetry]:
+        if bat_present is None:
+            return None
+        present = _parse_bool_flag(bat_present)
+        charging = _parse_bool_flag(bat_chg)
+        charge_done = _parse_bool_flag(bat_full)
+        usb_present = _parse_bool_flag(bat_usb) if bat_usb is not None else (not present or charging or charge_done)
+        snap, logged = storage.record_battery_telemetry(
+            present=present,
+            percent=bat_pct if (present and bat_pct is not None and 0 <= bat_pct <= 100) else None,
+            voltage_mv=bat_mv if (bat_mv is not None and 0 <= bat_mv <= 6000) else None,
+            charging=charging if present else False,
+            charge_done=charge_done if present else False,
+            usb_present=usb_present,
+            current_ma=bat_ma if (bat_ma is not None and -10000 <= bat_ma <= 10000) else None,
+            time_to_empty_min=bat_tte if (bat_tte is not None and 0 <= bat_tte <= 10000) else None,
+            time_to_full_min=bat_ttf if (bat_ttf is not None and 0 <= bat_ttf <= 10000) else None,
+            fw_version=fw,
+            mode=mode,
+        )
+        if logged:
+            logger.info(
+                "Device battery telemetry: fw=%s present=%s pct=%s mv=%s chg=%s full=%s usb=%s ma=%s",
+                snap.fw_version or "-",
+                snap.present,
+                snap.percent,
+                snap.voltage_mv,
+                snap.charging,
+                snap.charge_done,
+                snap.usb_present,
+                snap.current_ma,
+            )
+        return snap
+
     @app.get("/api/health", response_model=HealthResponse)
     async def health() -> HealthResponse:
         settings = storage.get_settings()
         ota_meta = ota_manager.get_latest()
+        bat = storage.get_latest_battery()
         return HealthResponse(
             status="ok",
             version=cfg.app_version,
@@ -330,6 +385,8 @@ def create_app(
             active_skill=settings.active_skill,
             cached_stories=storage.count_stories(),
             ota_version=ota_meta.version if ota_meta.available else "",
+            device_fw=bat.fw_version if bat else "",
+            battery=bat,
         )
 
     @app.get(
@@ -337,9 +394,41 @@ def create_app(
         response_model=DeviceConfigResponse,
         dependencies=[Depends(verify_device_token)],
     )
-    async def get_device_config() -> DeviceConfigResponse:
+    async def get_device_config(
+        fw: str = Query(default="", max_length=48),
+        mode: str = Query(default="", max_length=24),
+        bat_present: Optional[str] = Query(default=None),
+        bat_pct: Optional[int] = Query(default=None),
+        bat_mv: Optional[int] = Query(default=None),
+        bat_chg: Optional[str] = Query(default=None),
+        bat_full: Optional[str] = Query(default=None),
+        bat_usb: Optional[str] = Query(default=None),
+        bat_ma: Optional[int] = Query(default=None),
+        bat_tte: Optional[int] = Query(default=None),
+        bat_ttf: Optional[int] = Query(default=None),
+    ) -> DeviceConfigResponse:
+        _record_battery_from_query(
+            fw=fw,
+            mode=mode,
+            bat_present=bat_present,
+            bat_pct=bat_pct,
+            bat_mv=bat_mv,
+            bat_chg=bat_chg,
+            bat_full=bat_full,
+            bat_usb=bat_usb,
+            bat_ma=bat_ma,
+            bat_tte=bat_tte,
+            bat_ttf=bat_ttf,
+        )
         settings = storage.get_settings()
         ota_meta = ota_manager.get_latest()
+        low_bat_tts_url = ""
+        low_phrase = STANDARD_ACTION_REPLIES.get("low_battery", "")
+        if low_phrase:
+            if hasattr(tts, "is_cached") and hasattr(tts, "compute_id") and tts.is_cached(low_phrase):
+                low_bat_tts_url = f"/api/tts/{tts.compute_id(low_phrase)}.mp3"
+            else:
+                low_bat_tts_url = await _synthesize_best_effort(low_phrase)
         return DeviceConfigResponse(
             max_volume=settings.max_volume,
             sleep_timer_minutes=settings.sleep_timer_minutes,
@@ -358,6 +447,7 @@ def create_app(
             daily_listening_cap=settings.daily_listening_cap,
             parent_confirm_hold_ms=settings.parent_confirm_hold_ms,
             screen_rotation=settings.screen_rotation,
+            low_battery_tts_url=low_bat_tts_url,
         )
 
     async def _synthesize_best_effort(text: str) -> str:
@@ -728,7 +818,30 @@ def create_app(
         response_model=DeviceMissionSyncResponse,
         dependencies=[Depends(verify_device_token)],
     )
-    async def device_missions_sync() -> DeviceMissionSyncResponse:
+    async def device_missions_sync(
+        fw: str = Query(default="", max_length=48),
+        bat_present: Optional[str] = Query(default=None),
+        bat_pct: Optional[int] = Query(default=None),
+        bat_mv: Optional[int] = Query(default=None),
+        bat_chg: Optional[str] = Query(default=None),
+        bat_full: Optional[str] = Query(default=None),
+        bat_usb: Optional[str] = Query(default=None),
+        bat_ma: Optional[int] = Query(default=None),
+        bat_tte: Optional[int] = Query(default=None),
+        bat_ttf: Optional[int] = Query(default=None),
+    ) -> DeviceMissionSyncResponse:
+        _record_battery_from_query(
+            fw=fw,
+            bat_present=bat_present,
+            bat_pct=bat_pct,
+            bat_mv=bat_mv,
+            bat_chg=bat_chg,
+            bat_full=bat_full,
+            bat_usb=bat_usb,
+            bat_ma=bat_ma,
+            bat_tte=bat_tte,
+            bat_ttf=bat_ttf,
+        )
         return missions.get_device_sync()
 
     @app.post(
@@ -863,6 +976,15 @@ def create_app(
             str(candidate),
             media_type=media_type,
             headers={"Cache-Control": "no-cache"},
+        )
+
+    @app.get("/api/parent/device/battery", response_model=DeviceBatteryResponse)
+    async def parent_get_device_battery(
+        limit: int = Query(default=48, ge=1, le=288),
+    ) -> DeviceBatteryResponse:
+        return DeviceBatteryResponse(
+            current=storage.get_latest_battery(),
+            history=storage.list_battery_history(limit=limit),
         )
 
     @app.get("/api/parent/skills")

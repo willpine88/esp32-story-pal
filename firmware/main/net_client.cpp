@@ -189,7 +189,7 @@ void net_bootstrap_task(void *)
 
 bool http_get_json(const char *path, bool send_token, int timeout_ms, char *buf, size_t cap, int *status_out)
 {
-    char url[256];
+    char url[320];
     net_client_build_url(path, url, sizeof(url));
 
     HttpBuf hb = {buf, 0, cap};
@@ -283,6 +283,38 @@ void net_client_build_url(const char *path, char *out_buf, size_t cap)
              host, CONFIG_STORY_PAL_SERVER_PORT, slash, path ? path : "");
 }
 
+void net_client_append_battery_query(char *path_buf, size_t cap)
+{
+    if (!path_buf || cap == 0) return;
+    battery_state_t bat;
+    app_state_get_battery(&bat);
+    if (!bat.valid) return;
+
+    size_t len = strlen(path_buf);
+    if (len + 4 >= cap) return;
+    const char *sep = strchr(path_buf, '?') ? "&" : "?";
+    if (bat.present) {
+        int n = snprintf(path_buf + len, cap - len,
+                         "%sbat_present=1&bat_pct=%d&bat_mv=%d&bat_chg=%d&bat_full=%d&bat_usb=%d&bat_ma=%d",
+                         sep, bat.percent, bat.voltage_mv, bat.charging ? 1 : 0,
+                         bat.charge_done ? 1 : 0, bat.usb_present ? 1 : 0, bat.average_current_ma);
+        if (n > 0 && len + (size_t)n < cap) {
+            len += (size_t)n;
+            if (bat.time_to_empty_min >= 0) {
+                snprintf(path_buf + len, cap - len, "&bat_tte=%d", bat.time_to_empty_min);
+                len = strlen(path_buf);
+            }
+            if (bat.time_to_full_min >= 0) {
+                snprintf(path_buf + len, cap - len, "&bat_ttf=%d", bat.time_to_full_min);
+            }
+        }
+    } else {
+        snprintf(path_buf + len, cap - len,
+                 "%sbat_present=0&bat_chg=0&bat_full=0&bat_usb=%d",
+                 sep, bat.usb_present ? 1 : 0);
+    }
+}
+
 static const char *mode_short_name(app_mode_t m)
 {
     switch (m) {
@@ -363,9 +395,10 @@ bool net_client_fetch_config(void)
     } else {
         snprintf(time_buf, sizeof(time_buf), "unsynced");
     }
-    char path[160];
+    char path[240];
     snprintf(path, sizeof(path), "/api/device/config?fw=%s&mode=%s&slot=%s&time=%s",
              STORY_PAL_APP_VERSION, mode_short_name(cur_mode), sinfo->key, time_buf);
+    net_client_append_battery_query(path, sizeof(path));
 
     if (!http_get_json(path, true, 5000, body, kBodyCap, &status)) {
         ESP_LOGW(TAG, "GET /api/device/config failed (HTTP %d)", status);
@@ -394,6 +427,7 @@ bool net_client_fetch_config(void)
     const cJSON *j_cap = cJSON_GetObjectItemCaseSensitive(root, "daily_listening_cap");
     const cJSON *j_hold = cJSON_GetObjectItemCaseSensitive(root, "parent_confirm_hold_ms");
     const cJSON *j_rot = cJSON_GetObjectItemCaseSensitive(root, "screen_rotation");
+    const cJSON *j_low_bat_tts = cJSON_GetObjectItemCaseSensitive(root, "low_battery_tts_url");
 
     if (cJSON_IsNumber(j_vol)) cfg.max_volume = j_vol->valueint;
     if (cJSON_IsNumber(j_sleep)) cfg.sleep_timer_minutes = j_sleep->valueint;
@@ -409,6 +443,9 @@ bool net_client_fetch_config(void)
     if (cJSON_IsNumber(j_rot)) {
         int r = j_rot->valueint;
         if (r == 0 || r == 90 || r == 180 || r == 270) cfg.screen_rotation = r;
+    }
+    if (cJSON_IsString(j_low_bat_tts) && j_low_bat_tts->valuestring[0]) {
+        utf8_copy(cfg.low_battery_tts_url, sizeof(cfg.low_battery_tts_url), j_low_bat_tts->valuestring);
     }
 
     /* Optional configurable day-slot boundaries from backend (falls back to Kconfig defaults) */

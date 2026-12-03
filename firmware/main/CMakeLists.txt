@@ -4,6 +4,7 @@ idf_component_register(
         "app_state.cpp"
         "audio_hw.cpp"
         "audio_player.cpp"
+        "battery_mgr.cpp"
         "net_client.cpp"
         "mission_mgr.cpp"
         "time_of_day.cpp"

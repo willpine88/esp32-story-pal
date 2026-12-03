@@ -55,6 +55,9 @@ bool net_client_is_wifi_ready(void);
 /* Build full http://<resolved-host>:<port><path> URL into out_buf. */
 void net_client_build_url(const char *path, char *out_buf, size_t cap);
 
+/* Append &bat_present=...&bat_pct=... query parameters when battery state is valid. */
+void net_client_append_battery_query(char *path_buf, size_t cap);
+
 /* Shared authenticated JSON GET/POST helpers for device APIs (uses PSRAM-safe caller buffers). */
 bool net_client_get_json(const char *path, int timeout_ms, char *out_buf, size_t out_cap, int *status_out);
 bool net_client_post_json(const char *path, const char *json_body, int timeout_ms,

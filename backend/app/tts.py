@@ -26,6 +26,7 @@ STANDARD_ACTION_REPLIES: dict[str, str] = {
     "not_found": "Thỏ chưa tìm thấy truyện an toàn đó, bé nghe Tấm Cám hoặc Cây Tre Trăm Đốt nha?",
     "no_carrots": "Hết cà rốt rồi! Bé làm nhiệm vụ để có thêm cà rốt nhé!",
     "retry": "Thỏ chưa nghe rõ, bé nói lại to hơn nha!",
+    "low_battery": "Thỏ sắp hết pin rồi, cắm sạc cho Thỏ nhé!",
 }
 
 COMMON_SLEEP_MINUTES: tuple[int, ...] = (5, 10, 15, 20, 30, 45, 60)

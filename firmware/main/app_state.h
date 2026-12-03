@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define STORY_PAL_APP_VERSION "0.6.2"
+#define STORY_PAL_APP_VERSION "0.7.0"
 #define MAX_MISSION_TASKS 4
 
 typedef enum {
@@ -50,7 +50,37 @@ typedef struct {
     int daily_listening_cap;
     int parent_confirm_hold_ms;
     int screen_rotation;
+    char low_battery_tts_url[128];
 } device_config_t;
+
+typedef enum {
+    BATTERY_LEVEL_UNKNOWN = 0,
+    BATTERY_LEVEL_NO_BATTERY,
+    BATTERY_LEVEL_NORMAL,
+    BATTERY_LEVEL_LOW,
+    BATTERY_LEVEL_CRITICAL,
+    BATTERY_LEVEL_CHARGING,
+    BATTERY_LEVEL_FULL,
+} battery_level_t;
+
+typedef struct {
+    bool valid;
+    bool gauge_ok;
+    bool present;
+    bool usb_present;
+    bool charging;
+    bool charge_done;
+    battery_level_t level;
+    int percent;                /* Smoothed 0..100 (-1 when unknown/no battery) */
+    int raw_percent;            /* Unsmoothed 0..100 (-1 when unknown/no battery) */
+    int voltage_mv;
+    int current_ma;
+    int average_current_ma;
+    int time_to_empty_min;      /* -1 if N/A */
+    int time_to_full_min;       /* -1 if N/A */
+    float temperature_c;
+    int64_t updated_us;
+} battery_state_t;
 
 typedef struct {
     char id[24];
@@ -150,6 +180,7 @@ typedef struct {
     mission_run_state_t pending_run;
     mission_result_state_t result_view;
     story_turn_state_t story_turn;
+    battery_state_t battery;
 } app_state_snapshot_t;
 
 void app_state_init(void);
@@ -195,6 +226,10 @@ void app_state_add_story_play_ms(int64_t delta_ms);
 void app_state_inc_story_preview(void);
 void app_state_set_switch_confirm(bool open);
 void app_state_get_story_turn(story_turn_state_t *out);
+
+void app_state_set_battery(const battery_state_t *bat);
+void app_state_get_battery(battery_state_t *out);
+void app_state_flush_nvs(void);
 
 void utf8_copy(char *dst, size_t cap, const char *src);
 

@@ -191,8 +191,9 @@ void do_sync_once(char *http_buf, size_t buf_cap)
         }
     }
 
-    char path[96];
+    char path[240];
     snprintf(path, sizeof(path), "/api/device/missions/sync?fw=%s", STORY_PAL_APP_VERSION);
+    net_client_append_battery_query(path, sizeof(path));
     int status = 0;
     if (!net_client_get_json(path, 4500, http_buf, buf_cap, &status)) {
         return;

@@ -49,6 +49,7 @@ qmi8658_dev_t *bsp_imu_get_handle(void);
 typedef struct {
     bool present, initialized;
     uint16_t voltage_mv, percent, remaining_mah, full_mah, design_mah, cycles;
+    uint16_t time_to_empty_min, time_to_full_min; /* 0xFFFF = not charging/discharging */
     int16_t current_ma, average_current_ma; /* Positive: charge; negative: discharge. */
     float temperature_c; /* Gauge-reported battery temperature, not ambient. */
     uint16_t battery_status, operation_status;

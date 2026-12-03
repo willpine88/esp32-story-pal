@@ -11,6 +11,7 @@
 #include "app_state.h"
 #include "audio_hw.h"
 #include "audio_player.h"
+#include "battery_mgr.h"
 #include "esp_heap_caps.h"
 #include "esp_log.h"
 #include "esp_timer.h"
@@ -176,6 +177,18 @@ void remember_story(const char *id, const char *title, const char *url)
 
 void handle_next_story_action(const char *tts_url, bool free_preview)
 {
+    if (battery_mgr_is_critical()) {
+        app_state_set_notice("Pin quá yếu (<8%)! Cắm sạc cho Thỏ nhé!", 5000);
+        device_config_t cfg;
+        app_state_get_config(&cfg);
+        if (cfg.low_battery_tts_url[0]) {
+            audio_player_play_sequence(cfg.low_battery_tts_url, "", "", "", false);
+        } else {
+            mission_mgr_play_chime(MISSION_CHIME_ENCOURAGE);
+            app_state_set_mode(APP_MODE_IDLE);
+        }
+        return;
+    }
     voice_turn_result_t next_res = {};
     if (net_client_post_next_story(s_last_story_id, free_preview, &next_res)) {
         if (next_res.blocked_reason[0]) {
@@ -226,6 +239,18 @@ void dispatch_voice_result(const voice_turn_result_t &res, bool was_playing)
     }
 
     if (strcmp(res.action, "play_story") == 0 && res.has_story) {
+        if (battery_mgr_is_critical()) {
+            app_state_set_notice("Pin quá yếu (<8%)! Cắm sạc cho Thỏ nhé!", 5000);
+            device_config_t cfg;
+            app_state_get_config(&cfg);
+            if (cfg.low_battery_tts_url[0]) {
+                audio_player_play_sequence(cfg.low_battery_tts_url, "", "", "", false);
+            } else {
+                mission_mgr_play_chime(MISSION_CHIME_ENCOURAGE);
+                app_state_set_mode(APP_MODE_IDLE);
+            }
+            return;
+        }
         if (!was_playing) {
             app_state_reset_story_turn(false);
         } else {
@@ -367,6 +392,12 @@ void vad_task(void *)
         if (s_next_story_req.exchange(false)) {
             bool free_prev = s_next_free_preview.exchange(false);
             bool want_prev = s_prev_story_req.exchange(false);
+            if (battery_mgr_is_critical()) {
+                app_state_set_notice("Pin quá yếu (<8%)! Cắm sạc cho Thỏ nhé!", 5000);
+                mission_mgr_play_chime(MISSION_CHIME_ENCOURAGE);
+                s_busy.store(false);
+                continue;
+            }
             audio_player_stop_sync();
             if (want_prev && s_prev_story_url[0]) {
                 /* Local replay of the previous story (no backend round-trip). */

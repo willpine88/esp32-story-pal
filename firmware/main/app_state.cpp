@@ -161,6 +161,12 @@ void app_state_init(void)
     s_state.wallet.suggested_task_reward = 1;
     seed_default_tasks_locked();
     load_wallet_nvs_locked();
+
+    s_state.battery.level = BATTERY_LEVEL_UNKNOWN;
+    s_state.battery.percent = -1;
+    s_state.battery.raw_percent = -1;
+    s_state.battery.time_to_empty_min = -1;
+    s_state.battery.time_to_full_min = -1;
 }
 
 void app_state_get(app_state_snapshot_t *out)
@@ -600,4 +606,34 @@ void app_state_get_story_turn(story_turn_state_t *out)
     xSemaphoreTake(s_lock, portMAX_DELAY);
     *out = s_state.story_turn;
     xSemaphoreGive(s_lock);
+}
+
+void app_state_set_battery(const battery_state_t *bat)
+{
+    if (!bat || !s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    s_state.battery = *bat;
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_get_battery(battery_state_t *out)
+{
+    if (!out || !s_lock) return;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    *out = s_state.battery;
+    xSemaphoreGive(s_lock);
+}
+
+void app_state_flush_nvs(void)
+{
+    if (!s_lock) return;
+    int carrots = 0, stars = 0, turns = 0, rot = 90;
+    xSemaphoreTake(s_lock, portMAX_DELAY);
+    carrots = s_state.wallet.carrots;
+    stars = s_state.wallet.stars;
+    turns = s_state.wallet.turns_used_today;
+    rot = s_state.cfg.screen_rotation;
+    xSemaphoreGive(s_lock);
+    save_wallet_nvs_values(carrots, stars, turns);
+    save_screen_rotation_nvs(rot);
 }

@@ -255,6 +255,37 @@ class OtaMetadata(BaseModel):
     download_url: str = ""
 
 
+class BatteryTelemetry(BaseModel):
+    present: bool = False
+    percent: Optional[int] = None
+    voltage_mv: Optional[int] = None
+    charging: bool = False
+    charge_done: bool = False
+    usb_present: bool = False
+    current_ma: Optional[int] = None
+    time_to_empty_min: Optional[int] = None
+    time_to_full_min: Optional[int] = None
+    fw_version: str = ""
+    mode: str = ""
+    updated_at: str = ""
+
+
+class BatteryHistoryPoint(BaseModel):
+    recorded_at: str
+    present: bool
+    percent: Optional[int] = None
+    voltage_mv: Optional[int] = None
+    charging: bool = False
+    charge_done: bool = False
+    usb_present: bool = False
+    current_ma: Optional[int] = None
+
+
+class DeviceBatteryResponse(BaseModel):
+    current: Optional[BatteryTelemetry] = None
+    history: list[BatteryHistoryPoint] = Field(default_factory=list)
+
+
 class DeviceConfigResponse(BaseModel):
     max_volume: int
     sleep_timer_minutes: int
@@ -273,6 +304,7 @@ class DeviceConfigResponse(BaseModel):
     daily_listening_cap: int = 6
     parent_confirm_hold_ms: int = 1500
     screen_rotation: ScreenRotation = 90
+    low_battery_tts_url: str = ""
 
 
 class HealthResponse(BaseModel):
@@ -282,6 +314,8 @@ class HealthResponse(BaseModel):
     active_skill: str
     cached_stories: int
     ota_version: str = ""
+    device_fw: str = ""
+    battery: Optional[BatteryTelemetry] = None
 
 
 class NextStoryRequest(BaseModel):

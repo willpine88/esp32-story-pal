@@ -100,6 +100,33 @@
         </article>
       </section>
 
+      <section class="card battery-card" id="battery-card" aria-label="Trạng thái pin Bé Thỏ">
+        <div class="card-header">
+          <div class="title-with-badge">
+            <h2>Pin Bé Thỏ</h2>
+            <span class="badge badge-neutral" id="bat-state-badge">Chưa có dữ liệu</span>
+          </div>
+          <span class="item-meta" id="bat-updated-at">Chưa nhận từ thiết bị</span>
+        </div>
+
+        <div class="battery-main">
+          <div class="battery-summary">
+            <div class="battery-percent-row">
+              <strong class="battery-percent" id="bat-percent">—</strong>
+              <span class="battery-submeta" id="bat-details">Đang chờ thiết bị báo pin...</span>
+            </div>
+            <progress class="bat-meter bat-usb" id="bat-meter" max="100" value="0"></progress>
+          </div>
+          <div class="battery-history-wrap" id="bat-history-wrap">
+            <div class="battery-history-hdr">
+              <span class="item-meta">Lịch sử pin gần đây</span>
+              <span class="item-meta" id="bat-history-range">—</span>
+            </div>
+            <div class="battery-sparkline" id="bat-sparkline" aria-label="Biểu đồ lịch sử pin"></div>
+          </div>
+        </div>
+      </section>
+
       <section class="card wallet-hero" aria-label="Ví cà rốt của bé">
         <div class="card-header">
           <div>

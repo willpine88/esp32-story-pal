@@ -3,6 +3,7 @@
 #include "app_state.h"
 #include "audio_hw.h"
 #include "audio_player.h"
+#include "battery_mgr.h"
 #include "bsp/esp-bsp.h"
 #include "esp_app_desc.h"
 #include "esp_heap_caps.h"
@@ -52,6 +53,7 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(bsp_display_show());
 
+    battery_mgr_start();
     net_client_start();
     mission_mgr_start();
     ota_updater_init();

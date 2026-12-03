@@ -8,6 +8,7 @@
 #include <string.h>
 #include "app_state.h"
 #include "audio_player.h"
+#include "battery_mgr.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
 #include "esp_log.h"
@@ -233,6 +234,11 @@ void ota_task(void *)
         }
 
         if (info.available && info.version[0] && compare_versions(info.version, STORY_PAL_APP_VERSION) > 0) {
+            if (!battery_mgr_is_safe_for_ota()) {
+                ESP_LOGW(TAG, "Deferring OTA v%s: battery too low (<25%%) and not charging", info.version);
+                if (manual) app_state_set_notice("Pin yếu (<25%), hãy cắm sạc trước khi OTA!", 3500);
+                continue;
+            }
             ESP_LOGI(TAG, "New firmware available: v%s (current v%s)", info.version, STORY_PAL_APP_VERSION);
             perform_ota_update(info);
         } else if (manual) {

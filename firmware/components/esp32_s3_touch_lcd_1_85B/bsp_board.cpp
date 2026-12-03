@@ -428,8 +428,9 @@ esp_err_t bsp_battery_get_data(bsp_battery_data_t *data)
     if (!sensor_mutex) return ESP_ERR_INVALID_STATE;
     SensorLock lock;
     if (!battery) return ESP_ERR_INVALID_STATE;
-    if (!battery_profile_ready) return ESP_ERR_NOT_FINISHED;
     bsp_battery_data_t sample = {};
+    sample.time_to_empty_min = 0xffff;
+    sample.time_to_full_min = 0xffff;
     esp_err_t ret = battery_read_word(0x0a, sample.battery_status);
     if (ret != ESP_OK) return ret;
     ret = battery_read_word(0x3a, sample.operation_status);
@@ -437,6 +438,12 @@ esp_err_t bsp_battery_get_data(bsp_battery_data_t *data)
     sample.present = (sample.battery_status & (1u << 3)) != 0;
     sample.initialized = (sample.operation_status & (1u << 5)) &&
                          !(sample.operation_status & (1u << 10));
+    /* If no battery is attached, report present=false even if profile prep couldn't complete. */
+    if (!sample.present) {
+        *data = sample;
+        return ESP_OK;
+    }
+    if (!battery_profile_ready) return ESP_ERR_NOT_FINISHED;
     if (sample.present && sample.initialized) {
         uint16_t current = 0, average = 0, temperature = 0;
         struct Word { uint8_t reg; uint16_t *value; };
@@ -444,6 +451,7 @@ esp_err_t bsp_battery_get_data(bsp_battery_data_t *data)
             {0x08, &sample.voltage_mv}, {0x0c, &current}, {0x14, &average},
             {0x2c, &sample.percent}, {0x10, &sample.remaining_mah},
             {0x12, &sample.full_mah}, {0x3c, &sample.design_mah},
+            {0x16, &sample.time_to_empty_min}, {0x18, &sample.time_to_full_min},
             {0x2a, &sample.cycles}, {0x06, &temperature},
         };
         for (const auto &word : words) {

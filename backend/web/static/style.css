@@ -919,3 +919,135 @@ audio {
     white-space: nowrap;
   }
 }
+
+/* ---- Battery Status Card (Overview) ---- */
+
+.battery-main {
+  display: grid;
+  grid-template-columns: minmax(0, 1.15fr) minmax(0, 1fr);
+  gap: 16px;
+  align-items: center;
+}
+
+.battery-percent-row {
+  display: flex;
+  flex-wrap: wrap;
+  align-items: baseline;
+  gap: 10px;
+  margin-bottom: 8px;
+}
+
+.battery-percent {
+  font-size: 1.6rem;
+  line-height: 1.15;
+  color: var(--text);
+}
+
+.battery-submeta {
+  font-size: 0.85rem;
+  color: var(--muted);
+}
+
+.bat-meter {
+  width: 100%;
+  height: 12px;
+  appearance: none;
+  -webkit-appearance: none;
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  overflow: hidden;
+  background: var(--surface-soft);
+}
+
+.bat-meter::-webkit-progress-bar {
+  background: var(--surface-soft);
+  border-radius: 999px;
+}
+
+.bat-meter::-webkit-progress-value {
+  border-radius: 999px;
+  transition: width 0.25s ease;
+}
+
+.bat-meter.bat-ok::-webkit-progress-value { background: #3bb97c; }
+.bat-meter.bat-ok::-moz-progress-bar { background: #3bb97c; }
+.bat-meter.bat-charging::-webkit-progress-value { background: #2aa7a1; }
+.bat-meter.bat-charging::-moz-progress-bar { background: #2aa7a1; }
+.bat-meter.bat-low::-webkit-progress-value { background: #e88b3a; }
+.bat-meter.bat-low::-moz-progress-bar { background: #e88b3a; }
+.bat-meter.bat-crit::-webkit-progress-value { background: #d6455d; }
+.bat-meter.bat-crit::-moz-progress-bar { background: #d6455d; }
+.bat-meter.bat-usb::-webkit-progress-value { background: #64a9db; }
+.bat-meter.bat-usb::-moz-progress-bar { background: #64a9db; }
+
+.battery-history-wrap {
+  background: var(--surface-soft);
+  border: 1px solid var(--border);
+  border-radius: 12px;
+  padding: 8px 10px;
+}
+
+.battery-history-hdr {
+  display: flex;
+  justify-content: space-between;
+  align-items: center;
+  gap: 8px;
+  margin-bottom: 4px;
+}
+
+.battery-sparkline {
+  width: 100%;
+  height: 46px;
+  display: flex;
+  align-items: center;
+  justify-content: center;
+}
+
+.battery-sparkline svg {
+  width: 100%;
+  height: 46px;
+  display: block;
+}
+
+.bat-spark-grid {
+  stroke: #e4d1be;
+  stroke-width: 1;
+  stroke-dasharray: 3 3;
+}
+
+.bat-spark-line {
+  fill: none;
+  stroke: var(--primary);
+  stroke-width: 2.2;
+  stroke-linecap: round;
+  stroke-linejoin: round;
+}
+
+.bat-spark-area {
+  fill: rgba(217, 107, 56, 0.14);
+}
+
+.bat-spark-dot {
+  fill: var(--primary);
+}
+
+.bat-spark-dot-chg {
+  fill: #1f7a53;
+}
+
+.badge-low {
+  background: #fff0dc;
+  color: #b55712;
+}
+
+.badge-usb {
+  background: #e6f3fc;
+  color: #1f628f;
+}
+
+@media (max-width: 720px) {
+  .battery-main {
+    grid-template-columns: 1fr;
+    gap: 10px;
+  }
+}

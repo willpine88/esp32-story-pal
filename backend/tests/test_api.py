@@ -369,3 +369,67 @@ def test_next_story_endpoint_never_repeats_excluded(tmp_path: Path) -> None:
     assert r2.status_code == 200
     assert r2.json()["story"]["id"] == "yt_story1"
     app.state.storage.close()
+
+
+def test_device_battery_telemetry_and_history(tmp_path: Path) -> None:
+    client, _, app = _build_client(tmp_path, device_token="tok-bat")
+    headers = {"X-Device-Token": "tok-bat"}
+
+    # Initially no battery telemetry
+    r0 = client.get("/api/parent/device/battery")
+    assert r0.status_code == 200
+    assert r0.json()["current"] is None
+    assert r0.json()["history"] == []
+
+    # Device reports discharging battery in GET /api/device/config
+    r_cfg = client.get(
+        "/api/device/config?fw=0.7.0&mode=idle&bat_present=1&bat_pct=78&bat_mv=3940&bat_chg=0&bat_full=0&bat_usb=0&bat_ma=-185&bat_tte=140",
+        headers=headers,
+    )
+    assert r_cfg.status_code == 200
+    cfg_body = r_cfg.json()
+    assert cfg_body["low_battery_tts_url"].startswith("/api/tts/")
+
+    # Health and parent battery API reflect latest telemetry + 1 history point
+    r_health = client.get("/api/health")
+    assert r_health.status_code == 200
+    hb = r_health.json()
+    assert hb["device_fw"] == "0.7.0"
+    assert hb["battery"]["present"] is True
+    assert hb["battery"]["percent"] == 78
+    assert hb["battery"]["voltage_mv"] == 3940
+    assert hb["battery"]["charging"] is False
+
+    # Same state immediately on missions/sync does NOT spam history
+    r_sync1 = client.get(
+        "/api/device/missions/sync?fw=0.7.0&bat_present=1&bat_pct=78&bat_mv=3938&bat_chg=0&bat_full=0&bat_usb=0&bat_ma=-182",
+        headers=headers,
+    )
+    assert r_sync1.status_code == 200
+    b1 = client.get("/api/parent/device/battery").json()
+    assert len(b1["history"]) == 1
+
+    # Charging state change immediately appends a history point
+    r_sync2 = client.get(
+        "/api/device/missions/sync?fw=0.7.0&bat_present=1&bat_pct=79&bat_mv=4060&bat_chg=1&bat_full=0&bat_usb=1&bat_ma=310&bat_ttf=35",
+        headers=headers,
+    )
+    assert r_sync2.status_code == 200
+    b2 = client.get("/api/parent/device/battery").json()
+    assert b2["current"]["charging"] is True
+    assert b2["current"]["usb_present"] is True
+    assert b2["current"]["time_to_full_min"] == 35
+    assert len(b2["history"]) == 2
+
+    # USB-only (no battery) handled cleanly
+    r_sync3 = client.get(
+        "/api/device/missions/sync?fw=0.7.0&bat_present=0&bat_chg=0&bat_full=0&bat_usb=1",
+        headers=headers,
+    )
+    assert r_sync3.status_code == 200
+    b3 = client.get("/api/parent/device/battery").json()
+    assert b3["current"]["present"] is False
+    assert b3["current"]["usb_present"] is True
+    assert b3["current"]["percent"] is None
+    assert len(b3["history"]) == 3
+    app.state.storage.close()

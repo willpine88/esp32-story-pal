@@ -46,6 +46,7 @@ constexpr int kCenter = kScreen / 2;
 constexpr int kSafeR = CONFIG_STORY_PAL_FACE_SAFE_RADIUS; /* default 150 px (Ø300 px) */
 constexpr int kBrightNormal = 88;
 constexpr int kBrightDimPlay = 22;
+constexpr int kBrightCritical = 28;
 constexpr int64_t kAutoDimAfterUs = 25LL * 1000000LL;
 constexpr int kSwipeMinDx = 54;
 constexpr int kSwipeSuppressDx = 28;
@@ -109,6 +110,7 @@ const lv_color_t C_MINT = lv_color_hex(0x7EDFB5);
 const lv_color_t C_SKY = lv_color_hex(0x8CCCF0);
 const lv_color_t C_LAVENDER = lv_color_hex(0xC6B7F5);
 const lv_color_t C_CORAL = lv_color_hex(0xF3A8A8);
+const lv_color_t C_CRIT_RED = lv_color_hex(0xC93A5C);
 const lv_color_t C_GOLD = lv_color_hex(0xFFCC34);
 const lv_color_t C_GOLD_INK = lv_color_hex(0xA67216);
 
@@ -138,7 +140,21 @@ enum UiIcon {
     UI_ICO_COUNT,
 };
 
-/* PSRAM-backed modular pixel-art face & UI icon bitmaps (~210 KB total PSRAM) */
+enum BatIcon {
+    BAT_ICO_FULL = 0,
+    BAT_ICO_HIGH,
+    BAT_ICO_MED,
+    BAT_ICO_LOW,
+    BAT_ICO_CRIT,
+    BAT_ICO_CHG_1,
+    BAT_ICO_CHG_2,
+    BAT_ICO_CHG_3,
+    BAT_ICO_CHG_4,
+    BAT_ICO_USB,
+    BAT_ICO_COUNT,
+};
+
+/* PSRAM-backed modular pixel-art face & UI icon bitmaps (~270 KB total PSRAM) */
 lv_image_dsc_t s_eyes_dsc[FACE_EYE_COUNT];
 lv_image_dsc_t s_mouths_dsc[FACE_MOUTH_COUNT];
 lv_image_dsc_t s_nose_dsc;
@@ -152,6 +168,8 @@ lv_image_dsc_t s_zzz_dsc;
 lv_image_dsc_t s_sparkle_lg_dsc;
 lv_image_dsc_t s_sparkle_sm_dsc;
 lv_image_dsc_t s_ui_ico_dsc[UI_ICO_COUNT];
+lv_image_dsc_t s_bat_ico_sm_dsc[BAT_ICO_COUNT]; /* 32x20 for idle badge & parent strip */
+lv_image_dsc_t s_bat_ico_lg_dsc[BAT_ICO_COUNT]; /* 48x30 for parent Máy big battery card */
 bool s_assets_ready = false;
 
 /* Shared outer ring (diameter = 2 * kSafeR) + connectivity dot + notice pill */
@@ -186,6 +204,11 @@ lv_obj_t *s_prop_sparkles[5] = {};
 lv_obj_t *s_chin_wallet = nullptr;
 lv_obj_t *s_wallet_carrots_lbl = nullptr;
 lv_obj_t *s_wallet_stars_lbl = nullptr;
+lv_obj_t *s_bat_pill = nullptr;      /* compact top battery pill on idle/home face */
+lv_obj_t *s_bat_pill_ico = nullptr;
+lv_obj_t *s_bat_pill_lbl = nullptr;
+BatIcon s_last_bat_pill_ico = (BatIcon)-1;
+char s_last_bat_pill_txt[16] = {};
 lv_obj_t *s_chin_timer = nullptr;
 lv_obj_t *s_chin_done_btn = nullptr;
 lv_obj_t *s_chin_caption = nullptr;
@@ -220,6 +243,13 @@ lv_obj_t *s_ota_ver_lbl = nullptr;
 /* Parent Screen widgets (reached via swipe left) */
 lv_obj_t *s_parent_hdr = nullptr;
 lv_obj_t *s_parent_hold_hint = nullptr;
+lv_obj_t *s_p_bat_strip = nullptr;
+lv_obj_t *s_p_bat_strip_ico = nullptr;
+lv_obj_t *s_p_bat_strip_lbl = nullptr;
+lv_obj_t *s_p_bat_card = nullptr;
+lv_obj_t *s_p_bat_card_ico = nullptr;
+lv_obj_t *s_p_bat_card_main = nullptr;
+lv_obj_t *s_p_bat_card_sub = nullptr;
 lv_obj_t *s_ptab_missions = nullptr;
 lv_obj_t *s_ptab_wallet = nullptr;
 lv_obj_t *s_ptab_system = nullptr;
@@ -388,6 +418,24 @@ void init_face_assets(void)
         total += s_ui_ico_dsc[i].data_size;
     }
 
+    const IconSrc kBatIcons[BAT_ICO_COUNT] = {
+        {kFacePart_ICO_BAT_FULL, FACE_PART_ICO_BAT_FULL_W, FACE_PART_ICO_BAT_FULL_H},
+        {kFacePart_ICO_BAT_HIGH, FACE_PART_ICO_BAT_HIGH_W, FACE_PART_ICO_BAT_HIGH_H},
+        {kFacePart_ICO_BAT_MED, FACE_PART_ICO_BAT_MED_W, FACE_PART_ICO_BAT_MED_H},
+        {kFacePart_ICO_BAT_LOW, FACE_PART_ICO_BAT_LOW_W, FACE_PART_ICO_BAT_LOW_H},
+        {kFacePart_ICO_BAT_CRIT, FACE_PART_ICO_BAT_CRIT_W, FACE_PART_ICO_BAT_CRIT_H},
+        {kFacePart_ICO_BAT_CHG_1, FACE_PART_ICO_BAT_CHG_1_W, FACE_PART_ICO_BAT_CHG_1_H},
+        {kFacePart_ICO_BAT_CHG_2, FACE_PART_ICO_BAT_CHG_2_W, FACE_PART_ICO_BAT_CHG_2_H},
+        {kFacePart_ICO_BAT_CHG_3, FACE_PART_ICO_BAT_CHG_3_W, FACE_PART_ICO_BAT_CHG_3_H},
+        {kFacePart_ICO_BAT_CHG_4, FACE_PART_ICO_BAT_CHG_4_W, FACE_PART_ICO_BAT_CHG_4_H},
+        {kFacePart_ICO_USB_PLUG, FACE_PART_ICO_USB_PLUG_W, FACE_PART_ICO_USB_PLUG_H},
+    };
+    for (int i = 0; i < BAT_ICO_COUNT; i++) {
+        if (!expand_rect_bitmap(kBatIcons[i].src, kBatIcons[i].w, kBatIcons[i].h, 2, &s_bat_ico_sm_dsc[i])) return;
+        if (!expand_rect_bitmap(kBatIcons[i].src, kBatIcons[i].w, kBatIcons[i].h, 3, &s_bat_ico_lg_dsc[i])) return;
+        total += s_bat_ico_sm_dsc[i].data_size + s_bat_ico_lg_dsc[i].data_size;
+    }
+
     total += s_nose_dsc.data_size + s_blush_dsc.data_size + s_whisker_dsc.data_size +
              s_carrot_sm_dsc.data_size + s_carrot_lg_dsc.data_size + s_star_sm_dsc.data_size +
              s_brush_dsc.data_size + s_zzz_dsc.data_size + s_sparkle_lg_dsc.data_size +
@@ -415,7 +463,59 @@ void apply_screen_bg(uint32_t hex)
 void wake_brightness(void)
 {
     app_state_touch_activity();
-    apply_brightness(kBrightNormal);
+    battery_state_t bat;
+    app_state_get_battery(&bat);
+    bool crit = bat.valid && bat.present && !bat.usb_present && bat.level == BATTERY_LEVEL_CRITICAL;
+    apply_brightness(crit ? kBrightCritical : kBrightNormal);
+}
+
+BatIcon select_battery_icon(const battery_state_t &bat, int anim_tick)
+{
+    if (!bat.present || bat.level == BATTERY_LEVEL_NO_BATTERY) {
+        return BAT_ICO_USB;
+    }
+    if (bat.level == BATTERY_LEVEL_CHARGING) {
+        int phase = (anim_tick / 14) % 4;
+        return (BatIcon)(BAT_ICO_CHG_1 + phase);
+    }
+    if (bat.level == BATTERY_LEVEL_FULL || bat.charge_done) {
+        return BAT_ICO_FULL;
+    }
+    if (bat.level == BATTERY_LEVEL_CRITICAL || bat.percent < 8) {
+        return BAT_ICO_CRIT;
+    }
+    if (bat.level == BATTERY_LEVEL_LOW || bat.percent < 20) {
+        return BAT_ICO_LOW;
+    }
+    if (bat.percent >= 80) return BAT_ICO_FULL;
+    if (bat.percent >= 50) return BAT_ICO_HIGH;
+    return BAT_ICO_MED;
+}
+
+lv_color_t battery_border_color(const battery_state_t &bat)
+{
+    if (!bat.present || bat.level == BATTERY_LEVEL_NO_BATTERY) return kStyleSky.border;
+    switch (bat.level) {
+    case BATTERY_LEVEL_CHARGING:
+    case BATTERY_LEVEL_FULL:     return kStyleMint.border;
+    case BATTERY_LEVEL_LOW:      return kStyleCarrot.border;
+    case BATTERY_LEVEL_CRITICAL: return kStyleRose.border;
+    default:                     return C_CLOUD_BORDER;
+    }
+}
+
+void format_eta_vn(int mins, char *out, size_t cap)
+{
+    if (!out || cap == 0) return;
+    if (mins <= 0 || mins > 24 * 60) {
+        out[0] = '\0';
+        return;
+    }
+    int h = mins / 60;
+    int m = mins % 60;
+    if (h > 0 && m > 0) snprintf(out, cap, "~%dg%02dp", h, m);
+    else if (h > 0) snprintf(out, cap, "~%dg", h);
+    else snprintf(out, cap, "~%dp", m);
 }
 
 lv_obj_t *make_fullscreen_layer(lv_obj_t *parent)
@@ -746,6 +846,17 @@ void select_parent_tab(int tab)
         }
     }
     update_parent_header();
+    if (s_p_bat_strip && s_parent_hold_hint) {
+        if (tab == 2) {
+            lv_obj_add_flag(s_p_bat_strip, LV_OBJ_FLAG_HIDDEN);
+            lv_label_set_text(s_parent_hold_hint, "Quẹt phải để về");
+            lv_obj_set_style_text_color(s_parent_hold_hint, C_MUTED, 0);
+            lv_obj_clear_flag(s_parent_hold_hint, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_clear_flag(s_p_bat_strip, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_parent_hold_hint, LV_OBJ_FLAG_HIDDEN);
+        }
+    }
 }
 
 void open_parent_screen(app_mode_t from_mode)
@@ -1062,6 +1173,21 @@ void build_face_layer(lv_obj_t *scr)
         lv_obj_add_flag(s_prop_sparkles[i], LV_OBJ_FLAG_HIDDEN);
     }
 
+    /* Compact top battery pill inside safe radius on idle/home face */
+    s_bat_pill = create_cloud_pill(s_face_layer, 0, 26, C_CLOUD_BORDER, 13);
+    lv_obj_set_style_pad_hor(s_bat_pill, 9, 0);
+    lv_obj_set_style_pad_ver(s_bat_pill, 0, 0);
+    lv_obj_set_flex_flow(s_bat_pill, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_bat_pill, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(s_bat_pill, 5, 0);
+    lv_obj_align(s_bat_pill, LV_ALIGN_CENTER, 0, -(kSafeR - 36));
+    lv_obj_add_flag(s_bat_pill, LV_OBJ_FLAG_HIDDEN);
+
+    s_bat_pill_ico = lv_image_create(s_bat_pill);
+    if (s_assets_ready) lv_image_set_src(s_bat_pill_ico, &s_bat_ico_sm_dsc[BAT_ICO_FULL]);
+    lv_obj_clear_flag(s_bat_pill_ico, LV_OBJ_FLAG_CLICKABLE);
+    s_bat_pill_lbl = add_row_label(s_bat_pill, "--%", &f16, C_INK);
+
     /* Minimal Chin Wallet Pill (carrot + star) matching the soft cloud pill style */
     s_chin_wallet = create_cloud_pill(s_face_layer, 134, 30, C_CLOUD_BORDER, 15);
     lv_obj_align(s_chin_wallet, LV_ALIGN_CENTER, 0, 100);
@@ -1313,7 +1439,30 @@ void build_parent_view(lv_obj_t *scr)
     lv_label_set_text(s_parent_hdr, "Phụ huynh • Việc");
     lv_obj_set_style_text_font(s_parent_hdr, &f16, 0);
     lv_obj_set_style_text_color(s_parent_hdr, kStyleCarrot.fill, 0);
-    lv_obj_align(s_parent_hdr, LV_ALIGN_CENTER, 0, -(kSafeR - 42));
+    lv_obj_align(s_parent_hdr, LV_ALIGN_CENTER, 0, -(kSafeR - 36));
+
+    /* Compact battery status strip right under header (visible across Việc/Ví tabs; swaps with hold hint) */
+    s_p_bat_strip = lv_obj_create(s_view_parent);
+    lv_obj_remove_style_all(s_p_bat_strip);
+    lv_obj_set_size(s_p_bat_strip, LV_SIZE_CONTENT, 28);
+    lv_obj_set_style_max_width(s_p_bat_strip, 196, 0);
+    lv_obj_set_style_radius(s_p_bat_strip, 14, 0);
+    lv_obj_set_style_bg_color(s_p_bat_strip, C_CARD, 0);
+    lv_obj_set_style_bg_opa(s_p_bat_strip, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_p_bat_strip, 1, 0);
+    lv_obj_set_style_border_color(s_p_bat_strip, C_CARD_BORDER, 0);
+    lv_obj_set_style_pad_hor(s_p_bat_strip, 9, 0);
+    lv_obj_set_flex_flow(s_p_bat_strip, LV_FLEX_FLOW_ROW);
+    lv_obj_set_flex_align(s_p_bat_strip, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER, LV_FLEX_ALIGN_CENTER);
+    lv_obj_set_style_pad_column(s_p_bat_strip, 5, 0);
+    lv_obj_align(s_p_bat_strip, LV_ALIGN_CENTER, 0, -(kSafeR - 66));
+    lv_obj_clear_flag(s_p_bat_strip, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(s_p_bat_strip, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_p_bat_strip_ico = lv_image_create(s_p_bat_strip);
+    if (s_assets_ready) lv_image_set_src(s_p_bat_strip_ico, &s_bat_ico_sm_dsc[BAT_ICO_USB]);
+    lv_obj_clear_flag(s_p_bat_strip_ico, LV_OBJ_FLAG_CLICKABLE);
+    s_p_bat_strip_lbl = add_row_label(s_p_bat_strip, "Pin: đang đọc...", &f16, C_CREAM);
 
     s_parent_hold_hint = lv_label_create(s_view_parent);
     lv_label_set_text(s_parent_hold_hint, "Quẹt phải để về");
@@ -1323,6 +1472,7 @@ void build_parent_view(lv_obj_t *scr)
     lv_obj_set_style_text_font(s_parent_hold_hint, &f16, 0);
     lv_obj_set_style_text_color(s_parent_hold_hint, C_MUTED, 0);
     lv_obj_align(s_parent_hold_hint, LV_ALIGN_CENTER, 0, -(kSafeR - 64));
+    lv_obj_add_flag(s_parent_hold_hint, LV_OBJ_FLAG_HIDDEN);
 
     auto make_tab_body = [&](lv_obj_t *parent) { return make_passthrough_layer(parent); };
     const int bw = 114, bh = 56, bx = 62;
@@ -1443,9 +1593,43 @@ void build_parent_view(lv_obj_t *scr)
     }
     lv_obj_add_event_cb(btn_wm, on_sensitive_parent_btn, LV_EVENT_ALL, (void *)(intptr_t)HOLD_WALLET_MINUS);
 
-    /* Tab 2: System & OTA */
+    /* Tab 2: System, Big Battery Card & OTA */
     s_ptab_system = make_tab_body(s_view_parent);
     lv_obj_add_flag(s_ptab_system, LV_OBJ_FLAG_HIDDEN);
+
+    s_p_bat_card = lv_obj_create(s_ptab_system);
+    lv_obj_remove_style_all(s_p_bat_card);
+    lv_obj_set_size(s_p_bat_card, 236, 54);
+    lv_obj_align(s_p_bat_card, LV_ALIGN_CENTER, 0, -40);
+    lv_obj_set_style_radius(s_p_bat_card, 18, 0);
+    lv_obj_set_style_bg_color(s_p_bat_card, C_CARD, 0);
+    lv_obj_set_style_bg_opa(s_p_bat_card, LV_OPA_COVER, 0);
+    lv_obj_set_style_border_width(s_p_bat_card, 2, 0);
+    lv_obj_set_style_border_color(s_p_bat_card, C_CARD_BORDER, 0);
+    lv_obj_set_style_pad_hor(s_p_bat_card, 10, 0);
+    lv_obj_clear_flag(s_p_bat_card, LV_OBJ_FLAG_CLICKABLE);
+    lv_obj_clear_flag(s_p_bat_card, LV_OBJ_FLAG_SCROLLABLE);
+
+    s_p_bat_card_ico = lv_image_create(s_p_bat_card);
+    if (s_assets_ready) lv_image_set_src(s_p_bat_card_ico, &s_bat_ico_lg_dsc[BAT_ICO_USB]);
+    lv_obj_align(s_p_bat_card_ico, LV_ALIGN_LEFT_MID, 0, 0);
+    lv_obj_clear_flag(s_p_bat_card_ico, LV_OBJ_FLAG_CLICKABLE);
+
+    s_p_bat_card_main = lv_label_create(s_p_bat_card);
+    lv_label_set_text(s_p_bat_card_main, "Pin: đang đọc...");
+    lv_obj_set_width(s_p_bat_card_main, 160);
+    lv_label_set_long_mode(s_p_bat_card_main, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_style_text_font(s_p_bat_card_main, &f16, 0);
+    lv_obj_set_style_text_color(s_p_bat_card_main, C_CREAM, 0);
+    lv_obj_align(s_p_bat_card_main, LV_ALIGN_LEFT_MID, 54, -10);
+
+    s_p_bat_card_sub = lv_label_create(s_p_bat_card);
+    lv_label_set_text(s_p_bat_card_sub, "—");
+    lv_obj_set_width(s_p_bat_card_sub, 160);
+    lv_label_set_long_mode(s_p_bat_card_sub, LV_LABEL_LONG_SCROLL_CIRCULAR);
+    lv_obj_set_style_text_font(s_p_bat_card_sub, &f16, 0);
+    lv_obj_set_style_text_color(s_p_bat_card_sub, C_MUTED, 0);
+    lv_obj_align(s_p_bat_card_sub, LV_ALIGN_LEFT_MID, 54, 11);
 
     s_parent_info = lv_label_create(s_ptab_system);
     lv_label_set_text(s_parent_info, "");
@@ -1454,11 +1638,11 @@ void build_parent_view(lv_obj_t *scr)
     lv_obj_set_style_text_align(s_parent_info, LV_TEXT_ALIGN_CENTER, 0);
     lv_obj_set_style_text_font(s_parent_info, &f16, 0);
     lv_obj_set_style_text_color(s_parent_info, C_CREAM, 0);
-    lv_obj_align(s_parent_info, LV_ALIGN_CENTER, 0, -38);
+    lv_obj_align(s_parent_info, LV_ALIGN_CENTER, 0, 4);
 
-    lv_obj_t *btn_ota = create_plush_text_btn(s_ptab_system, 196, 50, kStyleCarrot, "Kiểm tra OTA",
-                                              C_INK_DARK, nullptr, &f20, 25, 4, 10);
-    lv_obj_align(btn_ota, LV_ALIGN_CENTER, 0, 24);
+    lv_obj_t *btn_ota = create_plush_text_btn(s_ptab_system, 188, 38, kStyleCarrot, "Kiểm tra OTA",
+                                              C_INK_DARK, nullptr, &f16, 19, 3, 10);
+    lv_obj_align(btn_ota, LV_ALIGN_CENTER, 0, 42);
     lv_obj_add_event_cb(btn_ota, on_parent_check_ota, LV_EVENT_CLICKED, nullptr);
 
     /* Floating segmented pill tab dock cleanly inside kSafeR (never clipped by the bezel),
@@ -1513,10 +1697,82 @@ void build_parent_view(lv_obj_t *scr)
     select_parent_tab(0);
 }
 
+void refresh_parent_battery_widgets(const battery_state_t &bat)
+{
+    if (!s_p_bat_strip || !s_p_bat_card) return;
+    BatIcon ico = select_battery_icon(bat, s_anim_tick);
+    lv_color_t border_c = battery_border_color(bat);
+
+    if (s_assets_ready) {
+        lv_image_set_src(s_p_bat_strip_ico, &s_bat_ico_sm_dsc[ico]);
+        lv_image_set_src(s_p_bat_card_ico, &s_bat_ico_lg_dsc[ico]);
+    }
+    lv_obj_set_style_border_color(s_p_bat_strip, border_c, 0);
+    lv_obj_set_style_border_color(s_p_bat_card, border_c, 0);
+
+    char strip_txt[64];
+    char main_txt[48];
+    char sub_txt[64];
+    lv_color_t val_col = C_CREAM;
+
+    if (!bat.valid) {
+        snprintf(strip_txt, sizeof(strip_txt), "Đang đọc pin...");
+        snprintf(main_txt, sizeof(main_txt), "Đang đọc pin...");
+        snprintf(sub_txt, sizeof(sub_txt), "BQ27220 I2C 0x55");
+    } else if (!bat.present || bat.level == BATTERY_LEVEL_NO_BATTERY) {
+        snprintf(strip_txt, sizeof(strip_txt), "USB • Không pin");
+        snprintf(main_txt, sizeof(main_txt), "Nguồn USB");
+        snprintf(sub_txt, sizeof(sub_txt), "Không gắn pin");
+        val_col = C_SKY;
+    } else {
+        float volts = (float)bat.voltage_mv / 1000.0f;
+        const char *st_label = "Dùng pin";
+        const char *st_short = "Pin";
+        if (bat.level == BATTERY_LEVEL_CHARGING) {
+            st_label = "Đang sạc";
+            st_short = "Sạc";
+            val_col = C_MINT;
+        } else if (bat.level == BATTERY_LEVEL_FULL || bat.charge_done) {
+            st_label = "Pin đầy";
+            st_short = "Đầy";
+            val_col = C_MINT;
+        } else if (bat.level == BATTERY_LEVEL_CRITICAL) {
+            st_label = "Rất yếu!";
+            st_short = "Yếu!";
+            val_col = C_CORAL;
+        } else if (bat.level == BATTERY_LEVEL_LOW) {
+            st_label = "Pin yếu";
+            st_short = "Yếu";
+            val_col = C_PEACH;
+        }
+        snprintf(strip_txt, sizeof(strip_txt), "%d%% • %.2fV • %s", bat.percent, volts, st_short);
+        snprintf(main_txt, sizeof(main_txt), "%d%% • %s", bat.percent, st_label);
+
+        char eta[20] = {};
+        if (bat.charging && bat.time_to_full_min > 0) {
+            format_eta_vn(bat.time_to_full_min, eta, sizeof(eta));
+        } else if (!bat.usb_present && bat.time_to_empty_min > 0) {
+            format_eta_vn(bat.time_to_empty_min, eta, sizeof(eta));
+        }
+        if (eta[0]) {
+            snprintf(sub_txt, sizeof(sub_txt), "%.2fV • %+dmA • %s", volts, bat.average_current_ma, eta);
+        } else {
+            snprintf(sub_txt, sizeof(sub_txt), "%.2fV • %+dmA", volts, bat.average_current_ma);
+        }
+    }
+
+    lv_label_set_text(s_p_bat_strip_lbl, strip_txt);
+    lv_obj_set_style_text_color(s_p_bat_strip_lbl, val_col, 0);
+    lv_label_set_text(s_p_bat_card_main, main_txt);
+    lv_obj_set_style_text_color(s_p_bat_card_main, val_col, 0);
+    lv_label_set_text(s_p_bat_card_sub, sub_txt);
+}
+
 void refresh_parent_screen_content(const app_state_snapshot_t &snap)
 {
     s_parent_pending_hdr = snap.pending_run.pending;
     update_parent_header();
+    refresh_parent_battery_widgets(snap.battery);
 
     if (snap.pending_run.pending) {
         lv_obj_clear_flag(s_p_approve_box, LV_OBJ_FLAG_HIDDEN);
@@ -1571,32 +1827,27 @@ void refresh_parent_screen_content(const app_state_snapshot_t &snap)
     char sbuf[256];
     snprintf(sbuf, sizeof(sbuf),
              "v%s (%s) • %s\n"
-             "IP: %s (%d dBm)\n"
-             "Âm lượng: %d%% • Xoay: %d° • %s",
+             "%s (%d dBm) • Loa %d%% • %d°",
              STORY_PAL_APP_VERSION,
              snap.ota_valid_marked ? "OTA OK" : "Chờ",
              tline,
              snap.wifi_connected ? snap.ip_str : "—",
              snap.rssi,
              snap.current_volume,
-             snap.cfg.screen_rotation,
-             snap.backend_ok ? "Sẵn sàng" : "Mất kết nối");
+             snap.cfg.screen_rotation);
     lv_label_set_text(s_parent_info, sbuf);
 
     if (s_hold_action == HOLD_NONE) {
-        if (s_parent_active_tab == 1 || (s_parent_active_tab == 0 && snap.pending_run.pending)) {
-            if (snap.cfg.parent_confirm_hold_ms > 0) {
-                char hbuf[48];
-                snprintf(hbuf, sizeof(hbuf), "Giữ %.1fs xác nhận",
-                         (float)snap.cfg.parent_confirm_hold_ms / 1000.0f);
-                lv_label_set_text(s_parent_hold_hint, hbuf);
-            } else {
-                lv_label_set_text(s_parent_hold_hint, "Chạm để xác nhận");
-            }
-        } else {
+        if (s_parent_active_tab == 2) {
+            /* Tab Máy already displays the big dedicated battery card -> show swipe hint on top strip */
+            lv_obj_add_flag(s_p_bat_strip, LV_OBJ_FLAG_HIDDEN);
             lv_label_set_text(s_parent_hold_hint, "Quẹt phải để về");
+            lv_obj_set_style_text_color(s_parent_hold_hint, C_MUTED, 0);
+            lv_obj_clear_flag(s_parent_hold_hint, LV_OBJ_FLAG_HIDDEN);
+        } else {
+            lv_obj_clear_flag(s_p_bat_strip, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_add_flag(s_parent_hold_hint, LV_OBJ_FLAG_HIDDEN);
         }
-        lv_obj_set_style_text_color(s_parent_hold_hint, C_MUTED, 0);
     }
 }
 
@@ -1722,6 +1973,8 @@ void gesture_hold_tick_cb(lv_timer_t *)
 
         char hbuf[40];
         snprintf(hbuf, sizeof(hbuf), "Đang giữ... %d%%", pct);
+        if (s_p_bat_strip) lv_obj_add_flag(s_p_bat_strip, LV_OBJ_FLAG_HIDDEN);
+        lv_obj_clear_flag(s_parent_hold_hint, LV_OBJ_FLAG_HIDDEN);
         lv_label_set_text(s_parent_hold_hint, hbuf);
         lv_obj_set_style_text_color(s_parent_hold_hint, ring_col, 0);
 
@@ -1873,9 +2126,14 @@ void ui_tick_cb(lv_timer_t *)
     }
 
     /* ---- Non-Face Modes: Parent Screen & OTA ---- */
+    bool bat_crit = snap.battery.valid && snap.battery.present && !snap.battery.usb_present &&
+                    snap.battery.level == BATTERY_LEVEL_CRITICAL;
+    bool bat_low = snap.battery.valid && snap.battery.present && !snap.battery.usb_present &&
+                   snap.battery.level == BATTERY_LEVEL_LOW;
+
     if (snap.mode == APP_MODE_PARENT_HOME) {
         lv_obj_clear_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
-        apply_brightness(kBrightNormal);
+        apply_brightness(bat_crit ? kBrightCritical : kBrightNormal);
         apply_screen_bg(kDarkParentHex);
         lv_obj_set_style_arc_color(s_ring_arc, C_RING_TRACK_DARK, LV_PART_MAIN);
         if (s_hold_action == HOLD_NONE) {
@@ -1888,7 +2146,7 @@ void ui_tick_cb(lv_timer_t *)
 
     if (snap.mode == APP_MODE_OTA) {
         lv_obj_clear_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
-        apply_brightness(kBrightNormal);
+        apply_brightness(bat_crit ? kBrightCritical : kBrightNormal);
         apply_screen_bg(kDarkParentHex);
         lv_obj_set_style_arc_color(s_ring_arc, C_RING_TRACK_DARK, LV_PART_MAIN);
         lv_obj_set_style_arc_color(s_ring_arc, C_SKY, LV_PART_INDICATOR);
@@ -1929,17 +2187,20 @@ void ui_tick_cb(lv_timer_t *)
     }
     apply_screen_bg(fur_hex);
 
-    /* Backlight dimming */
+    /* Backlight dimming (capped at kBrightCritical when battery <8% to prevent brownout) */
+    int target_bright = kBrightNormal;
     if (is_sleeping_face && snap.mode == APP_MODE_SLEEP) {
-        apply_brightness(sinfo->sleep_brightness);
+        target_bright = sinfo->sleep_brightness;
     } else if (is_talking_face && snap.mode == APP_MODE_PLAYING) {
         bool dim = !snap.play_paused && !switch_open &&
                    (now - snap.last_touch_us) >= kAutoDimAfterUs &&
                    (now - snap.play_started_us) >= kAutoDimAfterUs;
-        apply_brightness(dim ? kBrightDimPlay : kBrightNormal);
-    } else {
-        apply_brightness(kBrightNormal);
+        target_bright = dim ? kBrightDimPlay : kBrightNormal;
     }
+    if (bat_crit && target_bright > kBrightCritical) {
+        target_bright = kBrightCritical;
+    }
+    apply_brightness(target_bright);
 
     /* Base expression per state */
     face_eye_t eye_l = FACE_EYE_OPEN;
@@ -1955,6 +2216,7 @@ void ui_tick_cb(lv_timer_t *)
 
     hide_all_props();
     lv_obj_add_flag(s_chin_wallet, LV_OBJ_FLAG_HIDDEN);
+    lv_obj_add_flag(s_bat_pill, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_chin_timer, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_chin_done_btn, LV_OBJ_FLAG_HIDDEN);
     lv_obj_add_flag(s_chin_caption, LV_OBJ_FLAG_HIDDEN);
@@ -1987,6 +2249,48 @@ void ui_tick_cb(lv_timer_t *)
     else if (hint_visible) face_dy = kHintFaceDy;
     else if (snap.mode == APP_MODE_LISTENING) face_dy = kListenFaceDy;
 
+    /* Update compact top battery pill on idle/sleep (and only on low/critical while playing a story) */
+    bool notice_up = !lv_obj_has_flag(s_notice_pill, LV_OBJ_FLAG_HIDDEN);
+    bool show_bat_pill = false;
+    if (snap.battery.valid && !notice_up) {
+        if (is_sleeping_face || face_vis == FACE_VISUAL_IDLE_AWAKE) {
+            show_bat_pill = true;
+        } else if (snap.mode == APP_MODE_PLAYING && !paused_ui && !switch_open && (bat_low || bat_crit)) {
+            show_bat_pill = true;
+        }
+    }
+    if (show_bat_pill && s_bat_pill) {
+        BatIcon bico = select_battery_icon(snap.battery, s_anim_tick);
+        char btxt[16];
+        if (!snap.battery.present || snap.battery.level == BATTERY_LEVEL_NO_BATTERY) {
+            snprintf(btxt, sizeof(btxt), "USB");
+        } else {
+            snprintf(btxt, sizeof(btxt), "%d%%", snap.battery.percent);
+        }
+        if (s_assets_ready && bico != s_last_bat_pill_ico) {
+            s_last_bat_pill_ico = bico;
+            lv_image_set_src(s_bat_pill_ico, &s_bat_ico_sm_dsc[bico]);
+        }
+        if (strcmp(btxt, s_last_bat_pill_txt) != 0) {
+            utf8_copy(s_last_bat_pill_txt, sizeof(s_last_bat_pill_txt), btxt);
+            lv_label_set_text(s_bat_pill_lbl, btxt);
+        }
+        lv_obj_set_style_border_color(s_bat_pill, battery_border_color(snap.battery), 0);
+        lv_color_t txt_c = C_INK;
+        if (bat_crit) txt_c = C_CRIT_RED;
+        else if (bat_low) txt_c = C_ORANGE;
+        else if (!snap.battery.present) txt_c = C_INK_SOFT;
+        lv_obj_set_style_text_color(s_bat_pill_lbl, txt_c, 0);
+        lv_opa_t pill_opa = LV_OPA_90;
+        if (bat_crit) {
+            pill_opa = ((s_anim_tick / 10) % 2 == 0) ? LV_OPA_COVER : LV_OPA_60;
+        } else if (is_sleeping_face) {
+            pill_opa = LV_OPA_70;
+        }
+        lv_obj_set_style_opa(s_bat_pill, pill_opa, 0);
+        lv_obj_clear_flag(s_bat_pill, LV_OBJ_FLAG_HIDDEN);
+    }
+
     if (is_sleeping_face) {
         lv_obj_add_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(s_face_dots, LV_OBJ_FLAG_HIDDEN);
@@ -2003,7 +2307,21 @@ void ui_tick_cb(lv_timer_t *)
         lv_obj_add_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
         lv_obj_clear_flag(s_face_dots, LV_OBJ_FLAG_HIDDEN);
 
-        if (slot == DAY_SLOT_MORNING) {
+        if (bat_crit) {
+            /* Critical (<8%): sleepy/hungry bunny + subtle coral warning ring */
+            eye_l = FACE_EYE_SAD_L;
+            eye_r = FACE_EYE_SAD_R;
+            mouth = FACE_MOUTH_SOFT_SAD;
+            blush_opa = 115;
+            lv_obj_clear_flag(s_ring_arc, LV_OBJ_FLAG_HIDDEN);
+            lv_obj_set_style_arc_color(s_ring_arc, C_CORAL, LV_PART_INDICATOR);
+            lv_arc_set_angles(s_ring_arc, 0, 360);
+        } else if (bat_low && ((s_anim_tick % 1125) < 200)) {
+            /* Low (<20%): occasionally show a gentle sleepy/hungry face (8s every 45s) */
+            eye_l = eye_r = FACE_EYE_HALF;
+            mouth = FACE_MOUTH_SOFT_SAD;
+            blush_opa = 140;
+        } else if (slot == DAY_SLOT_MORNING) {
             eye_l = eye_r = FACE_EYE_WIDE;
             blush_opa = 205;
         } else if (slot == DAY_SLOT_EVENING || slot == DAY_SLOT_NIGHT) {
@@ -2018,6 +2336,14 @@ void ui_tick_cb(lv_timer_t *)
         }
         if (!snap.backend_ok) {
             lv_label_set_text(s_chin_caption, snap.wifi_connected ? "Đang nối máy chủ..." : "Đang nối Wi-Fi...");
+            lv_obj_align(s_chin_caption, LV_ALIGN_CENTER, 0, 70);
+            lv_obj_clear_flag(s_chin_caption, LV_OBJ_FLAG_HIDDEN);
+        } else if (bat_crit) {
+            lv_label_set_text(s_chin_caption, "Cắm sạc cho Thỏ nhé!");
+            lv_obj_align(s_chin_caption, LV_ALIGN_CENTER, 0, 70);
+            lv_obj_clear_flag(s_chin_caption, LV_OBJ_FLAG_HIDDEN);
+        } else if (bat_low && ((s_anim_tick % 1125) < 200)) {
+            lv_label_set_text(s_chin_caption, "Thỏ hơi đói pin...");
             lv_obj_align(s_chin_caption, LV_ALIGN_CENTER, 0, 70);
             lv_obj_clear_flag(s_chin_caption, LV_OBJ_FLAG_HIDDEN);
         }

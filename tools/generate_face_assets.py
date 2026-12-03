@@ -526,6 +526,78 @@ def make_part_grids() -> dict[str, list[list[str]]]:
         ".....oo.....",
     ]]
 
+    # ---- 16x10 Pixel-Art Battery & USB Plug Icons (scale 2 -> 32x20, scale 3 -> 48x30) ----
+    def make_battery_icon(fill_cols: int, top_ch: str, body_ch: str, bolt: bool = False) -> list[list[str]]:
+        g = new_grid(16, 10)
+        # Outer dark-plum rounded shell
+        fill_rect(g, 1, 0, 12, 1, "o")
+        fill_rect(g, 1, 9, 12, 1, "o")
+        fill_rect(g, 0, 1, 1, 8, "o")
+        fill_rect(g, 13, 1, 1, 8, "o")
+        # Cream inner rim so icon pops on both cream bunny face and dark parent screen
+        fill_rect(g, 1, 1, 12, 8, "w")
+        # Positive battery terminal nub (right side)
+        fill_rect(g, 14, 3, 2, 4, "o")
+        put(g, 14, 4, "h")
+        put(g, 14, 5, "w")
+        # Fill level inside cols 2..11 (10 px wide), rows 2..7 (6 px tall)
+        fc = max(0, min(10, fill_cols))
+        if fc > 0:
+            fill_rect(g, 2, 2, fc, 1, top_ch)
+            fill_rect(g, 2, 3, fc, 5, body_ch)
+        if bolt:
+            # Bold golden lightning bolt centered over the battery body with dark outline
+            bolt_outline = [
+                (7, 0), (8, 0), (9, 0),
+                (6, 1), (9, 1),
+                (5, 2), (9, 2),
+                (4, 3), (9, 3), (10, 3),
+                (4, 4), (10, 4),
+                (4, 5), (5, 5), (9, 5),
+                (5, 6), (8, 6),
+                (5, 7), (7, 7),
+                (5, 8), (6, 8), (7, 8),
+                (5, 9), (6, 9),
+            ]
+            for bx, by in bolt_outline:
+                put(g, bx, by, "o")
+            bolt_fill = [
+                (7, 1, "y"), (8, 1, "g"),
+                (6, 2, "y"), (7, 2, "g"), (8, 2, "g"),
+                (5, 3, "y"), (6, 3, "g"), (7, 3, "g"), (8, 3, "g"),
+                (5, 4, "g"), (6, 4, "y"), (7, 4, "g"), (8, 4, "g"), (9, 4, "g"),
+                (6, 5, "g"), (7, 5, "g"), (8, 5, "g"),
+                (6, 6, "g"), (7, 6, "g"),
+                (6, 7, "g"),
+            ]
+            for bx, by, ch in bolt_fill:
+                put(g, bx, by, ch)
+        return g
+
+    parts["ICO_BAT_FULL"] = make_battery_icon(10, "m", "n", bolt=False)
+    parts["ICO_BAT_HIGH"] = make_battery_icon(8, "m", "n", bolt=False)
+    parts["ICO_BAT_MED"] = make_battery_icon(5, "y", "g", bolt=False)
+    parts["ICO_BAT_LOW"] = make_battery_icon(3, "g", "a", bolt=False)
+    parts["ICO_BAT_CRIT"] = make_battery_icon(2, "p", "k", bolt=False)
+    parts["ICO_BAT_CHG_1"] = make_battery_icon(3, "m", "n", bolt=True)
+    parts["ICO_BAT_CHG_2"] = make_battery_icon(5, "m", "n", bolt=True)
+    parts["ICO_BAT_CHG_3"] = make_battery_icon(8, "m", "n", bolt=True)
+    parts["ICO_BAT_CHG_4"] = make_battery_icon(10, "m", "n", bolt=True)
+
+    # Cute 16x10 two-prong USB power plug (sky blue + cream shine)
+    parts["ICO_USB_PLUG"] = [list(r) for r in [
+        "................",
+        ".....oooooo.....",
+        ".oooohbbbbbo....",
+        ".ohhhobbbbbbo...",
+        ".ooo.obbbbbbooo.",
+        ".ooo.obbbbbbooo.",
+        ".ohhhobbbbbbo...",
+        ".oooohbbbbbo....",
+        ".....oooooo.....",
+        "................",
+    ]]
+
     return parts
 
 
