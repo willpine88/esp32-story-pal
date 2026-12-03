@@ -3,6 +3,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 #include <stdint.h>
 
 #ifdef __cplusplus
@@ -32,6 +33,9 @@ bool audio_player_is_active(void);
 
 /* esp_timer timestamp (us) of the first PCM sample written since the last play_sequence, 0 if none. */
 int64_t audio_player_first_audio_us(void);
+
+/* Last playback error code ("" if none) for /debug/display diagnostics. */
+void audio_player_get_last_error(char *buf, size_t cap);
 
 #ifdef __cplusplus
 }

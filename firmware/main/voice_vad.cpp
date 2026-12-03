@@ -16,6 +16,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/task.h"
 #include "mission_mgr.h"
 #include "net_client.h"
@@ -57,6 +58,13 @@ std::atomic<bool> s_next_free_preview{false};
 std::atomic<bool> s_prev_story_req{false}; /* swipe-right: replay the story heard before this one */
 std::atomic<bool> s_was_playing_before_vad{false};
 std::atomic<bool> s_auto_retry_pending{false};
+std::atomic<bool> s_debug_voice_test_req{false};
+voice_debug_test_result_t s_debug_test_res = {};
+
+struct ActivePowerGuard {
+    ActivePowerGuard() { power_mgr_acquire_active(); }
+    ~ActivePowerGuard() { power_mgr_release_active(); }
+};
 
 char s_last_story_id[48] = {};
 char s_last_story_title[160] = {};
@@ -371,13 +379,13 @@ void turn_metrics_task(void *arg)
     int status = 0;
     net_client_post_json("/api/device/turn_metrics", body, 3000, resp, sizeof(resp), &status);
     heap_caps_free(m);
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 void ack_chime_task(void *)
 {
     audio_hw_play_ack(app_state_get_volume());
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 void vad_task(void *)
@@ -388,7 +396,93 @@ void vad_task(void *)
         ulTaskNotifyTake(pdTRUE, portMAX_DELAY);
         s_busy.store(true);
         s_manual_stop.store(false);
+        ActivePowerGuard pwr_guard;
         bool auto_retry = s_auto_retry_pending.exchange(false);
+
+        if (s_debug_voice_test_req.exchange(false)) {
+            voice_debug_test_result_t tr = {};
+            tr.ran = true;
+            if (!net_client_is_wifi_ready() || !s_wav_buf) {
+                utf8_copy(tr.err, sizeof(tr.err), !s_wav_buf ? "no_psram" : "wifi_down");
+            } else {
+                audio_player_stop_sync();
+                app_state_set_mode(APP_MODE_LISTENING);
+                if (!audio_hw_acquire_mic(kSampleRate, 1500)) {
+                    utf8_copy(tr.err, sizeof(tr.err), "mic_acquire_fail");
+                } else {
+                    auto *pcm_t = (int16_t *)(s_wav_buf + kWavHdrBytes);
+                    size_t got_total = 0;
+                    /* Capture 2.0 s (100 x 20ms frames = 64 KB WAV, realistic voice turn size) from ES7210 mic. */
+                    for (int i = 0; i < 100; i++) {
+                        size_t g = 0;
+                        esp_err_t rr = audio_hw_read_pcm(pcm_t + got_total, kChunkSamples, &g, 250);
+                        if (rr != ESP_OK || g == 0) break;
+                        got_total += g;
+                    }
+                    audio_hw_release_mic();
+                    tr.mic_samples = (int)got_total;
+                    if (got_total < kChunkSamples) {
+                        utf8_copy(tr.err, sizeof(tr.err), "mic_read_fail");
+                    } else {
+                        /* Overlay a gentle 440 Hz tone on the captured buffer so WAV is non-silent
+                         * for backend silence gate while validating real 64 KB ES7210 capture + upload. */
+                        for (size_t i = 0; i < got_total; i++) {
+                            float s = 2200.0f * sinf(6.2831853f * 440.0f * (float)i / (float)kSampleRate);
+                            int32_t v = (int32_t)pcm_t[i] + (int32_t)s;
+                            if (v > 32767) v = 32767;
+                            if (v < -32768) v = -32768;
+                            pcm_t[i] = (int16_t)v;
+                        }
+                        uint32_t dbytes = (uint32_t)(got_total * sizeof(int16_t));
+                        write_wav_header(s_wav_buf, dbytes);
+                        size_t wlen = kWavHdrBytes + dbytes;
+                        app_state_set_mode(APP_MODE_THINKING);
+                        voice_capture_meta_t meta = {};
+                        meta.capture_ms = 2000;
+                        meta.speech_ms = 2000;
+                        meta.stop_reason = "debug_test";
+                        meta.raw_bytes = (uint32_t)wlen;
+                        voice_turn_result_t r = {};
+                        int64_t t0 = esp_timer_get_time();
+                        bool ok = net_client_post_voice_turn_ex(s_wav_buf, wlen, false, &meta, &r);
+                        int64_t t_resp = esp_timer_get_time();
+                        tr.post_ms = (int)((t_resp - t0) / 1000LL);
+                        tr.ok = ok;
+                        utf8_copy(tr.action, sizeof(tr.action), r.action);
+                        utf8_copy(tr.turn_id, sizeof(tr.turn_id), r.turn_id);
+                        if (!ok) {
+                            utf8_copy(tr.err, sizeof(tr.err), "post_failed");
+                        } else if (r.tts_url[0]) {
+                            /* Exercise real TTS playback + turn_metrics so resp_to_audio > 0 is verified! */
+                            audio_player_play_sequence(r.tts_url, "", "", "", false);
+                            auto *mt = (TurnMetrics *)heap_caps_calloc(1, sizeof(TurnMetrics), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+                            if (mt) {
+                                utf8_copy(mt->turn_id, sizeof(mt->turn_id), r.turn_id);
+                                utf8_copy(mt->stop_reason, sizeof(mt->stop_reason), "debug_test");
+                                mt->capture_ms = 2000;
+                                mt->speech_ms = 2000;
+                                mt->wav_bytes = (uint32_t)wlen;
+                                mt->post_ms = (uint32_t)tr.post_ms;
+                                mt->stop_us = t0;
+                                mt->resp_us = t_resp;
+                                if (xTaskCreatePinnedToCoreWithCaps(turn_metrics_task, "turn_metrics", 4096, mt, 2,
+                                                                    nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+                                    heap_caps_free(mt);
+                                }
+                            }
+                        }
+                    }
+                }
+                if (!tr.ok || !audio_player_is_active()) {
+                    app_state_set_mode(APP_MODE_IDLE);
+                }
+            }
+            s_debug_test_res = tr;
+            ESP_LOGI(TAG, "Debug voice test complete: ok=%d mic=%d post=%dms act=%s turn=%s err=%s",
+                     tr.ok ? 1 : 0, tr.mic_samples, tr.post_ms, tr.action, tr.turn_id, tr.err);
+            s_busy.store(false);
+            continue;
+        }
 
         if (s_next_story_req.exchange(false)) {
             bool free_prev = s_next_free_preview.exchange(false);
@@ -642,7 +736,8 @@ void vad_task(void *)
 
         /* Instant "heard you" feedback while the backend works (runs concurrently with upload). */
         app_state_set_mode(APP_MODE_THINKING);
-        xTaskCreatePinnedToCore(ack_chime_task, "ack_chime", 3072, nullptr, 4, nullptr, 0);
+        xTaskCreatePinnedToCoreWithCaps(ack_chime_task, "ack_chime", 3072, nullptr, 4,
+                                        nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
 
         /* 5. Trim leading/trailing non-speech on device (smaller upload + less LLM audio). */
         size_t raw_samples = samples;
@@ -701,7 +796,7 @@ void vad_task(void *)
                  (long)((post_start_us - stop_us) / 1000), (long)((resp_us - post_start_us) / 1000),
                  (unsigned)wav_len, (unsigned long)meta.raw_bytes, res.turn_id);
         if (!posted) {
-            app_state_set_notice("Chưa kết nối được máy chủ truyện!", 3000);
+            app_state_set_notice("Thỏ chưa nghe rõ, bé thử lại nhé!", 3200);
             app_state_set_mode(APP_MODE_IDLE);
         } else {
             dispatch_voice_result(res, was_playing);
@@ -716,7 +811,8 @@ void vad_task(void *)
                 m->post_ms = (uint32_t)((resp_us - post_start_us) / 1000);
                 m->stop_us = stop_us;
                 m->resp_us = resp_us;
-                if (xTaskCreatePinnedToCore(turn_metrics_task, "turn_metrics", 4096, m, 2, nullptr, 0) != pdPASS) {
+                if (xTaskCreatePinnedToCoreWithCaps(turn_metrics_task, "turn_metrics", 4096, m, 2,
+                                                    nullptr, 0, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
                     heap_caps_free(m);
                 }
             }
@@ -751,7 +847,8 @@ bool voice_vad_init(void)
     }
     ESP_LOGI(TAG, "Auto-VAD ready (%u KB PSRAM WAV buffer, max %lus @ 16kHz)",
              (unsigned)(kWavBufCap / 1024), (unsigned long)kMaxSec);
-    xTaskCreatePinnedToCore(vad_task, "voice_vad", 8192, nullptr, 5, &s_vad_task, 1);
+    xTaskCreatePinnedToCoreWithCaps(vad_task, "voice_vad", 8192, nullptr, 5,
+                                    &s_vad_task, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     return true;
 }
 
@@ -789,6 +886,7 @@ void voice_vad_trigger_next_story(void)
 void voice_vad_trigger_next_story_ex(bool free_preview)
 {
     app_state_touch_activity();
+    power_mgr_boost_now();
     app_mode_t mode = app_state_get_mode();
     if (mode == APP_MODE_THINKING || mode == APP_MODE_OTA || mode == APP_MODE_LISTENING ||
         mode == APP_MODE_TASK_ACTIVE || s_busy.load()) {
@@ -808,6 +906,7 @@ bool voice_vad_has_prev_story(void)
 void voice_vad_trigger_prev_story_ex(bool free_preview)
 {
     app_state_touch_activity();
+    power_mgr_boost_now();
     app_mode_t mode = app_state_get_mode();
     if (mode == APP_MODE_THINKING || mode == APP_MODE_OTA || mode == APP_MODE_LISTENING ||
         mode == APP_MODE_TASK_ACTIVE || s_busy.load()) {
@@ -817,4 +916,23 @@ void voice_vad_trigger_prev_story_ex(bool free_preview)
     s_prev_story_req.store(s_prev_story_url[0] != '\0');
     s_next_story_req.store(true);
     if (s_vad_task) xTaskNotifyGive(s_vad_task);
+}
+
+bool voice_vad_trigger_debug_test(void)
+{
+    app_mode_t mode = app_state_get_mode();
+    if (mode != APP_MODE_IDLE && mode != APP_MODE_SLEEP) return false;
+    if (s_busy.load() || !s_vad_task) return false;
+    app_state_touch_activity();
+    power_mgr_boost_now();
+    s_debug_test_res = {};
+    s_debug_voice_test_req.store(true);
+    xTaskNotifyGive(s_vad_task);
+    return true;
+}
+
+void voice_vad_get_debug_test_result(voice_debug_test_result_t *out)
+{
+    if (!out) return;
+    *out = s_debug_test_res;
 }

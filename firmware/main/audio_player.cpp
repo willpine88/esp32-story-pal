@@ -14,6 +14,7 @@
 #include "esp_log.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/idf_additions.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "mission_mgr.h"
@@ -116,6 +117,19 @@ std::atomic<bool> s_fetch_running{false};
 std::atomic<bool> s_track_is_story{false};
 /* esp_timer us of the first PCM written for the current play_sequence (0 = none yet). */
 std::atomic<int64_t> s_first_audio_us{0};
+char s_last_play_err[32] = {};
+
+void record_play_error(const char *reason)
+{
+    if (!reason || !reason[0]) return;
+    utf8_copy(s_last_play_err, sizeof(s_last_play_err), reason);
+    ESP_LOGE(TAG, "play_error: %s (url=%s, free_int=%uKB)",
+             reason, s_fetch_url,
+             (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024));
+    if (net_client_is_wifi_ready()) {
+        net_client_post_power_event("play_error", "awake", reason, 0, 0);
+    }
+}
 
 /* Parse total size from Content-Range: bytes start-end/total */
 size_t parse_content_range_total(const char *hdr)
@@ -152,12 +166,13 @@ void fetch_worker_task(void *)
 {
     auto *net_buf = (uint8_t *)heap_caps_malloc(4096, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     if (!net_buf) {
+        record_play_error("fetch_buf_oom");
         xSemaphoreTake(s_ring.lock, portMAX_DELAY);
         s_ring.error = true;
         s_ring.eof = true;
         xSemaphoreGive(s_ring.lock);
         s_fetch_running.store(false);
-        vTaskDelete(nullptr);
+        vTaskDeleteWithCaps(nullptr);
         return;
     }
 
@@ -199,8 +214,11 @@ void fetch_worker_task(void *)
         if (err != ESP_OK) {
             esp_http_client_cleanup(client);
             retries++;
-            ESP_LOGW(TAG, "Range open err=%s retry=%d", esp_err_to_name(err), retries);
+            ESP_LOGW(TAG, "Range open err=%s retry=%d url=%s", esp_err_to_name(err), retries, s_fetch_url);
             if (retries > 4) {
+                char rbuf[32];
+                snprintf(rbuf, sizeof(rbuf), "http_open_%s", esp_err_to_name(err));
+                record_play_error(rbuf);
                 xSemaphoreTake(s_ring.lock, portMAX_DELAY);
                 s_ring.error = true;
                 xSemaphoreGive(s_ring.lock);
@@ -225,6 +243,9 @@ void fetch_worker_task(void *)
             esp_http_client_cleanup(client);
             retries++;
             if (retries > 3) {
+                char rbuf[32];
+                snprintf(rbuf, sizeof(rbuf), "http_status_%d", status);
+                record_play_error(rbuf);
                 xSemaphoreTake(s_ring.lock, portMAX_DELAY);
                 s_ring.error = true;
                 xSemaphoreGive(s_ring.lock);
@@ -281,7 +302,7 @@ void fetch_worker_task(void *)
     heap_caps_free(net_buf);
     s_fetch_running.store(false);
     s_fetch_task = nullptr;
-    vTaskDelete(nullptr);
+    vTaskDeleteWithCaps(nullptr);
 }
 
 size_t drmp3_on_read(void *, void *pBufferOut, size_t bytesToRead)
@@ -335,8 +356,12 @@ bool stream_one_mp3(const char *path_or_url, bool update_progress,
 
     s_ring.reset();
     s_fetch_running.store(true);
-    if (xTaskCreatePinnedToCore(fetch_worker_task, "mp3_fetch", 6144, nullptr, 4, &s_fetch_task, 1) != pdPASS) {
+    /* Allocate mp3_fetch stack in PSRAM (HTTP-only task, zero NVS/Flash writes) so internal
+     * SRAM pressure can never prevent story streaming from starting! */
+    if (xTaskCreatePinnedToCoreWithCaps(fetch_worker_task, "mp3_fetch", 6144, nullptr, 4,
+                                        &s_fetch_task, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
         s_fetch_running.store(false);
+        record_play_error("fetch_task_oom");
         return false;
     }
 
@@ -447,10 +472,13 @@ bool stream_one_mp3(const char *path_or_url, bool update_progress,
             }
             app_state_set_speak_level(0);
             audio_hw_release_speaker(!s_stop_req.load());
+        } else {
+            record_play_error("spk_acquire_fail");
         }
         drmp3_uninit(mp3);
     } else {
         ESP_LOGW(TAG, "drmp3_init failed for %s", s_fetch_url);
+        if (!s_last_play_err[0]) record_play_error("drmp3_init_fail");
     }
 
     if (mp3) heap_caps_free(mp3);
@@ -490,6 +518,9 @@ void player_task(void *)
 
         s_stop_req.store(false);
         s_paused.store(false);
+        s_last_play_err[0] = '\0';
+        /* Hold 240 MHz + NO_LIGHT_SLEEP + WIFI_PS_NONE for the entire playback sequence. */
+        power_mgr_acquire_active();
         /* Set s_active BEFORE clearing s_job_pending so audio_player_is_active()
          * never dips false between queuing and starting playback. */
         s_active.store(true);
@@ -564,6 +595,7 @@ void player_task(void *)
         s_track_is_story.store(false);
         s_paused.store(false);
         s_active.store(false);
+        power_mgr_release_active();
     }
 }
 
@@ -579,7 +611,8 @@ bool audio_player_init(void)
         return false;
     }
     ESP_LOGI(TAG, "512 KB PSRAM MP3 ring buffer allocated cleanly (Core 1 player)");
-    xTaskCreatePinnedToCore(player_task, "mp3_player", 8192, nullptr, 5, &s_player_task, 1);
+    xTaskCreatePinnedToCoreWithCaps(player_task, "mp3_player", 8192, nullptr, 5,
+                                    &s_player_task, 1, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
     return true;
 }
 
@@ -676,6 +709,12 @@ void audio_player_adjust_volume(int delta)
 int64_t audio_player_first_audio_us(void)
 {
     return s_first_audio_us.load();
+}
+
+void audio_player_get_last_error(char *buf, size_t cap)
+{
+    if (!buf || cap == 0) return;
+    utf8_copy(buf, cap, s_last_play_err);
 }
 
 bool audio_player_is_active(void)

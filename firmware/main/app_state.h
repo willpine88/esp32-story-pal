@@ -10,7 +10,7 @@
 extern "C" {
 #endif
 
-#define STORY_PAL_APP_VERSION "0.8.2"
+#define STORY_PAL_APP_VERSION "0.8.7"
 #define MAX_MISSION_TASKS 4
 
 typedef enum {
@@ -78,6 +78,7 @@ typedef struct {
     bool on_battery;
     bool low_fps_idle;
     bool wifi_modem_sleep;
+    int wifi_ps_level;          /* 0=NONE, 1=MIN_MODEM, 2=MAX_MODEM */
     int last_sleep_avg_ma;
 } power_state_t;
 

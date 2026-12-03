@@ -9,11 +9,15 @@
 #include <stdlib.h>
 #include <string.h>
 #include "app_state.h"
+#include "audio_player.h"
 #include "bsp/esp-bsp.h"
+#include "esp_heap_caps.h"
 #include "esp_http_server.h"
 #include "esp_log.h"
+#include "ota_updater.h"
 #include "power_mgr.h"
 #include "sdkconfig.h"
+#include "voice_vad.h"
 
 static const char *TAG = "debug_http";
 
@@ -70,8 +74,14 @@ esp_err_t handle_debug_display(httpd_req_t *req)
     power_state_t pwr = {};
     app_state_get_power(&pwr);
     app_mode_t mode = app_state_get_mode();
+    voice_debug_test_result_t vt = {};
+    voice_vad_get_debug_test_result(&vt);
+    char play_err[32] = {};
+    audio_player_get_last_error(play_err, sizeof(play_err));
+    unsigned free_int_kb = (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
+    unsigned largest_int_kb = (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024);
 
-    char buf[768];
+    char buf[1152];
     snprintf(
         buf, sizeof(buf),
         "{\"ok\":true,\"fw\":\"%s\",\"wake_count\":%lu,\"last_wake_ok\":%s,"
@@ -82,7 +92,10 @@ esp_err_t handle_debug_display(httpd_req_t *req)
         "\"mode\":\"%s\",\"bat_pct\":%d,\"bat_mv\":%d,\"bat_ma\":%d,"
         "\"bat_rem_mah\":%d,\"bat_fcc_mah\":%d,\"bat_design_mah\":%d,"
         "\"bat_cfg_mah\":%d,\"bat_tte_min\":%d,\"bat_ttf_min\":%d,"
-        "\"last_sleep_avg_ma\":%d}",
+        "\"wifi_ps\":%d,\"low_fps\":%s,\"last_sleep_avg_ma\":%d,"
+        "\"free_int_kb\":%u,\"largest_int_kb\":%u,"
+        "\"play_active\":%s,\"first_audio\":%s,\"play_err\":\"%s\","
+        "\"voice_test\":{\"ran\":%s,\"ok\":%s,\"mic\":%d,\"post_ms\":%d,\"action\":\"%s\",\"turn\":\"%s\",\"err\":\"%s\"}}",
         STORY_PAL_APP_VERSION,
         (unsigned long)diag.wake_count,
         diag.last_wake_ok ? "true" : "false",
@@ -107,7 +120,21 @@ esp_err_t handle_debug_display(httpd_req_t *req)
         cfg.battery_capacity_mah,
         bat.time_to_empty_min,
         bat.time_to_full_min,
-        pwr.last_sleep_avg_ma);
+        pwr.wifi_ps_level,
+        pwr.low_fps_idle ? "true" : "false",
+        pwr.last_sleep_avg_ma,
+        free_int_kb,
+        largest_int_kb,
+        audio_player_is_active() ? "true" : "false",
+        audio_player_first_audio_us() > 0 ? "true" : "false",
+        play_err,
+        vt.ran ? "true" : "false",
+        vt.ok ? "true" : "false",
+        vt.mic_samples,
+        vt.post_ms,
+        vt.action,
+        vt.turn_id,
+        vt.err);
 
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, buf);
@@ -144,6 +171,87 @@ esp_err_t handle_debug_sleep_test(httpd_req_t *req)
     return ESP_OK;
 }
 
+esp_err_t handle_debug_pm(httpd_req_t *req)
+{
+    if (!check_device_token(req)) return ESP_OK;
+    power_mgr_acquire_active();
+    constexpr size_t kCap = 2048;
+    char *buf = (char *)heap_caps_malloc(kCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!buf) {
+        power_mgr_release_active();
+        httpd_resp_set_status(req, "500 Internal Server Error");
+        httpd_resp_sendstr(req, "oom\n");
+        return ESP_OK;
+    }
+    power_mgr_format_pm_report(buf, kCap);
+    httpd_resp_set_type(req, "text/plain");
+    httpd_resp_sendstr(req, buf);
+    heap_caps_free(buf);
+    power_mgr_release_active();
+    return ESP_OK;
+}
+
+esp_err_t handle_debug_ota_check(httpd_req_t *req)
+{
+    if (!check_device_token(req)) return ESP_OK;
+    ota_updater_check_now();
+    httpd_resp_set_status(req, "202 Accepted");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"ok\":true,\"ota_check\":\"triggered\"}");
+    return ESP_OK;
+}
+
+esp_err_t handle_debug_voice_test(httpd_req_t *req)
+{
+    if (!check_device_token(req)) return ESP_OK;
+    if (!voice_vad_trigger_debug_test()) {
+        httpd_resp_set_status(req, "409 Conflict");
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"device_busy\"}");
+        return ESP_OK;
+    }
+    httpd_resp_set_status(req, "202 Accepted");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, "{\"ok\":true,\"voice_test\":\"started\"}");
+    return ESP_OK;
+}
+
+esp_err_t handle_debug_play_test(httpd_req_t *req)
+{
+    if (!check_device_token(req)) return ESP_OK;
+    char query[256] = {};
+    char id_val[64] = {};
+    char tts_val[128] = {};
+    char stop_val[8] = {};
+    if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
+        httpd_query_key_value(query, "id", id_val, sizeof(id_val));
+        httpd_query_key_value(query, "tts", tts_val, sizeof(tts_val));
+        httpd_query_key_value(query, "stop", stop_val, sizeof(stop_val));
+    }
+    if (stop_val[0] == '1') {
+        audio_player_stop_async();
+        app_state_set_mode(APP_MODE_IDLE);
+        httpd_resp_set_type(req, "application/json");
+        httpd_resp_sendstr(req, "{\"ok\":true,\"action\":\"stopped\"}");
+        return ESP_OK;
+    }
+    if (!id_val[0] && !tts_val[0]) {
+        utf8_copy(id_val, sizeof(id_val), "yt_YFa5q-AeHm8");
+    }
+    char story_url[128] = {};
+    if (id_val[0]) {
+        snprintf(story_url, sizeof(story_url), "/api/audio/%s.mp3", id_val);
+    }
+    audio_player_play_sequence(tts_val, id_val, story_url, id_val[0] ? id_val : "TTS Test", false);
+    char resp[320];
+    snprintf(resp, sizeof(resp), "{\"ok\":true,\"story_url\":\"%s\",\"tts_url\":\"%s\"}", story_url, tts_val);
+    httpd_resp_set_status(req, "202 Accepted");
+    httpd_resp_set_type(req, "application/json");
+    httpd_resp_sendstr(req, resp);
+    ESP_LOGI(TAG, "Triggered /debug/play-test story=%s tts=%s", story_url, tts_val);
+    return ESP_OK;
+}
+
 } // namespace
 
 void debug_http_start(void)
@@ -151,7 +259,7 @@ void debug_http_start(void)
     if (s_server) return;
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
-    cfg.max_uri_handlers = 4;
+    cfg.max_uri_handlers = 8;
     cfg.stack_size = 4096;
     cfg.lru_purge_enable = true;
 
@@ -173,7 +281,31 @@ void debug_http_start(void)
     u_sleep.handler = handle_debug_sleep_test;
     httpd_register_uri_handler(s_server, &u_sleep);
 
-    ESP_LOGI(TAG, "Debug HTTP server listening on :80 (/debug/display, /debug/sleep-test)");
+    httpd_uri_t u_pm = {};
+    u_pm.uri = "/debug/pm";
+    u_pm.method = HTTP_GET;
+    u_pm.handler = handle_debug_pm;
+    httpd_register_uri_handler(s_server, &u_pm);
+
+    httpd_uri_t u_ota = {};
+    u_ota.uri = "/debug/ota-check";
+    u_ota.method = HTTP_POST;
+    u_ota.handler = handle_debug_ota_check;
+    httpd_register_uri_handler(s_server, &u_ota);
+
+    httpd_uri_t u_voice = {};
+    u_voice.uri = "/debug/voice-test";
+    u_voice.method = HTTP_POST;
+    u_voice.handler = handle_debug_voice_test;
+    httpd_register_uri_handler(s_server, &u_voice);
+
+    httpd_uri_t u_play = {};
+    u_play.uri = "/debug/play-test";
+    u_play.method = HTTP_POST;
+    u_play.handler = handle_debug_play_test;
+    httpd_register_uri_handler(s_server, &u_play);
+
+    ESP_LOGI(TAG, "Debug HTTP server listening on :80 (/debug/display, /debug/pm, /debug/sleep-test, /debug/ota-check, /debug/voice-test, /debug/play-test)");
 }
 
 void debug_http_stop(void)

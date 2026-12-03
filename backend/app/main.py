@@ -18,6 +18,7 @@ from typing import Any, Optional
 from fastapi import Depends, FastAPI, File, Form, Header, HTTPException, Query, Request, Response, UploadFile
 from fastapi.responses import FileResponse, JSONResponse
 from pydantic import ValidationError
+from starlette.requests import ClientDisconnect
 
 from .ai_client import AIClient, AIClientError
 from .config import AppConfig
@@ -537,20 +538,31 @@ def create_app(
         content_type = (request.headers.get("content-type") or "").lower()
 
         wav_bytes = b""
-        if "multipart/form-data" in content_type:
-            form = await request.form()
-            upload = form.get("audio") or form.get("file")
-            if upload is None:
-                for value in form.values():
-                    if hasattr(value, "read"):
-                        upload = value
-                        break
-            if upload is None or not hasattr(upload, "read"):
-                raise HTTPException(status_code=400, detail="Missing audio file in multipart form")
-            wav_bytes = await upload.read(cfg.max_voice_bytes + 1)
-        else:
-            body = await request.body()
-            wav_bytes = body
+        try:
+            if "multipart/form-data" in content_type:
+                form = await request.form()
+                upload = form.get("audio") or form.get("file")
+                if upload is None:
+                    for value in form.values():
+                        if hasattr(value, "read"):
+                            upload = value
+                            break
+                if upload is None or not hasattr(upload, "read"):
+                    raise HTTPException(status_code=400, detail="Missing audio file in multipart form")
+                wav_bytes = await upload.read(cfg.max_voice_bytes + 1)
+            else:
+                body = await request.body()
+                wav_bytes = body
+        except ClientDisconnect:
+            elapsed_ms = int((time.perf_counter() - started) * 1000)
+            logger.warning(
+                "Voice turn client disconnected mid-upload: turn=%s fw=%s content_length=%s elapsed=%dms",
+                turn_id,
+                request.headers.get("x-sp-fw", ""),
+                request.headers.get("content-length", ""),
+                elapsed_ms,
+            )
+            return JSONResponse(status_code=499, content={"ok": False, "error": "client_disconnected"})
         t = _mark("upload", started)
 
         if not wav_bytes:

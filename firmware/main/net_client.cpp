@@ -2,6 +2,7 @@
  * Wi-Fi STA + mDNS (story-pal.local) + Backend HTTP Client with dev.local -> fallback IP. */
 #include "net_client.h"
 
+#include <errno.h>
 #include <stdio.h>
 #include <string.h>
 #include <strings.h>
@@ -14,12 +15,14 @@
 #include "esp_log.h"
 #include "esp_netif.h"
 #include "esp_ota_ops.h"
+#include "esp_timer.h"
 #include "esp_wifi.h"
 #include "freertos/FreeRTOS.h"
 #include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lwip/inet.h"
 #include "mdns.h"
+#include "power_mgr.h"
 #include "sdkconfig.h"
 #include "time_of_day.h"
 
@@ -186,10 +189,12 @@ void net_bootstrap_task(void *)
                     continue;
                 }
             }
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(s_ota_marked_valid ? 60000 : 4000));
+            /* Once OTA is validated and config/time synced, mission_mgr already carries
+             * config/rules + battery telemetry, so slow full /api/device/config refresh to 5 min. */
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS((s_ota_marked_valid && cfg_ok) ? 300000 : 4000));
         } else {
             resolved_once = false;
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));
         }
     }
 }
@@ -256,6 +261,8 @@ void net_client_start(void)
     strlcpy((char *)sta.sta.password, CONFIG_STORY_PAL_WIFI_PASSWORD, sizeof(sta.sta.password));
     sta.sta.threshold.authmode = CONFIG_STORY_PAL_WIFI_PASSWORD[0] ? WIFI_AUTH_WPA_PSK : WIFI_AUTH_OPEN;
     sta.sta.pmf_cfg.capable = true;
+    /* Keep default AP DTIM (listen_interval=0) with WIFI_PS_MIN_MODEM + auto light sleep so
+     * multi-segment TCP TX (voice WAV uploads) never drops ACKs on strict APs. */
 
     ESP_ERROR_CHECK(esp_wifi_set_mode(WIFI_MODE_STA));
     ESP_ERROR_CHECK(esp_wifi_set_config(WIFI_IF_STA, &sta));
@@ -289,10 +296,18 @@ void net_client_resume_from_sleep(void)
     }
 }
 
-bool net_client_set_modem_sleep(bool enable)
+bool net_client_set_wifi_ps(net_wifi_ps_mode_t mode)
 {
     if (s_suspended_for_sleep) return false;
-    return esp_wifi_set_ps(enable ? WIFI_PS_MIN_MODEM : WIFI_PS_NONE) == ESP_OK;
+    /* Use WIFI_PS_MIN_MODEM (DTIM 1) for both MIN and MAX sleep levels: with esp_pm auto light
+     * sleep enabled it achieves ~60 mA awake idle while keeping TCP uploads 100% reliable. */
+    wifi_ps_type_t ps = (mode == NET_WIFI_PS_NONE) ? WIFI_PS_NONE : WIFI_PS_MIN_MODEM;
+    return esp_wifi_set_ps(ps) == ESP_OK;
+}
+
+bool net_client_set_modem_sleep(bool enable)
+{
+    return net_client_set_wifi_ps(enable ? NET_WIFI_PS_MIN : NET_WIFI_PS_NONE);
 }
 
 bool net_client_post_power_event(const char *event, const char *power_mode,
@@ -574,32 +589,43 @@ bool net_client_post_voice_turn_ex(const uint8_t *wav_buf, size_t wav_len, bool 
     if (!wav_buf || wav_len < 44 || !out || !s_wifi_up) return false;
     memset(out, 0, sizeof(*out));
 
+    /* Hold HIGH_PERF (240 MHz + no auto light sleep) + WIFI_PS_NONE for the whole upload + response. */
+    power_mgr_acquire_active();
+    esp_wifi_set_ps(WIFI_PS_NONE);
+    vTaskDelay(pdMS_TO_TICKS(30)); /* Let AP register PS-OFF cleanly before bulk TCP TX */
+
     char url[256];
     net_client_build_url(free_preview ? "/api/voice/turn?free_preview=true" : "/api/voice/turn",
                          url, sizeof(url));
 
     constexpr size_t kRespCap = 4096;
     auto *resp_buf = (char *)heap_caps_malloc(kRespCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!resp_buf) return false;
+    if (!resp_buf) {
+        power_mgr_release_active();
+        return false;
+    }
     resp_buf[0] = '\0';
 
     HttpBuf hb = {resp_buf, 0, kRespCap};
     esp_http_client_config_t cfg = {};
     cfg.url = url;
     cfg.method = HTTP_METHOD_POST;
-    cfg.timeout_ms = 42000; /* Room for cold YouTube search + ffmpeg transcode */
+    cfg.timeout_ms = 20000; /* Bounded 20 s timeout; single buffered Content-Length POST */
     cfg.event_handler = http_buf_event_handler;
     cfg.user_data = &hb;
     cfg.buffer_size = 2048;
     cfg.buffer_size_tx = 4096;
+    cfg.keep_alive_enable = false;
 
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
         heap_caps_free(resp_buf);
+        power_mgr_release_active();
         return false;
     }
 
     esp_http_client_set_header(client, "Content-Type", "audio/wav");
+    esp_http_client_set_header(client, "Connection", "close");
     if (CONFIG_STORY_PAL_DEVICE_TOKEN[0]) {
         esp_http_client_set_header(client, "X-Device-Token", CONFIG_STORY_PAL_DEVICE_TOKEN);
     }
@@ -619,12 +645,15 @@ bool net_client_post_voice_turn_ex(const uint8_t *wav_buf, size_t wav_len, bool 
     esp_http_client_set_post_field(client, (const char *)wav_buf, (int)wav_len);
 
     ESP_LOGI(TAG, "POST %s (%u bytes WAV)", url, (unsigned)wav_len);
+    int64_t t_start_us = esp_timer_get_time();
     esp_err_t err = esp_http_client_perform(client);
     int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
+    power_mgr_release_active();
 
     if (err != ESP_OK || status != 200) {
-        ESP_LOGW(TAG, "POST /api/voice/turn failed: err=%s status=%d", esp_err_to_name(err), status);
+        ESP_LOGW(TAG, "POST /api/voice/turn failed: err=%s status=%d elapsed=%ldms",
+                 esp_err_to_name(err), status, (long)((esp_timer_get_time() - t_start_us) / 1000));
         heap_caps_free(resp_buf);
         return false;
     }
@@ -681,6 +710,8 @@ bool net_client_post_next_story(const char *exclude_id, bool free_preview, voice
 {
     if (!out || !s_wifi_up) return false;
     memset(out, 0, sizeof(*out));
+    power_mgr_acquire_active();
+    esp_wifi_set_ps(WIFI_PS_NONE);
 
     char url[256];
     net_client_build_url("/api/story/next", url, sizeof(url));
@@ -695,14 +726,17 @@ bool net_client_post_next_story(const char *exclude_id, bool free_preview, voice
 
     constexpr size_t kRespCap = 4096;
     auto *resp_buf = (char *)heap_caps_malloc(kRespCap, MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
-    if (!resp_buf) return false;
+    if (!resp_buf) {
+        power_mgr_release_active();
+        return false;
+    }
     resp_buf[0] = '\0';
 
     HttpBuf hb = {resp_buf, 0, kRespCap};
     esp_http_client_config_t cfg = {};
     cfg.url = url;
     cfg.method = HTTP_METHOD_POST;
-    cfg.timeout_ms = 38000; /* Instant on cached stories; room for cold YouTube fetch */
+    cfg.timeout_ms = 18000; /* Instant on cached stories; bounded wait on cold fetch */
     cfg.event_handler = http_buf_event_handler;
     cfg.user_data = &hb;
     cfg.buffer_size = 2048;
@@ -710,6 +744,7 @@ bool net_client_post_next_story(const char *exclude_id, bool free_preview, voice
     esp_http_client_handle_t client = esp_http_client_init(&cfg);
     if (!client) {
         heap_caps_free(resp_buf);
+        power_mgr_release_active();
         return false;
     }
 
@@ -723,6 +758,7 @@ bool net_client_post_next_story(const char *exclude_id, bool free_preview, voice
     esp_err_t err = esp_http_client_perform(client);
     int status = esp_http_client_get_status_code(client);
     esp_http_client_cleanup(client);
+    power_mgr_release_active();
 
     if (err != ESP_OK || status != 200) {
         ESP_LOGW(TAG, "POST /api/story/next failed: err=%s status=%d", esp_err_to_name(err), status);

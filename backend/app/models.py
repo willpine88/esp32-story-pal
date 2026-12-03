@@ -152,8 +152,8 @@ class ParentSettings(BaseModel):
     streak_bonus_carrots: int = Field(default=1, ge=0, le=5)
     parent_confirm_hold_ms: int = Field(default=1500, ge=0, le=5000)
     screen_rotation: ScreenRotation = 90
-    battery_dim_minutes: int = Field(default=2, ge=0, le=60)
-    battery_sleep_minutes: int = Field(default=10, ge=0, le=180)
+    battery_dim_minutes: int = Field(default=1, ge=0, le=60)
+    battery_sleep_minutes: int = Field(default=3, ge=0, le=180)
     battery_capacity_mah: int = Field(default=1100, ge=200, le=10000)
     max_episodes_per_series: int = Field(default=3, ge=0, le=50)
 
@@ -294,7 +294,7 @@ class BatteryHistoryPoint(BaseModel):
     current_ma: Optional[int] = None
 
 
-PowerEventKind = Literal["sleep", "wake", "poweroff", "critical_poweroff", "dim"]
+PowerEventKind = Literal["sleep", "wake", "poweroff", "critical_poweroff", "dim", "play_error"]
 
 
 class PowerEventRequest(BaseModel):
@@ -348,8 +348,8 @@ class DeviceConfigResponse(BaseModel):
     daily_listening_cap: int = 6
     parent_confirm_hold_ms: int = 1500
     screen_rotation: ScreenRotation = 90
-    battery_dim_minutes: int = 2
-    battery_sleep_minutes: int = 10
+    battery_dim_minutes: int = 1
+    battery_sleep_minutes: int = 3
     battery_capacity_mah: int = 1100
     low_battery_tts_url: str = ""
 
@@ -495,8 +495,8 @@ class MissionRules(BaseModel):
     daily_listening_cap: int = 6
     parent_confirm_hold_ms: int = 1500
     screen_rotation: ScreenRotation = 90
-    battery_dim_minutes: int = 2
-    battery_sleep_minutes: int = 10
+    battery_dim_minutes: int = 1
+    battery_sleep_minutes: int = 3
     battery_capacity_mah: int = 1100
     max_daily_deduction: int = 2
     onboarding_days: int = 7

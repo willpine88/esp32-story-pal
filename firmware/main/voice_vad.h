@@ -8,10 +8,24 @@
 extern "C" {
 #endif
 
+typedef struct {
+    bool ran;
+    bool ok;
+    int mic_samples;
+    int post_ms;
+    char action[24];
+    char turn_id[16];
+    char err[32];
+} voice_debug_test_result_t;
+
 bool voice_vad_init(void);
 
 /* Called from UI tap: starts listening (after stopping playback + beep), or stops early if listening. */
 void voice_vad_trigger(void);
+
+/* Debug self-test hook: exercises boost -> ES7210 mic open/read/close -> THINKING -> POST /api/voice/turn -> IDLE. */
+bool voice_vad_trigger_debug_test(void);
+void voice_vad_get_debug_test_result(voice_debug_test_result_t *out);
 
 /* Called from [Chuyen khac] button: switches to another cached story, or falls back to listening. */
 void voice_vad_trigger_next_story(void);

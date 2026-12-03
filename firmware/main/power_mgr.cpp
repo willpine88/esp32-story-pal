@@ -27,9 +27,11 @@
 #include "esp_sleep.h"
 #include "esp_timer.h"
 #include "freertos/FreeRTOS.h"
+#include "freertos/semphr.h"
 #include "freertos/task.h"
 #include "lvgl.h"
 #include "net_client.h"
+#include "ota_updater.h"
 #include "power_policy.h"
 #include "sdkconfig.h"
 
@@ -54,26 +56,52 @@ enum PowerReqKind {
 };
 
 TaskHandle_t s_power_task = nullptr;
+SemaphoreHandle_t s_pm_mutex = nullptr;
 std::atomic<int> s_req_kind{REQ_NONE};
 std::atomic<int> s_req_test_sec{10};
+std::atomic<int> s_active_hold_count{0};
+std::atomic<int64_t> s_boost_until_us{0};
 char s_req_reason[32] = {};
 bool s_woke_from_deep_sleep = false;
 
 #if CONFIG_PM_ENABLE
 esp_pm_lock_handle_t s_cpu_max_lock = nullptr;
 bool s_cpu_max_held = false;
+esp_pm_lock_handle_t s_no_ls_lock = nullptr;
+bool s_no_ls_held = false;
+bool s_auto_ls_configured = false;
 #endif
-bool s_modem_sleep_active = false;
+int s_wifi_ps_applied = -1; /* -1=unset, 0=NONE, 1=MIN, 2=MAX */
 int64_t s_last_activity_us = 0;
 
 /* Pending wake report to deliver as soon as Wi-Fi reconnects */
 bool s_pending_wake_report = false;
+bool s_pending_wake_ota_check = false;
 char s_pending_wake_reason[32] = {};
 int s_pending_sleep_dur_sec = 0;
 int s_pending_sleep_avg_ma = 0;
 
-void set_high_perf_locked(bool high_perf)
+const char *wifi_ps_name(int ps)
 {
+    switch (ps) {
+    case POWER_WIFI_PS_MAX: return "MAX_MODEM";
+    case POWER_WIFI_PS_MIN: return "MIN_MODEM";
+    default:                return "PS_NONE";
+    }
+}
+
+void apply_power_profile(bool high_perf, bool allow_auto_ls, power_wifi_ps_t wifi_ps)
+{
+    if (s_pm_mutex) xSemaphoreTake(s_pm_mutex, portMAX_DELAY);
+
+    /* Never downgrade while an active voice/HTTP hold or boost grace window is in effect. */
+    int64_t now_us = esp_timer_get_time();
+    if (s_active_hold_count.load() > 0 || now_us < s_boost_until_us.load()) {
+        high_perf = true;
+        allow_auto_ls = false;
+        wifi_ps = POWER_WIFI_PS_NONE;
+    }
+
 #if CONFIG_PM_ENABLE
     if (s_cpu_max_lock) {
         if (high_perf && !s_cpu_max_held) {
@@ -84,17 +112,30 @@ void set_high_perf_locked(bool high_perf)
             s_cpu_max_held = false;
         }
     }
-#endif
-    bool want_modem = !high_perf;
-    if (want_modem != s_modem_sleep_active) {
-        if (net_client_set_modem_sleep(want_modem)) {
-            s_modem_sleep_active = want_modem;
-            ESP_LOGI(TAG, "Power profile -> %s (CPU %s, Wi-Fi %s)",
-                     high_perf ? "HIGH_PERF" : "BATTERY_SAVE",
-                     high_perf ? "240MHz" : "DFS 80..240MHz",
-                     want_modem ? "MIN_MODEM" : "PS_NONE");
+    if (s_no_ls_lock) {
+        bool block_ls = !allow_auto_ls;
+        if (block_ls && !s_no_ls_held) {
+            esp_pm_lock_acquire(s_no_ls_lock);
+            s_no_ls_held = true;
+        } else if (!block_ls && s_no_ls_held) {
+            esp_pm_lock_release(s_no_ls_lock);
+            s_no_ls_held = false;
         }
     }
+#endif
+    int want_ps = (int)wifi_ps;
+    if (want_ps != s_wifi_ps_applied) {
+        if (net_client_set_wifi_ps((net_wifi_ps_mode_t)want_ps)) {
+            s_wifi_ps_applied = want_ps;
+            ESP_LOGI(TAG, "Power profile -> %s (CPU %s, auto_ls=%d, Wi-Fi %s)",
+                     high_perf ? "HIGH_PERF" : "BATTERY_SAVE",
+                     high_perf ? "240MHz" : "DFS 40..240MHz",
+                     allow_auto_ls ? 1 : 0,
+                     wifi_ps_name(want_ps));
+        }
+    }
+
+    if (s_pm_mutex) xSemaphoreGive(s_pm_mutex);
 }
 
 void wait_pins_released(bool check_touch, int max_ms)
@@ -294,6 +335,8 @@ void enter_light_sleep_loop(const char *reason, int debug_timer_sec)
     int sleep_dur_sec = (int)((esp_timer_get_time() - sleep_started_us) / 1000000LL);
     gpio_wakeup_disable(BSP_BUTTON_BOOT);
     gpio_wakeup_disable(BSP_TOUCH_INT);
+    esp_sleep_disable_wakeup_source(ESP_SLEEP_WAKEUP_GPIO);
+    esp_sleep_enable_timer_wakeup(0);
     gpio_hold_dis(BSP_AUDIO_PA);
     gpio_set_direction(BSP_AUDIO_PA, GPIO_MODE_OUTPUT);
     gpio_set_level(BSP_AUDIO_PA, 0);
@@ -315,7 +358,7 @@ void enter_light_sleep_loop(const char *reason, int debug_timer_sec)
 
     battery_state_t bat_now;
     app_state_get_battery(&bat_now);
-    int wake_bright = power_policy_is_on_battery(&bat_now) ? 55 : 88;
+    int wake_bright = power_policy_is_on_battery(&bat_now) ? 22 : 88;
     esp_err_t wake_disp_err = bsp_display_wake_and_show(wake_bright);
     bsp_display_wake_diag_t diag = {};
     bsp_display_get_wake_diag(&diag);
@@ -336,6 +379,12 @@ void enter_light_sleep_loop(const char *reason, int debug_timer_sec)
     s_pending_sleep_dur_sec = sleep_dur_sec;
     s_pending_sleep_avg_ma = measured_sleep_ma;
     s_pending_wake_report = true;
+    s_pending_wake_ota_check = true;
+    if (s_pm_mutex) xSemaphoreTake(s_pm_mutex, portMAX_DELAY);
+    s_wifi_ps_applied = -1;
+    if (s_pm_mutex) xSemaphoreGive(s_pm_mutex);
+    /* Give freshly woken Wi-Fi 6 s of WIFI_PS_NONE so reconnect, wake report & immediate tap-to-talk are fast. */
+    s_boost_until_us.store(esp_timer_get_time() + 6000000LL);
     net_client_resume_from_sleep();
 }
 
@@ -351,6 +400,8 @@ void power_mgr_task(void *)
 
     int crit_consecutive = 0;
     power_mode_t last_reported_pm = POWER_MODE_AWAKE;
+    bool prev_on_battery = false;
+    int64_t thinking_since_us = 0;
 
     while (true) {
         /* 1. Handle explicit manual Sleep / Power Off / Debug Sleep-Test requests immediately. */
@@ -372,12 +423,16 @@ void power_mgr_task(void *)
             continue;
         }
 
-        /* 2. Deliver pending wake event once Wi-Fi reconnects. */
+        /* 2. Deliver pending wake event once Wi-Fi reconnects, then silently check OTA. */
         if (s_pending_wake_report && net_client_is_wifi_ready()) {
             if (net_client_post_power_event("wake", "awake", s_pending_wake_reason,
                                             s_pending_sleep_dur_sec, s_pending_sleep_avg_ma)) {
                 s_pending_wake_report = false;
             }
+        }
+        if (s_pending_wake_ota_check && !s_pending_wake_report && net_client_is_wifi_ready()) {
+            s_pending_wake_ota_check = false;
+            ota_updater_check_silent();
         }
 
         /* 3. Evaluate continuous battery power-saving & protection policy. */
@@ -395,11 +450,35 @@ void power_mgr_task(void *)
             act.pending_task = snap->pending_run.pending;
             act.switch_confirm_open = snap->story_turn.switch_confirm_open;
 
+            /* Safety watchdog: never allow the thinking screen ('Đợi Thỏ xíu...') to hang >20 s. */
+            if (snap->mode == APP_MODE_THINKING) {
+                if (thinking_since_us == 0) thinking_since_us = now_us;
+                if (now_us - thinking_since_us >= 20000000LL) {
+                    ESP_LOGW(TAG, "THINKING screen watchdog (>20s) -> returning to IDLE");
+                    thinking_since_us = 0;
+                    app_state_set_notice("Thỏ chưa nghe rõ, thử lại nhé!", 3500);
+                    app_state_set_mode(APP_MODE_IDLE);
+                    snap->mode = APP_MODE_IDLE;
+                    act.mode = APP_MODE_IDLE;
+                }
+            } else {
+                thinking_since_us = 0;
+            }
+
+            /* Reset inactivity timer when transitioning from USB -> battery so unplugging
+             * after sitting idle on USB does not immediately put the device to sleep. */
+            bool now_on_battery = power_policy_is_on_battery(&snap->battery);
+            if (!prev_on_battery && now_on_battery) {
+                s_last_activity_us = now_us;
+                ESP_LOGI(TAG, "Switched USB -> battery: inactivity clock reset");
+            }
+            prev_on_battery = now_on_battery;
+
             /* Any touch or busy state resets the battery inactivity clock. */
             if (snap->last_touch_us > s_last_activity_us) {
                 s_last_activity_us = snap->last_touch_us;
             }
-            if (sleep_policy_is_busy(&act)) {
+            if (sleep_policy_is_busy(&act) || s_active_hold_count.load() > 0) {
                 s_last_activity_us = now_us;
             }
 
@@ -407,13 +486,14 @@ void power_mgr_task(void *)
                 &snap->battery, &act, now_us, s_last_activity_us,
                 snap->cfg.battery_dim_minutes, snap->cfg.battery_sleep_minutes);
 
-            set_high_perf_locked(ev.want_high_perf);
+            apply_power_profile(ev.want_high_perf, ev.want_auto_light_sleep, ev.want_wifi_ps);
 
             power_state_t pwr = snap->power;
             pwr.mode = ev.power_mode;
             pwr.on_battery = ev.on_battery;
             pwr.low_fps_idle = ev.want_low_fps;
-            pwr.wifi_modem_sleep = ev.want_modem_sleep;
+            pwr.wifi_modem_sleep = (s_wifi_ps_applied != POWER_WIFI_PS_NONE);
+            pwr.wifi_ps_level = s_wifi_ps_applied >= 0 ? s_wifi_ps_applied : (int)ev.want_wifi_ps;
             app_state_set_power(&pwr);
 
             if (ev.power_mode == POWER_MODE_DIM && last_reported_pm != POWER_MODE_DIM) {
@@ -450,7 +530,7 @@ void power_mgr_task(void *)
             }
         }
 
-        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
+        ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(2000));
     }
 }
 
@@ -541,19 +621,34 @@ void power_mgr_early_boot_guard(void)
 
 void power_mgr_start(void)
 {
+    if (!s_pm_mutex) {
+        s_pm_mutex = xSemaphoreCreateMutex();
+    }
 #if CONFIG_PM_ENABLE
     esp_pm_config_t pm_cfg = {};
     pm_cfg.max_freq_mhz = 240;
-    pm_cfg.min_freq_mhz = 80; /* Keep APB/PSRAM/LEDC stable at 80 MHz */
+    pm_cfg.min_freq_mhz = 80; /* Keep APB/Octal PSRAM stable at 80 MHz while active; auto light sleep handles idle */
+#if CONFIG_FREERTOS_USE_TICKLESS_IDLE
+    pm_cfg.light_sleep_enable = true;
+#else
     pm_cfg.light_sleep_enable = false;
+#endif
     esp_err_t pm_err = esp_pm_configure(&pm_cfg);
     if (pm_err == ESP_OK) {
+        s_auto_ls_configured = pm_cfg.light_sleep_enable;
         esp_pm_lock_create(ESP_PM_CPU_FREQ_MAX, 0, "sp_high_perf", &s_cpu_max_lock);
+        esp_pm_lock_create(ESP_PM_NO_LIGHT_SLEEP, 0, "sp_no_ls", &s_no_ls_lock);
         if (s_cpu_max_lock) {
             esp_pm_lock_acquire(s_cpu_max_lock);
             s_cpu_max_held = true;
         }
-        ESP_LOGI(TAG, "CPU DFS configured: 80..240 MHz (APB locked at 80 MHz)");
+        if (s_no_ls_lock) {
+            esp_pm_lock_acquire(s_no_ls_lock);
+            s_no_ls_held = true;
+        }
+        ESP_LOGI(TAG, "CPU DFS configured: %d..%d MHz (auto_light_sleep=%s)",
+                 pm_cfg.min_freq_mhz, pm_cfg.max_freq_mhz,
+                 pm_cfg.light_sleep_enable ? "ENABLED" : "DISABLED");
     } else {
         ESP_LOGW(TAG, "esp_pm_configure failed: %s", esp_err_to_name(pm_err));
     }
@@ -593,7 +688,66 @@ void power_mgr_request_poweroff(const char *reason, bool is_critical)
 
 void power_mgr_boost_now(void)
 {
-    s_last_activity_us = esp_timer_get_time();
-    set_high_perf_locked(true);
+    int64_t now_us = esp_timer_get_time();
+    s_last_activity_us = now_us;
+    s_boost_until_us.store(now_us + 5000000LL); /* Hold HIGH_PERF + WIFI_PS_NONE >= 5 s */
+    apply_power_profile(true, false, POWER_WIFI_PS_NONE);
     if (s_power_task) xTaskNotifyGive(s_power_task);
+}
+
+void power_mgr_acquire_active(void)
+{
+    s_active_hold_count.fetch_add(1);
+    int64_t now_us = esp_timer_get_time();
+    s_last_activity_us = now_us;
+    apply_power_profile(true, false, POWER_WIFI_PS_NONE);
+}
+
+void power_mgr_release_active(void)
+{
+    int prev = s_active_hold_count.fetch_sub(1);
+    if (prev <= 1) {
+        if (prev < 1) s_active_hold_count.store(0);
+        if (s_power_task) xTaskNotifyGive(s_power_task);
+    }
+}
+
+size_t power_mgr_format_pm_report(char *buf, size_t cap)
+{
+    if (!buf || cap < 32) return 0;
+    buf[0] = '\0';
+#if CONFIG_PM_ENABLE
+    esp_pm_config_t cfg = {};
+    esp_pm_get_configuration(&cfg);
+    int n = snprintf(buf, cap,
+                     "pm: min=%d max=%d auto_ls=%d high_perf_held=%d no_ls_held=%d active_holds=%d wifi_ps=%s\n",
+                     cfg.min_freq_mhz, cfg.max_freq_mhz,
+                     cfg.light_sleep_enable ? 1 : 0,
+                     s_cpu_max_held ? 1 : 0,
+                     s_no_ls_held ? 1 : 0,
+                     s_active_hold_count.load(),
+                     wifi_ps_name(s_wifi_ps_applied));
+    if (n < 0) n = 0;
+    size_t pos = (size_t)n < cap ? (size_t)n : cap - 1;
+#if CONFIG_PM_PROFILING
+    if (pos + 16 < cap) {
+        FILE *f = fmemopen(buf + pos, cap - pos - 1, "w");
+        if (f) {
+            esp_pm_dump_locks(f);
+            fprintf(f, "\nActive esp_timers:\n");
+            esp_timer_dump(f);
+            long wrote = ftell(f);
+            fclose(f);
+            if (wrote > 0) {
+                pos += (size_t)wrote;
+                if (pos >= cap) pos = cap - 1;
+                buf[pos] = '\0';
+            }
+        }
+    }
+#endif
+    return pos;
+#else
+    return (size_t)snprintf(buf, cap, "pm: disabled\n");
+#endif
 }

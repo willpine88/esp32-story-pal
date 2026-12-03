@@ -209,8 +209,8 @@ static esp_err_t bsp_audio_init_channels(const i2s_std_config_t *i2s_config)
     }
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(tx, &cfg), TAG, "I2S TX");
     ESP_RETURN_ON_ERROR(i2s_channel_init_std_mode(rx, &cfg), TAG, "I2S RX");
-    ESP_RETURN_ON_ERROR(i2s_channel_enable(tx), TAG, "I2S TX enable");
-    ESP_RETURN_ON_ERROR(i2s_channel_enable(rx), TAG, "I2S RX enable");
+    /* Leave I2S TX/RX disabled until esp_codec_dev_open() actually starts playback or capture
+     * so I2S1 holds zero PM locks while idle on battery. */
     audio_codec_i2s_cfg_t data = {};
     data.port = BSP_I2S_NUM;
     data.tx_handle = tx;
@@ -340,7 +340,9 @@ esp_err_t bsp_display_brightness_init(void)
     timer.duty_resolution = LEDC_TIMER_10_BIT;
     timer.timer_num = LEDC_TIMER_1;
     timer.freq_hz = 5000;
-    timer.clk_cfg = LEDC_AUTO_CLK;
+    /* Use RC_FAST_CLK + KEEP_ALIVE so 5 kHz backlight PWM runs smoothly across
+     * esp_pm automatic light sleep without holding an APB PM lock or flickering. */
+    timer.clk_cfg = LEDC_USE_RC_FAST_CLK;
     ESP_RETURN_ON_ERROR(ledc_timer_config(&timer), TAG, "Backlight timer");
     ledc_channel_config_t channel = {};
     channel.gpio_num = BSP_LCD_BACKLIGHT;
@@ -348,6 +350,7 @@ esp_err_t bsp_display_brightness_init(void)
     channel.channel = LEDC_CHANNEL_1;
     channel.timer_sel = LEDC_TIMER_1;
     channel.duty = 0;
+    channel.sleep_mode = LEDC_SLEEP_MODE_KEEP_ALIVE;
     ESP_RETURN_ON_ERROR(ledc_channel_config(&channel), TAG, "Backlight PWM");
     backlight_ready = true;
     return ESP_OK;
@@ -1343,6 +1346,11 @@ lv_display_t *bsp_display_start(void)
 {
     bsp_display_cfg_t cfg = {};
     cfg.lv_adapter_cfg = ESP_LV_ADAPTER_DEFAULT_CONFIG();
+    /* ui_init() binds lv_tick_set_cb() directly to esp_timer_get_time()/1000 for 1 ms
+     * accuracy without waking the CPU at 1 kHz; allow up to 250 ms LVGL worker sleep
+     * so esp_pm automatic light sleep can engage cleanly between frames. */
+    cfg.lv_adapter_cfg.tick_period_ms = 1000;
+    cfg.lv_adapter_cfg.task_max_delay_ms = 250;
     cfg.buffer_size = BSP_LCD_H_RES * CONFIG_BSP_LCD_BUFFER_HEIGHT;
     cfg.double_buffer = true;
     cfg.flags.buff_spiram = false;
@@ -1538,12 +1546,19 @@ esp_err_t bsp_display_sleep(bool enter_sleep)
     if (display_sleeping) return ESP_OK;
     if (!display_started || !display || !panel || !lcd_io) return ESP_ERR_INVALID_STATE;
 
-    /* 1. Force backlight strictly off and stop LEDC before touching panel or LVGL. */
+    /* 1. Force backlight strictly off and stop/deconfigure LEDC (releases RC_FAST sleep
+     *    keep-alive so manual Light Sleep achieves lowest current). */
     backlight_released = false;
     if (backlight_ready) {
         ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 0);
         ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
         ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 0);
+        ledc_timer_pause(LEDC_LOW_SPEED_MODE, LEDC_TIMER_1);
+        ledc_timer_config_t deconf = {};
+        deconf.speed_mode = LEDC_LOW_SPEED_MODE;
+        deconf.timer_num = LEDC_TIMER_1;
+        deconf.deconfigure = true;
+        ledc_timer_config(&deconf);
     }
     gpio_set_direction(BSP_LCD_BACKLIGHT, GPIO_MODE_OUTPUT);
     gpio_set_level(BSP_LCD_BACKLIGHT, 0);

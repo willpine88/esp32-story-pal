@@ -154,8 +154,8 @@ void app_state_init(void)
     s_state.cfg.daily_listening_cap = 6;
     s_state.cfg.parent_confirm_hold_ms = 1500;
     s_state.cfg.screen_rotation = 90;
-    s_state.cfg.battery_dim_minutes = 2;
-    s_state.cfg.battery_sleep_minutes = 10;
+    s_state.cfg.battery_dim_minutes = 1;
+    s_state.cfg.battery_sleep_minutes = 3;
     s_state.cfg.battery_capacity_mah = 1100;
     utf8_copy(s_state.cfg.active_skill, sizeof(s_state.cfg.active_skill), "fairy_tale");
     day_slot_config_defaults(&s_state.cfg.day_slots);

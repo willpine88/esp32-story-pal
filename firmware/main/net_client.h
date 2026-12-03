@@ -49,11 +49,18 @@ typedef struct {
     char download_url[128];
 } ota_latest_info_t;
 
+typedef enum {
+    NET_WIFI_PS_NONE = 0,
+    NET_WIFI_PS_MIN = 1,
+    NET_WIFI_PS_MAX = 2,
+} net_wifi_ps_mode_t;
+
 void net_client_start(void);
 bool net_client_is_wifi_ready(void);
 void net_client_suspend_for_sleep(void);
 void net_client_resume_from_sleep(void);
 bool net_client_set_modem_sleep(bool enable);
+bool net_client_set_wifi_ps(net_wifi_ps_mode_t mode);
 bool net_client_post_power_event(const char *event, const char *power_mode,
                                  const char *reason, int sleep_duration_sec,
                                  int sleep_avg_ma);

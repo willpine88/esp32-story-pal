@@ -4,6 +4,7 @@
 #pragma once
 
 #include <stdbool.h>
+#include <stddef.h>
 
 #ifdef __cplusplus
 extern "C" {
@@ -32,6 +33,14 @@ void power_mgr_request_poweroff(const char *reason, bool is_critical);
 
 /* Immediately boost to 240 MHz + WIFI_PS_NONE (e.g. when child taps to talk or plays story). */
 void power_mgr_boost_now(void);
+
+/* Ref-counted active-operation hold (keeps 240 MHz + WIFI_PS_NONE + no auto light sleep
+ * across an entire voice capture + HTTP upload so power_mgr_task can never downgrade mid-turn). */
+void power_mgr_acquire_active(void);
+void power_mgr_release_active(void);
+
+/* Format live esp_pm locks & profiling summary into plain text for /debug/pm. */
+size_t power_mgr_format_pm_report(char *buf, size_t cap);
 
 #ifdef __cplusplus
 }

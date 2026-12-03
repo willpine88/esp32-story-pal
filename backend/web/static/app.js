@@ -1428,8 +1428,8 @@
     maxVolVal.textContent = String(settings.max_volume);
     screenRotationSelect.value = String(settings.screen_rotation ?? 90);
     sleepTimerInput.value = String(settings.sleep_timer_minutes);
-    batteryDimMinutesInput.value = String(settings.battery_dim_minutes ?? 2);
-    batterySleepMinutesInput.value = String(settings.battery_sleep_minutes ?? 10);
+    batteryDimMinutesInput.value = String(settings.battery_dim_minutes ?? 1);
+    batterySleepMinutesInput.value = String(settings.battery_sleep_minutes ?? 3);
     if (batteryCapacityMahInput) {
       batteryCapacityMahInput.value = String(settings.battery_capacity_mah ?? 1100);
     }

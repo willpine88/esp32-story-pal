@@ -26,6 +26,7 @@ namespace {
 
 TaskHandle_t s_ota_task = nullptr;
 std::atomic<bool> s_manual_trigger{false};
+std::atomic<bool> s_silent_trigger{false};
 
 /* Compare semver strings like "0.2.0" vs "0.1.0". Returns >0 if a > b. */
 int compare_versions(const char *a, const char *b)
@@ -204,20 +205,29 @@ void ota_task(void *)
 
     while (true) {
         bool manual = s_manual_trigger.exchange(false);
-        if (!manual) {
-            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(5000));
+        bool silent = s_silent_trigger.exchange(false);
+        uint32_t wait_sec = first_auto_done ? 60 : 5;
+        if (!manual && !silent) {
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(wait_sec * 1000U));
             manual = s_manual_trigger.exchange(false);
+            silent = s_silent_trigger.exchange(false);
         }
 
-        if (!net_client_is_wifi_ready()) continue;
+        if (!net_client_is_wifi_ready()) {
+            if (silent) s_silent_trigger.store(true); /* retry once Wi-Fi connects */
+            continue;
+        }
 
-        bool should_check = manual;
+        bool should_check = manual || silent;
         app_mode_t cur_mode = app_state_get_mode();
         bool is_resting = (cur_mode == APP_MODE_IDLE || cur_mode == APP_MODE_SLEEP) &&
                           !audio_player_is_active();
         if (!should_check && is_resting) {
-            idle_ticks_sec += 5;
-            if ((!first_auto_done && idle_ticks_sec >= 25) || idle_ticks_sec >= 120) {
+            idle_ticks_sec += wait_sec;
+            power_state_t pwr = {};
+            app_state_get_power(&pwr);
+            uint32_t period_sec = pwr.on_battery ? 300 : 120;
+            if ((!first_auto_done && idle_ticks_sec >= 25) || idle_ticks_sec >= period_sec) {
                 should_check = true;
                 first_auto_done = true;
                 idle_ticks_sec = 0;
@@ -261,5 +271,11 @@ void ota_updater_init(void)
 void ota_updater_check_now(void)
 {
     s_manual_trigger.store(true);
+    if (s_ota_task) xTaskNotifyGive(s_ota_task);
+}
+
+void ota_updater_check_silent(void)
+{
+    s_silent_trigger.store(true);
     if (s_ota_task) xTaskNotifyGive(s_ota_task);
 }

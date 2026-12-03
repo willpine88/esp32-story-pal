@@ -17,11 +17,19 @@ extern "C" {
 #define POWER_WAKE_MIN_PCT         8
 #define POWER_WAKE_MIN_MV          3550
 
+typedef enum {
+    POWER_WIFI_PS_NONE = 0,
+    POWER_WIFI_PS_MIN = 1,
+    POWER_WIFI_PS_MAX = 2,
+} power_wifi_ps_t;
+
 typedef struct {
     bool on_battery;
     bool busy;
-    bool want_high_perf;          /* 240 MHz + WIFI_PS_NONE (USB, audio, voice, OTA) */
-    bool want_modem_sleep;        /* WIFI_PS_MIN_MODEM (battery + not audio/voice/OTA) */
+    bool want_high_perf;          /* 240 MHz + no auto light sleep (USB, audio, voice, OTA) */
+    bool want_modem_sleep;        /* True whenever Wi-Fi PS is MIN or MAX modem sleep */
+    power_wifi_ps_t want_wifi_ps; /* NONE (USB/voice/OTA), MIN (story/task), MAX (battery idle) */
+    bool want_auto_light_sleep;   /* Allow esp_pm tickless auto light sleep when idle on battery */
     bool want_low_fps;            /* Reduced idle face FPS on battery */
     bool dim_active;              /* Inactivity dim on battery */
     bool should_auto_sleep;       /* Inactivity hardware light sleep on battery */
@@ -90,6 +98,8 @@ static inline power_policy_eval_t power_policy_eval(
     if (!ev.on_battery) {
         ev.want_high_perf = true;
         ev.want_modem_sleep = false;
+        ev.want_wifi_ps = POWER_WIFI_PS_NONE;
+        ev.want_auto_light_sleep = false;
         ev.want_low_fps = false;
         ev.dim_active = false;
         ev.should_auto_sleep = false;
@@ -100,15 +110,30 @@ static inline power_policy_eval_t power_policy_eval(
 
     ev.should_critical_off = power_policy_is_critical_cutoff(bat);
     ev.want_high_perf = power_policy_needs_high_perf(mode, audio_active);
-    ev.want_modem_sleep = !ev.want_high_perf;
+
+    /* Wi-Fi power save selection on battery:
+     * - NONE: voice listening/thinking/upload, audio/story playback, OTA, power transitions.
+     * - MIN_MODEM: active/pending tasks, parent/power menu, and resting idle (with auto light sleep). */
+    bool needs_no_ps = (audio_active || mode == APP_MODE_PLAYING ||
+                        mode == APP_MODE_LISTENING || mode == APP_MODE_THINKING ||
+                        mode == APP_MODE_OTA || mode == APP_MODE_POWER_TRANSITION);
+    if (needs_no_ps) {
+        ev.want_wifi_ps = POWER_WIFI_PS_NONE;
+    } else if (ev.busy || mode == APP_MODE_PARENT_HOME || mode == APP_MODE_POWER_MENU) {
+        ev.want_wifi_ps = POWER_WIFI_PS_MIN;
+    } else {
+        ev.want_wifi_ps = POWER_WIFI_PS_MAX;
+    }
+    ev.want_modem_sleep = (ev.want_wifi_ps != POWER_WIFI_PS_NONE);
+    ev.want_auto_light_sleep = !ev.want_high_perf;
 
     int64_t idle_sec = 0;
     if (!ev.busy && last_activity_us > 0 && now_us > last_activity_us) {
         idle_sec = (now_us - last_activity_us) / 1000000LL;
     }
 
-    /* Reduce idle face FPS after 10 s without touch while truly idle on battery. */
-    ev.want_low_fps = (!ev.busy && idle_sec >= 10);
+    /* Reduce idle face FPS after 6 s without touch while truly idle on battery. */
+    ev.want_low_fps = (!ev.busy && idle_sec >= 6);
 
     int dim_sec = battery_dim_minutes > 0 ? battery_dim_minutes * 60 : 0;
     int sleep_sec = battery_sleep_minutes > 0 ? battery_sleep_minutes * 60 : 0;
@@ -118,8 +143,11 @@ static inline power_policy_eval_t power_policy_eval(
     }
 
     if (!ev.busy && sleep_sec > 0) {
-        int total_sleep_sec = dim_sec + sleep_sec;
-        if (idle_sec >= total_sleep_sec) {
+        int eff_sleep_sec = sleep_sec;
+        if (dim_sec > 0 && eff_sleep_sec < dim_sec) {
+            eff_sleep_sec = dim_sec;
+        }
+        if (idle_sec >= eff_sleep_sec) {
             ev.should_auto_sleep = true;
         }
     }

@@ -623,12 +623,58 @@ void mission_sync_task(void *)
         return;
     }
 
+    auto *snap = (app_state_snapshot_t *)heap_caps_malloc(
+        sizeof(app_state_snapshot_t), MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT);
+    if (!snap) {
+        heap_caps_free(http_buf);
+        ESP_LOGE(TAG, "PSRAM OOM for mission_sync snapshot");
+        vTaskDelete(nullptr);
+        return;
+    }
+
     int64_t last_sync_us = 0;
     int64_t last_tick_us = 0;
 
     while (true) {
+        /* Compute adaptive sync interval and event-driven queue wait:
+         * - Fast 5 s when an active task, pending approval, parent UI, story, or offline retry needs it.
+         * - 45 s when awake idle; 60 s when dimmed on battery.
+         * - Avoid waking every 250 ms when no countdown or result banner is ticking! */
+        app_state_get(snap);
+        app_mode_t cur_mode = snap->mode;
+        bool has_active_run = snap->active_run.active;
+        bool has_pending_run = snap->pending_run.pending;
+        power_mode_t pwr_mode = snap->power.mode;
+
+        bool fast_sync = has_active_run || has_pending_run ||
+                         !snap->backend_ok ||
+                         cur_mode == APP_MODE_TASK_ACTIVE ||
+                         cur_mode == APP_MODE_TASK_PENDING ||
+                         cur_mode == APP_MODE_PARENT_HOME ||
+                         cur_mode == APP_MODE_PLAYING ||
+                         cur_mode == APP_MODE_TASK_RESULT;
+        int64_t sync_interval_us = fast_sync
+                                       ? 5000000LL
+                                       : ((pwr_mode == POWER_MODE_DIM) ? 60000000LL : 45000000LL);
+
+        int64_t now_pre = esp_timer_get_time();
+        int64_t wait_ms = 10000;
+        if (has_active_run || cur_mode == APP_MODE_TASK_RESULT) {
+            wait_ms = 1000;
+        } else if (net_client_is_wifi_ready()) {
+            int64_t rem_us = (last_sync_us + sync_interval_us) - now_pre;
+            if (rem_us <= 0) {
+                wait_ms = 0;
+            } else {
+                wait_ms = rem_us / 1000LL;
+                if (wait_ms > 15000) wait_ms = 15000;
+            }
+        } else {
+            wait_ms = 5000;
+        }
+
         MissionCmd cmd = {};
-        if (xQueueReceive(s_cmd_q, &cmd, pdMS_TO_TICKS(250)) == pdTRUE) {
+        if (xQueueReceive(s_cmd_q, &cmd, wait_ms > 0 ? pdMS_TO_TICKS((uint32_t)wait_ms) : 0) == pdTRUE) {
             handle_cmd(cmd, http_buf, kBufCap);
         }
 
@@ -638,7 +684,7 @@ void mission_sync_task(void *)
             tick_local_countdown(http_buf, kBufCap);
         }
 
-        if (net_client_is_wifi_ready() && (now - last_sync_us >= 4000000LL)) {
+        if (net_client_is_wifi_ready() && (last_sync_us == 0 || (now - last_sync_us >= sync_interval_us))) {
             last_sync_us = now;
             do_sync_once(http_buf, kBufCap);
         }
