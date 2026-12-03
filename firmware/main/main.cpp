@@ -29,6 +29,9 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
+    /* Release any RTC GPIO holds left from deep sleep before initializing audio/LCD/touch. */
+    power_mgr_release_sleep_holds();
+
     const esp_partition_t *running = esp_ota_get_running_partition();
     const esp_app_desc_t *desc = esp_app_get_description();
     ESP_LOGI(TAG, "=== ESP32 Story Pal v%s (IDF %s) ===", desc->version, desc->idf_ver);

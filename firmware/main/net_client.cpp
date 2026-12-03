@@ -7,6 +7,7 @@
 #include <strings.h>
 #include "app_state.h"
 #include "cJSON.h"
+#include "debug_http.h"
 #include "esp_event.h"
 #include "esp_heap_caps.h"
 #include "esp_http_client.h"
@@ -33,6 +34,7 @@ volatile bool s_wifi_up = false;
 volatile bool s_suspended_for_sleep = false;
 bool s_ota_marked_valid = false;
 esp_netif_t *s_netif = nullptr;
+TaskHandle_t s_net_sync_task = nullptr;
 
 struct HttpBuf {
     char *data;
@@ -142,6 +144,7 @@ void on_wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
         int rssi = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? ap.rssi : 0;
         s_wifi_up = true;
         app_state_set_wifi(true, ip_buf, rssi);
+        if (s_net_sync_task) xTaskNotifyGive(s_net_sync_task);
         ESP_LOGI(TAG, "Wi-Fi connected! IP=%s RSSI=%d dBm", ip_buf, rssi);
     }
 }
@@ -151,7 +154,8 @@ void net_bootstrap_task(void *)
     bool resolved_once = false;
     bool reported_synced_time = false;
     while (true) {
-        if (s_wifi_up) {
+        if (s_wifi_up && !s_suspended_for_sleep) {
+            debug_http_start();
             wifi_ap_record_t ap = {};
             if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
                 auto *snap = (app_state_snapshot_t *)heap_caps_malloc(
@@ -182,10 +186,10 @@ void net_bootstrap_task(void *)
                     continue;
                 }
             }
-            vTaskDelay(pdMS_TO_TICKS(s_ota_marked_valid ? 60000 : 4000));
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(s_ota_marked_valid ? 60000 : 4000));
         } else {
             resolved_once = false;
-            vTaskDelay(pdMS_TO_TICKS(500));
+            ulTaskNotifyTake(pdTRUE, pdMS_TO_TICKS(500));
         }
     }
 }
@@ -258,7 +262,7 @@ void net_client_start(void)
     esp_wifi_set_ps(WIFI_PS_NONE); /* Low latency for voice POST & audio streaming */
     ESP_ERROR_CHECK(esp_wifi_start());
 
-    xTaskCreatePinnedToCore(net_bootstrap_task, "net_sync", 8192, nullptr, 4, nullptr, 1);
+    xTaskCreatePinnedToCore(net_bootstrap_task, "net_sync", 8192, nullptr, 4, &s_net_sync_task, 1);
 }
 
 bool net_client_is_wifi_ready(void)
@@ -270,6 +274,7 @@ void net_client_suspend_for_sleep(void)
 {
     s_suspended_for_sleep = true;
     s_wifi_up = false;
+    debug_http_stop();
     app_state_set_wifi(false, "", 0);
     app_state_set_backend(s_resolved_label, false);
     esp_wifi_stop();

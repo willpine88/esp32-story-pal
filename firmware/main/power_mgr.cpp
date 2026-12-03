@@ -48,12 +48,14 @@ RTC_DATA_ATTR uint32_t s_rtc_sleep_reason = kRtcReasonNone;
 enum PowerReqKind {
     REQ_NONE = 0,
     REQ_SLEEP,
+    REQ_SLEEP_TEST,
     REQ_POWEROFF,
     REQ_CRITICAL_OFF,
 };
 
 TaskHandle_t s_power_task = nullptr;
 std::atomic<int> s_req_kind{REQ_NONE};
+std::atomic<int> s_req_test_sec{10};
 char s_req_reason[32] = {};
 bool s_woke_from_deep_sleep = false;
 
@@ -157,18 +159,25 @@ void enter_deep_sleep_poweroff(const char *reason, bool is_critical)
     gpio_set_direction(BSP_AUDIO_PA, GPIO_MODE_OUTPUT);
     gpio_set_level(BSP_AUDIO_PA, 0);
 
-    if (bsp_display_lock(3000)) {
-        bsp_display_sleep(true);
-        /* Keep lock held through powerdown so LVGL cannot touch QSPI. */
-    } else {
+    /* Do NOT hold bsp_display_lock() here: bsp_display_sleep(true) pauses LVGL,
+     * puts ST77916 into DISPOFF+SLPIN, frees SPI2, and holds LCD pins cleanly. */
+    if (bsp_display_sleep(true) != ESP_OK) {
         bsp_display_backlight_off();
     }
 
     net_client_suspend_for_sleep();
 
-    /* Hold PA and backlight pins LOW during deep sleep to avoid floating leakage. */
+    /* Hold PA, backlight, and touch RST LOW during deep sleep to minimize leakage
+     * (deep sleep wakes only on BOOT GPIO0, so touch stays in reset). */
+    gpio_hold_dis(BSP_TOUCH_RST);
+    gpio_set_direction(BSP_TOUCH_RST, GPIO_MODE_OUTPUT);
+    gpio_set_level(BSP_TOUCH_RST, 0);
+    gpio_hold_en(BSP_TOUCH_RST);
+
     gpio_set_level(BSP_AUDIO_PA, 0);
     gpio_hold_en(BSP_AUDIO_PA);
+    gpio_hold_dis(BSP_LCD_BACKLIGHT);
+    gpio_set_direction(BSP_LCD_BACKLIGHT, GPIO_MODE_OUTPUT);
     gpio_set_level(BSP_LCD_BACKLIGHT, 0);
     gpio_hold_en(BSP_LCD_BACKLIGHT);
 
@@ -189,9 +198,10 @@ void enter_deep_sleep_poweroff(const char *reason, bool is_critical)
     esp_deep_sleep_start();
 }
 
-void enter_light_sleep_loop(const char *reason)
+void enter_light_sleep_loop(const char *reason, int debug_timer_sec)
 {
-    ESP_LOGI(TAG, "Entering Light Sleep (Ngủ, reason=%s)", reason ? reason : "-");
+    ESP_LOGI(TAG, "Entering Light Sleep (Ngủ, reason=%s, debug_timer=%ds)",
+             reason ? reason : "-", debug_timer_sec);
 
     power_state_t pwr = {};
     app_state_get_power(&pwr);
@@ -204,17 +214,23 @@ void enter_light_sleep_loop(const char *reason)
     if (net_client_is_wifi_ready()) {
         net_client_post_power_event("sleep", "sleeping", reason ? reason : "manual", 0, 0);
     }
-    vTaskDelay(pdMS_TO_TICKS(1100));
+    vTaskDelay(pdMS_TO_TICKS(debug_timer_sec > 0 ? 450 : 1100));
 
     audio_player_stop_sync();
     gpio_set_direction(BSP_AUDIO_PA, GPIO_MODE_OUTPUT);
     gpio_set_level(BSP_AUDIO_PA, 0);
+    gpio_hold_en(BSP_AUDIO_PA);
 
-    bool disp_locked = bsp_display_lock(3000);
-    bsp_display_sleep(true);
+    /* Tear down LCD/QSPI/LVGL cleanly without holding bsp_display_lock(). */
+    esp_err_t sleep_disp_err = bsp_display_sleep(true);
+    if (sleep_disp_err != ESP_OK) {
+        ESP_LOGW(TAG, "bsp_display_sleep(true) returned %s", esp_err_to_name(sleep_disp_err));
+    }
     net_client_suspend_for_sleep();
 
-    /* Configure GPIO wakeup on CST816S touch INT (GPIO4) and BOOT button (GPIO0). */
+    /* Disable CPU GPIO interrupt on BSP_TOUCH_INT before switching it to LOW_LEVEL
+     * wakeup (prevents level-triggered ISR storms; restored to NEGEDGE on wake). */
+    gpio_intr_disable(BSP_TOUCH_INT);
     gpio_set_direction(BSP_BUTTON_BOOT, GPIO_MODE_INPUT);
     gpio_set_pull_mode(BSP_BUTTON_BOOT, GPIO_PULLUP_ONLY);
     gpio_set_direction(BSP_TOUCH_INT, GPIO_MODE_INPUT);
@@ -232,8 +248,11 @@ void enter_light_sleep_loop(const char *reason)
         gpio_wakeup_enable(BSP_BUTTON_BOOT, GPIO_INTR_LOW_LEVEL);
         gpio_wakeup_enable(BSP_TOUCH_INT, GPIO_INTR_LOW_LEVEL);
         esp_sleep_enable_gpio_wakeup();
-        /* Wake silently every 5 min to check battery for over-discharge protection. */
-        esp_sleep_enable_timer_wakeup(300ULL * 1000000ULL);
+        /* Normal sleep checks battery every 5 min; debug sleep-test wakes after debug_timer_sec. */
+        uint64_t timer_us = (debug_timer_sec > 0)
+                                ? (uint64_t)debug_timer_sec * 1000000ULL
+                                : 300ULL * 1000000ULL;
+        esp_sleep_enable_timer_wakeup(timer_us);
 
         esp_err_t err = esp_light_sleep_start();
         esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
@@ -257,6 +276,10 @@ void enter_light_sleep_loop(const char *reason)
         }
 
         if (cause == ESP_SLEEP_WAKEUP_TIMER) {
+            if (debug_timer_sec > 0) {
+                wake_reason = "debug_timer";
+                break;
+            }
             /* Silent periodic battery check passed; stay asleep with LCD/Wi-Fi off. */
             continue;
         }
@@ -268,14 +291,17 @@ void enter_light_sleep_loop(const char *reason)
     int sleep_dur_sec = (int)((esp_timer_get_time() - sleep_started_us) / 1000000LL);
     gpio_wakeup_disable(BSP_BUTTON_BOOT);
     gpio_wakeup_disable(BSP_TOUCH_INT);
+    gpio_hold_dis(BSP_AUDIO_PA);
+    gpio_set_direction(BSP_AUDIO_PA, GPIO_MODE_OUTPUT);
+    gpio_set_level(BSP_AUDIO_PA, 0);
 
     if (escalate_critical) {
-        if (disp_locked) bsp_display_unlock();
         enter_deep_sleep_poweroff("critical_in_sleep", true);
         return;
     }
 
-    /* Fast resume to Home face! */
+    /* Update app state to IDLE BEFORE resuming LVGL so ui_tick() renders the Home face
+     * while the backlight is still held dark, then turns backlight on after QSPI drain. */
     pwr.mode = POWER_MODE_AWAKE;
     pwr.transition_kind = POWER_TRANSITION_NONE;
     pwr.last_sleep_avg_ma = measured_sleep_ma;
@@ -284,18 +310,26 @@ void enter_light_sleep_loop(const char *reason)
     app_state_touch_activity();
     s_last_activity_us = esp_timer_get_time();
 
-    bsp_display_sleep(false);
     battery_state_t bat_now;
     app_state_get_battery(&bat_now);
     int wake_bright = power_policy_is_on_battery(&bat_now) ? 55 : 88;
-    bsp_display_brightness_set(wake_bright);
-    if (disp_locked) bsp_display_unlock();
+    esp_err_t wake_disp_err = bsp_display_wake_and_show(wake_bright);
+    bsp_display_wake_diag_t diag = {};
+    bsp_display_get_wake_diag(&diag);
 
-    ESP_LOGI(TAG, "Woke from Light Sleep (%s) after %ds (sleep avg=%dmA)",
-             wake_reason, sleep_dur_sec, measured_sleep_ma);
+    ESP_LOGI(TAG, "Woke from Light Sleep (%s) after %ds (sleep avg=%dmA, disp=%s, id_ok=%d, flush=%d, touch=%d)",
+             wake_reason, sleep_dur_sec, measured_sleep_ma,
+             esp_err_to_name(wake_disp_err), (int)diag.panel_id_ok,
+             (int)diag.flush_ok, (int)diag.touch_ok);
 
-    /* Reconnect Wi-Fi in background and queue wake report for backend. */
-    utf8_copy(s_pending_wake_reason, sizeof(s_pending_wake_reason), wake_reason);
+    /* Pack compact wake + display/touch self-test summary into <=31-char backend reason. */
+    snprintf(s_pending_wake_reason, sizeof(s_pending_wake_reason), "%s:d%d%d%d%d,t%d",
+             wake_reason,
+             diag.panel_id_ok ? 1 : 0,
+             diag.panel_reinit_ok ? 1 : 0,
+             diag.flush_ok ? 1 : 0,
+             diag.backlight_ok ? 1 : 0,
+             diag.touch_ok ? 1 : 0);
     s_pending_sleep_dur_sec = sleep_dur_sec;
     s_pending_sleep_avg_ma = measured_sleep_ma;
     s_pending_wake_report = true;
@@ -316,10 +350,17 @@ void power_mgr_task(void *)
     power_mode_t last_reported_pm = POWER_MODE_AWAKE;
 
     while (true) {
-        /* 1. Handle explicit manual Sleep / Power Off requests immediately. */
+        /* 1. Handle explicit manual Sleep / Power Off / Debug Sleep-Test requests immediately. */
         int req = s_req_kind.exchange(REQ_NONE);
         if (req == REQ_SLEEP) {
-            enter_light_sleep_loop(s_req_reason[0] ? s_req_reason : "manual");
+            enter_light_sleep_loop(s_req_reason[0] ? s_req_reason : "manual", 0);
+            continue;
+        }
+        if (req == REQ_SLEEP_TEST) {
+            int sec = s_req_test_sec.load();
+            if (sec < 5) sec = 5;
+            if (sec > 60) sec = 60;
+            enter_light_sleep_loop("debug_test", sec);
             continue;
         }
         if (req == REQ_POWEROFF || req == REQ_CRITICAL_OFF) {
@@ -401,7 +442,7 @@ void power_mgr_task(void *)
             }
 
             if (want_auto_sleep) {
-                enter_light_sleep_loop("inactivity");
+                enter_light_sleep_loop("inactivity", 0);
                 continue;
             }
         }
@@ -412,12 +453,21 @@ void power_mgr_task(void *)
 
 } // namespace
 
-void power_mgr_early_boot_guard(void)
+void power_mgr_release_sleep_holds(void)
 {
-    /* Release deep-sleep GPIO holds if waking from deep sleep. */
+    /* Release all RTC GPIO holds that may persist across deep sleep before any
+     * audio, LCD, or touch driver configures these pins. */
     gpio_hold_dis(BSP_AUDIO_PA);
     gpio_hold_dis(BSP_LCD_BACKLIGHT);
+    gpio_hold_dis(BSP_LCD_RST);
+    gpio_hold_dis(BSP_LCD_CS);
+    gpio_hold_dis(BSP_TOUCH_RST);
     rtc_gpio_deinit(BSP_BUTTON_BOOT);
+}
+
+void power_mgr_early_boot_guard(void)
+{
+    power_mgr_release_sleep_holds();
 
     esp_sleep_wakeup_cause_t cause = esp_sleep_get_wakeup_cause();
     if (cause == ESP_SLEEP_WAKEUP_UNDEFINED) {
@@ -454,10 +504,17 @@ void power_mgr_early_boot_guard(void)
             bsp_display_brightness_set(15);
             vTaskDelay(pdMS_TO_TICKS(2500));
 
-            if (bsp_display_lock(2000)) bsp_display_sleep(true);
+            /* Call without bsp_display_lock() held. */
+            bsp_display_sleep(true);
+            gpio_hold_dis(BSP_TOUCH_RST);
+            gpio_set_direction(BSP_TOUCH_RST, GPIO_MODE_OUTPUT);
+            gpio_set_level(BSP_TOUCH_RST, 0);
+            gpio_hold_en(BSP_TOUCH_RST);
             gpio_set_direction(BSP_AUDIO_PA, GPIO_MODE_OUTPUT);
             gpio_set_level(BSP_AUDIO_PA, 0);
             gpio_hold_en(BSP_AUDIO_PA);
+            gpio_hold_dis(BSP_LCD_BACKLIGHT);
+            gpio_set_direction(BSP_LCD_BACKLIGHT, GPIO_MODE_OUTPUT);
             gpio_set_level(BSP_LCD_BACKLIGHT, 0);
             gpio_hold_en(BSP_LCD_BACKLIGHT);
             wait_pins_released(false, 1500);
@@ -500,6 +557,22 @@ void power_mgr_request_sleep(const char *reason)
     utf8_copy(s_req_reason, sizeof(s_req_reason), reason ? reason : "manual");
     s_req_kind.store(REQ_SLEEP);
     if (s_power_task) xTaskNotifyGive(s_power_task);
+}
+
+bool power_mgr_request_sleep_test(int wake_sec)
+{
+    app_mode_t m = app_state_get_mode();
+    if (m == APP_MODE_PLAYING || m == APP_MODE_LISTENING || m == APP_MODE_THINKING ||
+        m == APP_MODE_OTA || m == APP_MODE_POWER_TRANSITION || audio_player_is_active()) {
+        return false;
+    }
+    if (wake_sec < 5) wake_sec = 5;
+    if (wake_sec > 60) wake_sec = 60;
+    s_req_test_sec.store(wake_sec);
+    utf8_copy(s_req_reason, sizeof(s_req_reason), "debug_test");
+    s_req_kind.store(REQ_SLEEP_TEST);
+    if (s_power_task) xTaskNotifyGive(s_power_task);
+    return true;
 }
 
 void power_mgr_request_poweroff(const char *reason, bool is_critical)

@@ -2,6 +2,7 @@
 #include "bsp/touch.h"
 #include "bsp_board_internal.h"
 
+#include <string.h>
 #include "esp_check.h"
 #include "esp_log.h"
 #include "esp_vfs_fat.h"
@@ -23,8 +24,12 @@ static lv_display_t *display;
 static lv_indev_t *input;
 static bool backlight_ready, display_started, port_initialized;
 static bool backlight_released;
+static bool display_sleeping;
 static int brightness = CONFIG_BSP_LCD_BRIGHTNESS;
 static int display_rotation_deg = 0;
+static bool last_panel_id_ok = false;
+static uint8_t last_panel_id[4] = {};
+static bsp_display_wake_diag_t last_wake_diag = {};
 static SemaphoreHandle_t sd_mutex;
 static sdmmc_card_t *sdcard;
 static unsigned sd_leases;
@@ -351,6 +356,10 @@ esp_err_t bsp_display_brightness_init(void)
 esp_err_t bsp_display_brightness_set(int percent)
 {
     if (percent < 0 || percent > 100) return ESP_ERR_INVALID_ARG;
+    if (display_sleeping) {
+        brightness = percent;
+        return ESP_OK;
+    }
     if (!backlight_ready) return ESP_ERR_INVALID_STATE;
     const int duty = backlight_released ? percent * 1023 / 100 : 0;
     ESP_RETURN_ON_ERROR(ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, duty), TAG, "Backlight duty");
@@ -1235,7 +1244,13 @@ esp_err_t bsp_display_new(const bsp_display_config_t *config, esp_lcd_panel_hand
         uint8_t id[4] = {};
         const int command = (0x0B << 24) | (0x04 << 8);
         const esp_err_t id_result = esp_lcd_panel_io_rx_param(new_io, command, id, sizeof(id));
-        if (id_result != ESP_OK) ESP_LOGW(TAG, "LCD ID read: %s; using driver default table", esp_err_to_name(id_result));
+        last_panel_id_ok = (id_result == ESP_OK);
+        memcpy(last_panel_id, id, sizeof(last_panel_id));
+        if (id_result != ESP_OK) {
+            ESP_LOGW(TAG, "LCD ID read: %s; using driver default table", esp_err_to_name(id_result));
+        } else {
+            ESP_LOGI(TAG, "ST77916 panel ID: %02X %02X %02X %02X", id[0], id[1], id[2], id[3]);
+        }
         ESP_RETURN_ON_ERROR(esp_lcd_panel_io_del(new_io), TAG, "LCD ID IO cleanup");
         new_io = nullptr;
         io.pclk_hz = CONFIG_BSP_LCD_SPI_CLOCK_HZ;
@@ -1364,6 +1379,23 @@ lv_display_t *bsp_display_start_with_config(const bsp_display_cfg_t *cfg)
     bsp_board_status.display = esp_lv_adapter_start();
     if (bsp_board_status.display != ESP_OK) goto failed;
     display_started = true;
+    last_wake_diag = {};
+    last_wake_diag.last_wake_ok = true;
+    last_wake_diag.panel_id_ok = last_panel_id_ok;
+    memcpy(last_wake_diag.panel_id, last_panel_id, sizeof(last_wake_diag.panel_id));
+    last_wake_diag.panel_reinit_ok = true;
+    last_wake_diag.lv_recover_ok = true;
+    last_wake_diag.flush_ok = true;
+    last_wake_diag.backlight_ok = true;
+    last_wake_diag.touch_ok = (touch != nullptr);
+    if (touch_io) {
+        uint8_t cid = 0;
+        if (esp_lcd_panel_io_rx_param(touch_io, 0xA7, &cid, 1) == ESP_OK) {
+            last_wake_diag.touch_chip_id = cid;
+        }
+    }
+    last_wake_diag.rotation_deg = display_rotation_deg;
+    last_wake_diag.brightness_pct = brightness;
     ESP_LOGI(TAG, "ST77916 %dx%d RGB565; LVGL %d.%d.%d, esp_lvgl_adapter, two draw buffers",
              BSP_LCD_H_RES, BSP_LCD_V_RES, LVGL_VERSION_MAJOR, LVGL_VERSION_MINOR, LVGL_VERSION_PATCH);
     return display;
@@ -1385,7 +1417,7 @@ failed:
 lv_display_t *bsp_display_get(void) { return display; }
 lv_indev_t *bsp_display_get_input_dev(void) { return input; }
 esp_lcd_touch_handle_t bsp_touch_get_handle(void) { return touch; }
-esp_err_t bsp_display_set_rotation_deg(int degrees)
+static esp_err_t apply_panel_rotation_hw(int degrees)
 {
     bool swap_xy = false;
     bool mirror_x = false;
@@ -1439,13 +1471,20 @@ esp_err_t bsp_display_set_rotation_deg(int degrees)
     }
 
     display_rotation_deg = degrees;
-    if (display) {
+    ESP_LOGI(TAG, "Hardware display & touch rotation set to %d deg CW (swap_xy=%d mirror_x=%d mirror_y=%d)",
+             degrees, (int)swap_xy, (int)mirror_x, (int)mirror_y);
+    return ESP_OK;
+}
+
+esp_err_t bsp_display_set_rotation_deg(int degrees)
+{
+    esp_err_t ret = apply_panel_rotation_hw(degrees);
+    if (ret != ESP_OK) return ret;
+    last_wake_diag.rotation_deg = degrees;
+    if (display && !display_sleeping) {
         lv_obj_t *scr = lv_display_get_screen_active(display);
         if (scr) lv_obj_invalidate(scr);
     }
-
-    ESP_LOGI(TAG, "Hardware display & touch rotation set to %d deg CW (swap_xy=%d mirror_x=%d mirror_y=%d)",
-             degrees, (int)swap_xy, (int)mirror_x, (int)mirror_y);
     return ESP_OK;
 }
 
@@ -1454,36 +1493,198 @@ int bsp_display_get_rotation_deg(void)
     return display_rotation_deg;
 }
 
+static void recover_touch_after_sleep(bool *ok_out, uint8_t *chip_id_out)
+{
+    bool ok = false;
+    uint8_t cid = 0;
+
+    gpio_hold_dis(BSP_TOUCH_RST);
+    gpio_set_direction(BSP_TOUCH_RST, GPIO_MODE_OUTPUT);
+    gpio_set_level(BSP_TOUCH_RST, 1);
+
+    if (touch_io) {
+        if (esp_lcd_panel_io_rx_param(touch_io, 0xA7, &cid, 1) == ESP_OK && cid != 0 && cid != 0xFF) {
+            ok = true;
+        } else {
+            /* CST816S enters I2C standby when untouched (e.g. timer/BOOT wake).
+             * Pulse RST to wake and verify I2C communication cleanly. */
+            gpio_set_level(BSP_TOUCH_RST, 0);
+            vTaskDelay(pdMS_TO_TICKS(10));
+            gpio_set_level(BSP_TOUCH_RST, 1);
+            vTaskDelay(pdMS_TO_TICKS(60));
+            if (esp_lcd_panel_io_rx_param(touch_io, 0xA7, &cid, 1) == ESP_OK && cid != 0 && cid != 0xFF) {
+                ok = true;
+            }
+        }
+    }
+
+    /* Restore NEGEDGE GPIO interrupt required by esp_lv_adapter touch IRQ mode
+     * (gpio_wakeup_enable overwrites intr_type to LOW_LEVEL). */
+    gpio_set_direction(BSP_TOUCH_INT, GPIO_MODE_INPUT);
+    gpio_set_pull_mode(BSP_TOUCH_INT, GPIO_PULLUP_ONLY);
+    gpio_set_intr_type(BSP_TOUCH_INT, GPIO_INTR_NEGEDGE);
+    gpio_intr_enable(BSP_TOUCH_INT);
+
+    if (ok_out) *ok_out = ok;
+    if (chip_id_out) *chip_id_out = cid;
+    ESP_LOGI(TAG, "CST816S wake recovery: ok=%d chip_id=0x%02X", (int)ok, (unsigned)cid);
+}
+
 esp_err_t bsp_display_sleep(bool enter_sleep)
 {
-    if (!panel || !lcd_io) return ESP_ERR_INVALID_STATE;
-    if (enter_sleep) {
-        bsp_display_backlight_off();
-        /* Drain any in-flight QSPI DMA transfer before issuing DISPOFF + SLPIN. */
-        esp_lcd_panel_io_tx_param(lcd_io, -1, nullptr, 0);
-        esp_err_t ret = esp_lcd_panel_disp_on_off(panel, false);
-        if (ret != ESP_OK) return ret;
-        /* ST77916 QSPI write command opcode (0x02) + SLPIN (0x10). */
-        const int cmd_slpin = (0x02 << 24) | (0x10 << 8);
-        ret = esp_lcd_panel_io_tx_param(lcd_io, cmd_slpin, nullptr, 0);
-        vTaskDelay(pdMS_TO_TICKS(10));
+    if (!enter_sleep) {
+        return bsp_display_wake_and_show(brightness);
+    }
+    if (display_sleeping) return ESP_OK;
+    if (!display_started || !display || !panel || !lcd_io) return ESP_ERR_INVALID_STATE;
+
+    /* 1. Force backlight strictly off and stop LEDC before touching panel or LVGL. */
+    backlight_released = false;
+    if (backlight_ready) {
+        ledc_set_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 0);
+        ledc_update_duty(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1);
+        ledc_stop(LEDC_LOW_SPEED_MODE, LEDC_CHANNEL_1, 0);
+    }
+    gpio_set_direction(BSP_LCD_BACKLIGHT, GPIO_MODE_OUTPUT);
+    gpio_set_level(BSP_LCD_BACKLIGHT, 0);
+
+    /* 2. Pause LVGL worker, wait for all pending QSPI DMA flushes, and detach panel. */
+    esp_err_t ret = esp_lv_adapter_sleep_prepare();
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "esp_lv_adapter_sleep_prepare failed: %s", esp_err_to_name(ret));
         return ret;
     }
 
-    /* Wake: ST77916 QSPI SLPOUT (0x11) requires 120 ms before DISPON. */
-    const int cmd_slpout = (0x02 << 24) | (0x11 << 8);
-    esp_err_t ret = esp_lcd_panel_io_tx_param(lcd_io, cmd_slpout, nullptr, 0);
-    if (ret != ESP_OK) return ret;
-    vTaskDelay(pdMS_TO_TICKS(120));
+    /* 3. Put ST77916 into DISPOFF (0x28) + SLPIN (0x10). */
+    esp_lcd_panel_io_tx_param(lcd_io, -1, nullptr, 0);
+    esp_lcd_panel_disp_on_off(panel, false);
+    const int cmd_slpin = (0x02 << 24) | (0x10 << 8);
+    esp_lcd_panel_io_tx_param(lcd_io, cmd_slpin, nullptr, 0);
+    vTaskDelay(pdMS_TO_TICKS(15));
+
+    /* 4. Tear down panel, QSPI IO, and SPI2_HOST completely so light sleep cannot
+     *    leave stale SPI/GDMA/ISR state behind. */
+    esp_lcd_panel_del(panel);
+    panel = nullptr;
+    esp_lcd_panel_io_del(lcd_io);
+    lcd_io = nullptr;
+    spi_bus_free(BSP_LCD_SPI_HOST);
+
+    /* 5. Hold LCD & touch reset pins at deterministic levels across sleep. */
+    gpio_config_t hold_cfg = {};
+    hold_cfg.pin_bit_mask = (1ULL << BSP_LCD_RST) | (1ULL << BSP_LCD_CS) |
+                            (1ULL << BSP_LCD_BACKLIGHT) | (1ULL << BSP_TOUCH_RST);
+    hold_cfg.mode = GPIO_MODE_OUTPUT;
+    gpio_config(&hold_cfg);
+    gpio_set_level(BSP_LCD_RST, 1);       /* Keep ST77916 calmly in SLPIN */
+    gpio_set_level(BSP_LCD_CS, 1);        /* Deselect QSPI CS */
+    gpio_set_level(BSP_LCD_BACKLIGHT, 0); /* Keep backlight dark */
+    gpio_set_level(BSP_TOUCH_RST, 1);     /* Keep CST816S alive for touch-wake */
+    gpio_hold_en(BSP_LCD_RST);
+    gpio_hold_en(BSP_LCD_CS);
+    gpio_hold_en(BSP_LCD_BACKLIGHT);
+    gpio_hold_en(BSP_TOUCH_RST);
+
+    backlight_ready = false;
+    display_sleeping = true;
+    ESP_LOGI(TAG, "Display prepared for sleep (LVGL paused, ST77916 SLPIN, SPI2 freed, pins held)");
+    return ESP_OK;
+}
+
+esp_err_t bsp_display_wake_and_show(int target_brightness_pct)
+{
+    if (!display_sleeping) {
+        if (target_brightness_pct >= 0 && target_brightness_pct <= 100) {
+            bsp_display_brightness_set(target_brightness_pct);
+        }
+        return ESP_OK;
+    }
+
+    bsp_display_wake_diag_t diag = {};
+    diag.wake_count = last_wake_diag.wake_count + 1;
+
+    /* 1. Release sleep GPIO holds before re-initializing peripherals. */
+    gpio_hold_dis(BSP_LCD_RST);
+    gpio_hold_dis(BSP_LCD_CS);
+    gpio_hold_dis(BSP_LCD_BACKLIGHT);
+
+    /* 2. Recover CST816S touch while LVGL worker is still paused (race-free I2C). */
+    recover_touch_after_sleep(&diag.touch_ok, &diag.touch_chip_id);
+
+    /* 3. Re-init LEDC (held dark at 0%), SPI2_HOST + GDMA, QSPI IO, ST77916 hardware
+     *    reset (GPIO3), ID read, and full 150-register vendor init table. */
+    backlight_ready = false;
+    backlight_released = false;
+    bsp_display_config_t disp_cfg = {};
+    esp_err_t ret = bsp_display_new(&disp_cfg, &panel, &lcd_io);
+    diag.panel_id_ok = last_panel_id_ok;
+    memcpy(diag.panel_id, last_panel_id, sizeof(diag.panel_id));
+    if (ret != ESP_OK || !panel || !lcd_io) {
+        ESP_LOGE(TAG, "Display wake re-init failed: %s", esp_err_to_name(ret));
+        last_wake_diag = diag;
+        return ret != ESP_OK ? ret : ESP_FAIL;
+    }
+    diag.panel_reinit_ok = true;
+
+    /* 4. Re-apply saved hardware MADCTL & touch rotation, ensure DISPON. */
+    ret = apply_panel_rotation_hw(display_rotation_deg);
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "Re-apply rotation %d deg failed: %s", display_rotation_deg, esp_err_to_name(ret));
+    }
     ret = esp_lcd_panel_disp_on_off(panel, true);
-    if (ret != ESP_OK) return ret;
-    if (display) {
+    if (ret != ESP_OK) {
+        ESP_LOGW(TAG, "esp_lcd_panel_disp_on_off(true) failed: %s", esp_err_to_name(ret));
+    }
+
+    /* 5. Re-bind new panel + QSPI IO into esp_lv_adapter (re-registers DMA
+     *    on_color_trans_done ISR callback and resumes LVGL worker). */
+    ret = esp_lv_adapter_sleep_recover(display, panel, lcd_io);
+    if (ret != ESP_OK) {
+        ESP_LOGE(TAG, "esp_lv_adapter_sleep_recover failed: %s", esp_err_to_name(ret));
+        last_wake_diag = diag;
+        return ret;
+    }
+    diag.lv_recover_ok = true;
+    display_sleeping = false;
+
+    /* 6. Let ui_tick() apply the awake Home face, then force a full synchronous
+     *    redraw + QSPI DMA drain BEFORE turning backlight on (zero flicker/ghosting). */
+    vTaskDelay(pdMS_TO_TICKS(60));
+    if (target_brightness_pct >= 0 && target_brightness_pct <= 100) {
+        brightness = target_brightness_pct;
+    }
+    if (bsp_display_lock(3000)) {
         lv_obj_t *scr = lv_display_get_screen_active(display);
         if (scr) lv_obj_invalidate(scr);
         lv_refr_now(display);
-        esp_lcd_panel_io_tx_param(lcd_io, -1, nullptr, 0);
+        esp_err_t drain_ret = esp_lcd_panel_io_tx_param(lcd_io, -1, nullptr, 0);
+        diag.flush_ok = (drain_ret == ESP_OK);
+        backlight_released = true;
+        esp_err_t bl_ret = bsp_display_brightness_set(brightness);
+        diag.backlight_ok = (bl_ret == ESP_OK);
+        bsp_display_unlock();
     }
-    return ESP_OK;
+
+    diag.rotation_deg = display_rotation_deg;
+    diag.brightness_pct = brightness;
+    diag.last_wake_ok = diag.panel_reinit_ok && diag.lv_recover_ok && diag.flush_ok && diag.backlight_ok;
+    last_wake_diag = diag;
+
+    ESP_LOGI(TAG, "Display wake #%lu complete: ok=%d id=%02X%02X%02X%02X(ok=%d) reinit=%d lv=%d flush=%d bl=%d(%d%%) touch=%d(0x%02X) rot=%d",
+             (unsigned long)diag.wake_count, (int)diag.last_wake_ok,
+             diag.panel_id[0], diag.panel_id[1], diag.panel_id[2], diag.panel_id[3],
+             (int)diag.panel_id_ok, (int)diag.panel_reinit_ok, (int)diag.lv_recover_ok,
+             (int)diag.flush_ok, (int)diag.backlight_ok, diag.brightness_pct,
+             (int)diag.touch_ok, (unsigned)diag.touch_chip_id, diag.rotation_deg);
+    return diag.last_wake_ok ? ESP_OK : ESP_FAIL;
+}
+
+void bsp_display_get_wake_diag(bsp_display_wake_diag_t *out)
+{
+    if (!out) return;
+    *out = last_wake_diag;
+    out->rotation_deg = display_rotation_deg;
+    out->brightness_pct = brightness;
 }
 
 void bsp_display_rotate(lv_display_t *disp, lv_disp_rotation_t rotation)

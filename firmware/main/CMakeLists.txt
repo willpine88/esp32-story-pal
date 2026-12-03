@@ -6,6 +6,7 @@ idf_component_register(
         "audio_player.cpp"
         "battery_mgr.cpp"
         "power_mgr.cpp"
+        "debug_http.cpp"
         "net_client.cpp"
         "mission_mgr.cpp"
         "time_of_day.cpp"
@@ -25,6 +26,7 @@ idf_component_register(
         esp_event
         nvs_flash
         esp_http_client
+        esp_http_server
         app_update
         mbedtls
         json

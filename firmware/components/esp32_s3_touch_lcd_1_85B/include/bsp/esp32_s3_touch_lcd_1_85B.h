@@ -117,9 +117,28 @@ void bsp_display_rotate(lv_display_t *disp, lv_disp_rotation_t rotation);
  * CST816S touch coordinate transform. Caller must hold bsp_display_lock(). */
 esp_err_t bsp_display_set_rotation_deg(int degrees);
 int bsp_display_get_rotation_deg(void);
-/* Put ST77916 panel + backlight into low-power sleep (DISPOFF + SLPIN) or wake (SLPOUT + DISPON).
- * Caller must hold bsp_display_lock(). */
+/* Diagnostics captured on the most recent display init / sleep-wake recovery. */
+typedef struct {
+    uint32_t wake_count;
+    bool last_wake_ok;
+    bool panel_id_ok;
+    uint8_t panel_id[4];
+    bool panel_reinit_ok;
+    bool lv_recover_ok;
+    bool flush_ok;
+    bool backlight_ok;
+    bool touch_ok;
+    uint8_t touch_chip_id;
+    int rotation_deg;
+    int brightness_pct;
+} bsp_display_wake_diag_t;
+
+/* Put ST77916 panel + QSPI + LVGL + backlight into low-power sleep (DISPOFF + SLPIN + bus teardown + pin holds)
+ * or fully re-initialize and recover them on wake.
+ * IMPORTANT: Caller must NOT hold bsp_display_lock() when calling these functions. */
 esp_err_t bsp_display_sleep(bool enter_sleep);
+esp_err_t bsp_display_wake_and_show(int target_brightness_pct);
+void bsp_display_get_wake_diag(bsp_display_wake_diag_t *out);
 
 #ifdef __cplusplus
 }
