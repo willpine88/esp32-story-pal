@@ -508,4 +508,27 @@ def test_device_battery_telemetry_and_history(tmp_path: Path) -> None:
     assert len(b4["power_events"]) == 2
     assert b4["power_events"][0]["event"] == "wake"
     assert b4["power_events"][1]["event"] == "sleep"
+
+    boot_reason = "rst=DEEPSLEEP wc=EXT1 prev=ds_man ws=0x1C b=3 seq=2 tc=1"
+    r_boot = client.post(
+        "/api/device/power_event",
+        json={
+            "event": "boot",
+            "power_mode": "awake",
+            "reason": boot_reason,
+            "fw": "0.8.8",
+            "bat_present": True,
+            "bat_pct": 84,
+            "bat_mv": 4050,
+            "bat_ma": -70,
+        },
+        headers=headers,
+    )
+    assert r_boot.status_code == 200
+    assert r_boot.json()["event"] == "boot"
+    assert r_boot.json()["reason"] == boot_reason
+    b5 = client.get("/api/parent/device/battery").json()
+    assert b5["current"]["last_power_event"] == "boot"
+    assert b5["power_events"][0]["event"] == "boot"
+    assert b5["power_events"][0]["reason"] == boot_reason
     app.state.storage.close()

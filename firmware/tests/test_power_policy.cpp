@@ -1,6 +1,7 @@
 /* SPDX-License-Identifier: Apache-2.0
  * Host unit tests for firmware/main/power_policy.h. */
 #include <cstdio>
+#include <string>
 #include "power_policy.h"
 
 namespace {
@@ -125,6 +126,29 @@ void test_critical_cutoff_and_wake_lockout()
     CHECK(!power_policy_should_refuse_wake(&bat_ok), "10% / 3.62V allows full wake");
 }
 
+void test_rtc_breadcrumb_crc_and_states()
+{
+    power_rtc_breadcrumb_t bc = {};
+    CHECK(!power_bc_is_valid(&bc), "zeroed RTC memory must fail CRC check");
+
+    power_bc_init(&bc);
+    CHECK(power_bc_is_valid(&bc), "initialized breadcrumb must pass CRC");
+    CHECK(bc.boot_count == 0 && bc.last_state == PM_BC_NONE, "initial values clean");
+
+    bc.boot_count = 3;
+    bc.last_state = PM_BC_DS_MANUAL;
+    bc.wake_sources_armed = POWER_WAKE_BIT_EXT0_BOOT | POWER_WAKE_BIT_EXT1_TOUCH | POWER_WAKE_BIT_TIMER;
+    bc.sleep_seq = 5;
+    bc.timer_checks = 2;
+    power_bc_seal(&bc);
+    CHECK(power_bc_is_valid(&bc), "sealed breadcrumb must pass CRC");
+    CHECK(std::string(power_bc_state_name(bc.last_state)) == "ds_man", "state name matches");
+
+    /* Single-bit corruption in RTC RAM must invalidate breadcrumb */
+    bc.sleep_seq ^= 1u;
+    CHECK(!power_bc_is_valid(&bc), "corrupted breadcrumb must fail CRC");
+}
+
 } // namespace
 
 int main()
@@ -133,6 +157,7 @@ int main()
     test_battery_inactivity_dim_and_auto_sleep();
     test_story_and_tasks_block_battery_dim_and_sleep();
     test_critical_cutoff_and_wake_lockout();
+    test_rtc_breadcrumb_crc_and_states();
     if (g_failures == 0) {
         std::printf("ALL POWER POLICY TESTS PASSED\n");
         return 0;

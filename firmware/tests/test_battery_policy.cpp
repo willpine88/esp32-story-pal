@@ -155,6 +155,20 @@ void test_low_and_critical_policy_never_interrupts_story_for_low()
     CHECK(!act_chg.block_new_stories && !act_chg.block_ota, "charging lifts blocks");
 }
 
+void test_post_sleep_zero_current_on_battery_not_charging()
+{
+    battery_policy_ctx_t ctx;
+    battery_policy_init(&ctx);
+
+    /* Right after waking from 5h light sleep on battery: 84%, 4073 mV, avg=0 mA, DSG=0.
+     * Must stay on battery (not falsely reported as USB charging). */
+    auto s_wake = make_sample(84, 4073, 0, 0x0008, 10);
+    battery_policy_ingest(&ctx, &s_wake);
+    CHECK(!ctx.state.charging && !ctx.state.usb_present,
+          "resting 84%/4073mV/0mA after light sleep must not classify as charging");
+    CHECK(ctx.state.level == BATTERY_LEVEL_NORMAL, "level must be NORMAL");
+}
+
 } // namespace
 
 int main()
@@ -163,6 +177,7 @@ int main()
     test_smoothing_eliminates_1pct_jitter();
     test_charging_and_full_detection();
     test_low_and_critical_policy_never_interrupts_story_for_low();
+    test_post_sleep_zero_current_on_battery_not_charging();
     if (g_failures == 0) {
         std::printf("ALL BATTERY POLICY TESTS PASSED\n");
         return 0;

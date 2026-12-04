@@ -196,7 +196,9 @@ static inline void battery_policy_ingest(battery_policy_ctx_t *ctx, const batter
                 ctx->ema_pct = 100.0f;
             }
         }
-    } else if (pos_curr || (!dsg && s->average_current_ma >= -5 && s->voltage_mv >= 3900)) {
+    } else if (pos_curr ||
+               (!dsg && s->current_ma >= 0 && s->average_current_ma > 0 && s->voltage_mv >= 3900) ||
+               (!dsg && s->current_ma >= -5 && s->average_current_ma >= -5 && s->voltage_mv >= 4130)) {
         charging = true;
         usb_present = true;
         level = BATTERY_LEVEL_CHARGING;

@@ -29,7 +29,11 @@ extern "C" void app_main(void)
     }
     ESP_ERROR_CHECK(err);
 
-    /* Release any RTC GPIO holds left from deep sleep before initializing audio/LCD/touch. */
+    /* Initialize in-memory state + NVS config, inspect reset reason & RTC breadcrumbs,
+     * and handle silent periodic deep-sleep timer checks BEFORE releasing sleep GPIO holds
+     * or starting audio/LCD (zero screen flash on periodic safety wakes). */
+    app_state_init();
+    power_mgr_early_boot_init();
     power_mgr_release_sleep_holds();
 
     const esp_partition_t *running = esp_ota_get_running_partition();
@@ -43,7 +47,6 @@ extern "C" void app_main(void)
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024),
              (unsigned)(heap_caps_get_free_size(MALLOC_CAP_SPIRAM) / 1024));
 
-    app_state_init();
     time_of_day_init();
     audio_hw_init();
     audio_hw_mic_selftest();

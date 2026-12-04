@@ -192,6 +192,7 @@ bool perform_ota_update(const ota_latest_info_t &info)
     app_state_set_ota_progress(info.version, 100);
     ESP_LOGI(TAG, "OTA v%s verified (SHA-256 OK) and staged on %s! Rebooting...",
              info.version, update_part->label);
+    power_mgr_mark_ota_reboot();
     vTaskDelay(pdMS_TO_TICKS(1000));
     esp_restart();
     return true;

@@ -317,7 +317,7 @@ bool net_client_post_power_event(const char *event, const char *power_mode,
     if (!net_client_is_wifi_ready() || !event || !event[0]) return false;
     battery_state_t bat;
     app_state_get_battery(&bat);
-    char body[320];
+    char body[448];
     if (bat.valid && bat.present) {
         snprintf(body, sizeof(body),
                  "{\"event\":\"%s\",\"power_mode\":\"%s\",\"reason\":\"%s\",\"fw\":\"%s\","

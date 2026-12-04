@@ -740,7 +740,7 @@ class Storage:
                     now,
                     event[:24],
                     power_mode[:24],
-                    reason[:32],
+                    reason[:128],
                     bat_pct,
                     bat_mv,
                     bat_ma,

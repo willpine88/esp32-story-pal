@@ -17,6 +17,111 @@ extern "C" {
 #define POWER_WAKE_MIN_PCT         8
 #define POWER_WAKE_MIN_MV          3550
 
+/* RTC memory power-state breadcrumb (persisted across deep sleep, WDT/panic/SW resets). */
+#define POWER_BC_MAGIC             0x53504243UL /* 'SPBC' */
+#define POWER_BC_VERSION           1UL
+
+#define POWER_WAKE_BIT_TOUCH_INT   (1u << 0) /* GPIO4 digital light-sleep wake */
+#define POWER_WAKE_BIT_BOOT_BTN    (1u << 1) /* GPIO0 digital light-sleep wake */
+#define POWER_WAKE_BIT_TIMER       (1u << 2) /* RTC timer periodic safety wake */
+#define POWER_WAKE_BIT_EXT0_BOOT   (1u << 3) /* GPIO0 RTC ext0 deep-sleep wake */
+#define POWER_WAKE_BIT_EXT1_TOUCH  (1u << 4) /* GPIO4 RTC ext1 deep-sleep wake */
+
+typedef enum {
+    PM_BC_NONE = 0,
+    PM_BC_BOOT = 1,
+    PM_BC_AWAKE = 2,
+    PM_BC_DIM = 3,
+    PM_BC_LS_PREP = 4,
+    PM_BC_LS_SLEEP = 5,
+    PM_BC_LS_WAKE = 6,
+    PM_BC_DS_MANUAL = 7,
+    PM_BC_DS_CRIT = 8,
+    PM_BC_DS_DEBUG = 9,
+    PM_BC_DS_TIMER_REARM = 10,
+    PM_BC_OTA_REBOOT = 11,
+} power_bc_state_t;
+
+typedef struct {
+    uint32_t magic;
+    uint32_t version;
+    uint32_t boot_count;
+    uint32_t last_state;
+    uint32_t wake_sources_armed;
+    uint32_t sleep_seq;
+    uint32_t timer_checks;
+    uint32_t last_wake_cause;
+    int32_t  last_bat_pct;
+    int32_t  last_bat_mv;
+    uint32_t deep_sleep_reason;
+    uint32_t crc;
+} power_rtc_breadcrumb_t;
+
+static inline uint32_t power_bc_compute_crc(const power_rtc_breadcrumb_t *bc)
+{
+    if (!bc) return 0;
+    const uint8_t *p = (const uint8_t *)bc;
+    /* Hash all bytes preceding the trailing crc field (FNV-1a 32-bit). */
+    size_t len = sizeof(power_rtc_breadcrumb_t) - sizeof(uint32_t);
+    uint32_t h = 2166136261UL;
+    for (size_t i = 0; i < len; ++i) {
+        h ^= (uint32_t)p[i];
+        h *= 16777619UL;
+    }
+    return h;
+}
+
+static inline bool power_bc_is_valid(const power_rtc_breadcrumb_t *bc)
+{
+    if (!bc) return false;
+    return bc->magic == POWER_BC_MAGIC &&
+           bc->version == POWER_BC_VERSION &&
+           bc->crc == power_bc_compute_crc(bc);
+}
+
+static inline void power_bc_seal(power_rtc_breadcrumb_t *bc)
+{
+    if (!bc) return;
+    bc->magic = POWER_BC_MAGIC;
+    bc->version = POWER_BC_VERSION;
+    bc->crc = power_bc_compute_crc(bc);
+}
+
+static inline void power_bc_init(power_rtc_breadcrumb_t *bc)
+{
+    if (!bc) return;
+    bc->magic = POWER_BC_MAGIC;
+    bc->version = POWER_BC_VERSION;
+    bc->boot_count = 0;
+    bc->last_state = (uint32_t)PM_BC_NONE;
+    bc->wake_sources_armed = 0;
+    bc->sleep_seq = 0;
+    bc->timer_checks = 0;
+    bc->last_wake_cause = 0;
+    bc->last_bat_pct = -1;
+    bc->last_bat_mv = 0;
+    bc->deep_sleep_reason = 0;
+    bc->crc = power_bc_compute_crc(bc);
+}
+
+static inline const char *power_bc_state_name(uint32_t st)
+{
+    switch ((power_bc_state_t)st) {
+    case PM_BC_BOOT:          return "boot";
+    case PM_BC_AWAKE:         return "awake";
+    case PM_BC_DIM:           return "dim";
+    case PM_BC_LS_PREP:       return "ls_prep";
+    case PM_BC_LS_SLEEP:      return "ls_slp";
+    case PM_BC_LS_WAKE:       return "ls_wake";
+    case PM_BC_DS_MANUAL:     return "ds_man";
+    case PM_BC_DS_CRIT:       return "ds_crit";
+    case PM_BC_DS_DEBUG:      return "ds_dbg";
+    case PM_BC_DS_TIMER_REARM:return "ds_tmr";
+    case PM_BC_OTA_REBOOT:    return "ota_rbt";
+    default:                  return "none";
+    }
+}
+
 typedef enum {
     POWER_WIFI_PS_NONE = 0,
     POWER_WIFI_PS_MIN = 1,

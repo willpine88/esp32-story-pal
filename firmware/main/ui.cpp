@@ -920,7 +920,10 @@ void execute_hold_action(HoldAction act)
         mission_mgr_play_chime(MISSION_CHIME_BELL);
         break;
     case HOLD_POWER_OFF:
-        power_mgr_request_poweroff("manual", false);
+        if (app_state_get_mode() == APP_MODE_POWER_MENU &&
+            power_mgr_request_poweroff("manual", false)) {
+            if (s_power_layer) lv_obj_add_flag(s_power_layer, LV_OBJ_FLAG_HIDDEN);
+        }
         break;
     default: break;
     }
@@ -1015,9 +1018,12 @@ void close_power_screen(void)
 void on_power_sleep_click(lv_event_t *)
 {
     if (esp_timer_get_time() - s_power_opened_us < 400000LL) return;
+    if (app_state_get_mode() != APP_MODE_POWER_MENU) return;
     if (!accept_tap()) return;
     wake_brightness();
-    power_mgr_request_sleep("manual");
+    if (power_mgr_request_sleep("manual")) {
+        if (s_power_layer) lv_obj_add_flag(s_power_layer, LV_OBJ_FLAG_HIDDEN);
+    }
 }
 
 void on_power_cancel_click(lv_event_t *)

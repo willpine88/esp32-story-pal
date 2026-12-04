@@ -473,6 +473,7 @@
 
   function powerEventLabel(ev) {
     const map = {
+      boot: "Khởi động",
       sleep: "Vào chế độ ngủ",
       wake: "Thức dậy",
       poweroff: "Tắt nguồn",

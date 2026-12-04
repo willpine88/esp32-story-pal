@@ -294,13 +294,13 @@ class BatteryHistoryPoint(BaseModel):
     current_ma: Optional[int] = None
 
 
-PowerEventKind = Literal["sleep", "wake", "poweroff", "critical_poweroff", "dim", "play_error"]
+PowerEventKind = Literal["boot", "sleep", "wake", "poweroff", "critical_poweroff", "dim", "play_error"]
 
 
 class PowerEventRequest(BaseModel):
     event: PowerEventKind
     power_mode: str = Field(default="awake", max_length=24)
-    reason: str = Field(default="", max_length=32)
+    reason: str = Field(default="", max_length=128)
     fw: str = Field(default="", max_length=48)
     bat_present: Optional[bool] = None
     bat_pct: Optional[int] = Field(default=None, ge=0, le=100)

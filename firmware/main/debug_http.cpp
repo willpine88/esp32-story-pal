@@ -80,8 +80,10 @@ esp_err_t handle_debug_display(httpd_req_t *req)
     audio_player_get_last_error(play_err, sizeof(play_err));
     unsigned free_int_kb = (unsigned)(heap_caps_get_free_size(MALLOC_CAP_INTERNAL) / 1024);
     unsigned largest_int_kb = (unsigned)(heap_caps_get_largest_free_block(MALLOC_CAP_INTERNAL) / 1024);
+    power_boot_diag_t bdiag = {};
+    power_mgr_get_boot_diag(&bdiag);
 
-    char buf[1152];
+    char buf[1536];
     snprintf(
         buf, sizeof(buf),
         "{\"ok\":true,\"fw\":\"%s\",\"wake_count\":%lu,\"last_wake_ok\":%s,"
@@ -94,6 +96,9 @@ esp_err_t handle_debug_display(httpd_req_t *req)
         "\"bat_cfg_mah\":%d,\"bat_tte_min\":%d,\"bat_ttf_min\":%d,"
         "\"wifi_ps\":%d,\"low_fps\":%s,\"last_sleep_avg_ma\":%d,"
         "\"free_int_kb\":%u,\"largest_int_kb\":%u,"
+        "\"boot\":{\"reset_reason\":\"%s\",\"wake_cause\":\"%s\",\"rtc_valid\":%s,"
+        "\"prev_state\":\"%s\",\"prev_wake_mask\":\"0x%02lX\",\"last_wake_mask\":\"0x%02lX\","
+        "\"boot_count\":%lu,\"sleep_seq\":%lu,\"timer_checks\":%lu,\"summary\":\"%s\"},"
         "\"play_active\":%s,\"first_audio\":%s,\"play_err\":\"%s\","
         "\"voice_test\":{\"ran\":%s,\"ok\":%s,\"mic\":%d,\"post_ms\":%d,\"action\":\"%s\",\"turn\":\"%s\",\"err\":\"%s\"}}",
         STORY_PAL_APP_VERSION,
@@ -125,6 +130,16 @@ esp_err_t handle_debug_display(httpd_req_t *req)
         pwr.last_sleep_avg_ma,
         free_int_kb,
         largest_int_kb,
+        bdiag.reset_reason,
+        bdiag.wake_cause,
+        bdiag.rtc_bc_valid ? "true" : "false",
+        bdiag.prev_state,
+        (unsigned long)bdiag.prev_wake_mask,
+        (unsigned long)bdiag.last_wake_mask,
+        (unsigned long)bdiag.boot_count,
+        (unsigned long)bdiag.sleep_seq,
+        (unsigned long)bdiag.timer_checks,
+        bdiag.boot_summary,
         audio_player_is_active() ? "true" : "false",
         audio_player_first_audio_us() > 0 ? "true" : "false",
         play_err,
@@ -146,28 +161,52 @@ esp_err_t handle_debug_sleep_test(httpd_req_t *req)
     if (!check_device_token(req)) return ESP_OK;
 
     int sec = 10;
-    char query[64] = {};
+    bool deep_mode = false;
+    bool force_dim = false;
+    bool test_double = false;
+    char query[128] = {};
     if (httpd_req_get_url_query_str(req, query, sizeof(query)) == ESP_OK) {
         char val[16] = {};
         if (httpd_query_key_value(query, "sec", val, sizeof(val)) == ESP_OK) {
             int parsed = atoi(val);
             if (parsed >= 5 && parsed <= 60) sec = parsed;
         }
+        if (httpd_query_key_value(query, "mode", val, sizeof(val)) == ESP_OK &&
+            strcmp(val, "deep") == 0) {
+            deep_mode = true;
+        }
+        if (httpd_query_key_value(query, "dim", val, sizeof(val)) == ESP_OK &&
+            val[0] == '1') {
+            force_dim = true;
+        }
+        if (httpd_query_key_value(query, "double", val, sizeof(val)) == ESP_OK &&
+            val[0] == '1') {
+            test_double = true;
+        }
     }
 
-    if (!power_mgr_request_sleep_test(sec)) {
+    bool second_rejected = false;
+    if (!power_mgr_request_sleep_test_ex(sec, deep_mode, force_dim,
+                                         test_double ? &second_rejected : nullptr)) {
         httpd_resp_set_status(req, "409 Conflict");
         httpd_resp_set_type(req, "application/json");
         httpd_resp_sendstr(req, "{\"ok\":false,\"error\":\"device_busy\"}");
         return ESP_OK;
     }
 
-    char buf[96];
-    snprintf(buf, sizeof(buf), "{\"ok\":true,\"sleep_sec\":%d}", sec);
+    char buf[160];
+    snprintf(buf, sizeof(buf),
+             "{\"ok\":true,\"mode\":\"%s\",\"sleep_sec\":%d,\"force_dim\":%s,\"double_tested\":%s,\"second_rejected\":%s}",
+             deep_mode ? "deep" : "light", sec,
+             force_dim ? "true" : "false",
+             test_double ? "true" : "false",
+             second_rejected ? "true" : "false");
     httpd_resp_set_status(req, "202 Accepted");
     httpd_resp_set_type(req, "application/json");
     httpd_resp_sendstr(req, buf);
-    ESP_LOGI(TAG, "Scheduled %ds Light Sleep self-test via /debug/sleep-test", sec);
+    ESP_LOGI(TAG, "Scheduled %ds %s Sleep self-test via /debug/sleep-test (dim=%d double=%d rej=%d)",
+             sec, deep_mode ? "Deep" : "Light", force_dim ? 1 : 0,
+             test_double ? 1 : 0, second_rejected ? 1 : 0);
     return ESP_OK;
 }
 
@@ -260,7 +299,7 @@ void debug_http_start(void)
     httpd_config_t cfg = HTTPD_DEFAULT_CONFIG();
     cfg.server_port = 80;
     cfg.max_uri_handlers = 8;
-    cfg.stack_size = 4096;
+    cfg.stack_size = 6144;
     cfg.lru_purge_enable = true;
 
     if (httpd_start(&s_server, &cfg) != ESP_OK) {
