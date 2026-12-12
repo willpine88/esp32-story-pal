@@ -20,7 +20,7 @@ from pathlib import Path
 
 import httpx
 
-STAGES = ("upload", "analyze", "llm", "story", "tts", "total")
+STAGES = ("upload", "analyze", "stt", "intent", "llm", "story", "tts", "total")
 
 
 def main() -> int:

@@ -13,6 +13,10 @@ def _parse_csv(raw: str) -> list[str]:
 
 @dataclass(frozen=True)
 class AppConfig:
+    stt_engine: str = "cohere_local"
+    intent_engine: str = "rules"
+    stt_base_url: str = "http://127.0.0.1:8421"
+    stt_timeout_sec: float = 30.0
     ai_base_url: str = "http://127.0.0.1:8317/v1"
     ai_api_key: str = ""
     ai_model: str = "gemini-3.1-flash-lite"
@@ -78,6 +82,10 @@ class AppConfig:
             "AI_FALLBACK_MODELS", "gemini-3.5-flash-lite,gemini-3-flash"
         )
         return cls(
+            stt_engine=os.getenv("STT_ENGINE", "cohere_local").strip(),
+            intent_engine=os.getenv("INTENT_ENGINE", "rules").strip(),
+            stt_base_url=os.getenv("STT_BASE_URL", "http://127.0.0.1:8421").rstrip("/"),
+            stt_timeout_sec=float(os.getenv("STT_TIMEOUT_SEC", "30")),
             ai_base_url=os.getenv("AI_BASE_URL", "http://127.0.0.1:8317/v1").rstrip("/"),
             ai_api_key=os.getenv("AI_API_KEY", "").strip(),
             ai_model=os.getenv("AI_MODEL", "gemini-3.1-flash-lite").strip(),

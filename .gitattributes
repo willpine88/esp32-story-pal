@@ -1,0 +1,2 @@
+backend/asr/*.sh text eol=lf
+backend/asr/*.service text eol=lf

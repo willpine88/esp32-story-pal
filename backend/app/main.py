@@ -22,7 +22,9 @@ from starlette.requests import ClientDisconnect
 
 from .ai_client import AIClient, AIClientError
 from .config import AppConfig
+from .intent_rules import parse_intent
 from .missions import MissionService
+from .stt_client import LocalSTTClient
 from .models import (
     BatteryTelemetry,
     CachedStoryItem,
@@ -82,19 +84,7 @@ from .youtube import (
     matches_allowlist,
 )
 
-CURATED_FAIRY_TALES: tuple[str, ...] = (
-    "Thạch Sanh",
-    "Sơn Tinh Thủy Tinh",
-    "Cây Tre Trăm Đốt",
-    "Ăn Khế Trả Vàng",
-    "Cô Bé Quàng Khăn Đỏ",
-    "Sọ Dừa",
-    "Thánh Gióng",
-    "Sự Tích Dưa Hấu",
-    "Bạch Tuyết Và Bảy Chú Lùn",
-    "Cô Bé Lọ Lem",
-    "Tấm Cám",
-)
+from .story_catalog import CURATED_FAIRY_TALES
 
 logging.basicConfig(
     level=logging.INFO,
@@ -137,6 +127,7 @@ def create_app(
     *,
     config: Optional[AppConfig] = None,
     ai_client: Optional[AIClient] = None,
+    stt_client: Optional[LocalSTTClient] = None,
     youtube_resolver: Optional[YouTubeSafeResolver] = None,
     tts_service: Optional[TTSService] = None,
     mission_service: Optional[MissionService] = None,
@@ -144,6 +135,11 @@ def create_app(
 ) -> FastAPI:
     cfg = config or AppConfig.from_env()
     cfg.ensure_directories()
+    if (cfg.stt_engine, cfg.intent_engine) not in (("cohere_local", "rules"), ("gemini", "gemini")):
+        raise ValueError("Use STT_ENGINE=cohere_local / INTENT_ENGINE=rules or gemini / gemini")
+    # An explicitly supplied legacy client remains a supported injection point.
+    use_local = cfg.stt_engine == "cohere_local" and ai_client is None
+    stt = (stt_client or LocalSTTClient(cfg.stt_base_url, cfg.stt_timeout_sec)) if use_local else None
 
     storage = Storage(cfg.db_path)
     missions = mission_service or MissionService(storage, tz_offset_hours=cfg.tz_offset_hours)
@@ -272,6 +268,8 @@ def create_app(
                 await yt.aclose()
             if hasattr(ai, "aclose"):
                 await ai.aclose()
+            if stt is not None:
+                await stt.aclose()
 
     app = FastAPI(
         title="ESP32 Story Pal Backend",
@@ -285,6 +283,7 @@ def create_app(
     app.state.missions = missions
     app.state.ota = ota_manager
     app.state.ai = ai
+    app.state.stt = stt
     app.state.youtube = yt
     app.state.tts = tts
     app.state.skills = registry
@@ -396,7 +395,7 @@ def create_app(
         return HealthResponse(
             status="ok",
             version=cfg.app_version,
-            model=cfg.ai_model,
+            model="CohereLabs/cohere-transcribe-2.0 + rules" if stt is not None else cfg.ai_model,
             active_skill=settings.active_skill,
             cached_stories=storage.count_stories(),
             ota_version=ota_meta.version if ota_meta.available else "",
@@ -591,11 +590,24 @@ def create_app(
 
         raw_ai_output = ""
         model_used = "-"
+        decision = None
+        timings["stt"] = 0
         if cfg.silence_gate and not stats.has_speech:
             # Silence / tap-only clip: answer instantly instead of spending ~3 s on the LLM.
             raw_ai_output = '{"safe":true,"transcript":"","action":"retry"}'
             model_used = "silence_gate"
             timings["llm"] = 0
+        elif stt is not None:
+            try:
+                transcript = await stt.transcribe(wav_bytes)
+            except AIClientError as exc:
+                _mark("stt", t)
+                turn_log.error("turn id=%s FAILED stt_error upload=%d stt_ms=%d total=%d: %s", turn_id, timings["upload"], timings["stt"], int((time.perf_counter() - started) * 1000), exc)
+                raise HTTPException(status_code=502, detail="Local speech service temporarily unavailable") from exc
+            t = _mark("stt", t)
+            decision = parse_intent(transcript, stories=storage.list_stories(), blocked_keywords=settings.blocked_keywords)
+            t = _mark("intent", t)
+            model_used = "cohere_local/rules"
         else:
             try:
                 raw_ai_output, model_used = await ai.infer_audio_turn(
@@ -611,7 +623,8 @@ def create_app(
                 raise HTTPException(status_code=502, detail="AI service temporarily unavailable")
             t = _mark("llm", t)
 
-        decision = skill.parse_and_validate(raw_ai_output, context)
+        if decision is None:
+            decision = skill.parse_and_validate(raw_ai_output, context)
         t = time.perf_counter()
 
         def _finish(result: VoiceTurnResponse, *, extra: str = "") -> VoiceTurnResponse:
@@ -622,10 +635,10 @@ def create_app(
             result.timings = dict(timings)
             response.headers["X-Turn-Id"] = turn_id
             turn_log.info(
-                "turn id=%s total=%d upload=%d llm=%d story=%d tts=%d action=%s model=%s "
+                "turn id=%s total=%d upload=%d stt_ms=%d llm=%d story=%d tts=%d action=%s model=%s "
                 "bytes=%d audio_ms=%d voiced_ms=%d max_rms=%.0f dev_fw=%s dev_cap=%s "
                 "dev_speech=%s dev_stop=%s dev_vad=%s dev_raw=%s dry=%d%s transcript=%r",
-                turn_id, total_ms, timings.get("upload", 0), timings.get("llm", 0),
+                turn_id, total_ms, timings.get("upload", 0), timings.get("stt", 0), timings.get("llm", 0),
                 timings.get("story", 0), timings.get("tts", 0), result.action, model_used,
                 len(wav_bytes), stats.duration_ms, stats.voiced_ms, stats.max_rms,
                 dev_info["fw"] or "-", dev_info["cap"] or "-", dev_info["speech"] or "-",

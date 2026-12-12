@@ -61,7 +61,9 @@ def is_unclear_transcript(transcript: str) -> bool:
     folded = fold_vietnamese(text)
     if not folded.strip():
         return True
-    return any(marker in folded for marker in _UNCLEAR_TRANSCRIPT_MARKERS)
+    # "Không nghe nữa" is an explicit stop request, not an ASR failure.
+    unclear_text = folded.replace("khong nghe nua", "")
+    return any(marker in unclear_text for marker in _UNCLEAR_TRANSCRIPT_MARKERS)
 
 # Out-of-scope / non-fairy-tale guardrail phrases (defense-in-depth beyond LLM prompt)
 OUT_OF_SCOPE_PHRASES: tuple[str, ...] = (
