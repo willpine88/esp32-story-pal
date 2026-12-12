@@ -27,6 +27,10 @@ STANDARD_ACTION_REPLIES: dict[str, str] = {
     "no_carrots": "Hết cà rốt rồi! Bé làm nhiệm vụ để có thêm cà rốt nhé!",
     "retry": "Thỏ chưa nghe rõ, bé nói lại to hơn nha!",
     "low_battery": "Thỏ sắp hết pin rồi, cắm sạc cho Thỏ nhé!",
+    # Instant filler while a story that is not cached yet is fetched in the background.
+    "searching": "Để Thỏ tìm truyện nhé!",
+    # Generic play line used when the title-specific line is not synthesized yet.
+    "play_generic": "Thỏ kể chuyện cho bé nghe nha!",
 }
 
 COMMON_SLEEP_MINUTES: tuple[int, ...] = (5, 10, 15, 20, 30, 45, 60)
@@ -46,12 +50,14 @@ def format_sleep_timer_reply(minutes: int) -> str:
     return f"Thỏ hẹn giờ ngủ {safe_min} phút cho bé nha!"
 
 
-def build_prewarm_phrases(curated_tales: Sequence[str] = ()) -> list[str]:
+def build_prewarm_phrases(
+    curated_tales: Sequence[str] = (), story_titles: Sequence[str] = ()
+) -> list[str]:
     """Build deduplicated list of common Bé Thỏ phrases to pre-warm on container startup."""
     phrases: list[str] = list(STANDARD_ACTION_REPLIES.values())
     for mins in COMMON_SLEEP_MINUTES:
         phrases.append(format_sleep_timer_reply(mins))
-    for tale in curated_tales:
+    for tale in [*curated_tales, *story_titles]:
         clean = " ".join(tale.strip().split())
         if clean:
             phrases.append(format_play_story_reply(clean))

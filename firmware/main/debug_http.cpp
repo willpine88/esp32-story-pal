@@ -100,7 +100,7 @@ esp_err_t handle_debug_display(httpd_req_t *req)
         "\"prev_state\":\"%s\",\"prev_wake_mask\":\"0x%02lX\",\"last_wake_mask\":\"0x%02lX\","
         "\"boot_count\":%lu,\"sleep_seq\":%lu,\"timer_checks\":%lu,\"summary\":\"%s\"},"
         "\"play_active\":%s,\"first_audio\":%s,\"play_err\":\"%s\","
-        "\"voice_test\":{\"ran\":%s,\"ok\":%s,\"mic\":%d,\"post_ms\":%d,\"action\":\"%s\",\"turn\":\"%s\",\"err\":\"%s\"}}",
+        "\"voice_test\":{\"ran\":%s,\"ok\":%s,\"mic\":%d,\"post_ms\":%d,\"prep_ms\":%d,\"action\":\"%s\",\"turn\":\"%s\",\"err\":\"%s\"}}",
         STORY_PAL_APP_VERSION,
         (unsigned long)diag.wake_count,
         diag.last_wake_ok ? "true" : "false",
@@ -147,6 +147,7 @@ esp_err_t handle_debug_display(httpd_req_t *req)
         vt.ok ? "true" : "false",
         vt.mic_samples,
         vt.post_ms,
+        vt.prep_ms,
         vt.action,
         vt.turn_id,
         vt.err);

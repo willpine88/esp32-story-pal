@@ -45,7 +45,22 @@ _SERIES_ALIASES: dict[str, str] = {
     "bach tuyet va bay chu lun": "bach tuyet",
     "cay khe": "an khe tra vang",
     "su tich trai dua hau": "su tich dua hau",
+    "su tich banh chung banh day": "su tich banh chung banh giay",
 }
+# Distinctive phrases: any series key containing one collapses onto the canonical key,
+# so "Bảy Chú Dê Con" and "Chó Sói và Bảy Chú Dê Con ..." share one series (and one cap).
+_SERIES_CONTAINS: tuple[tuple[str, str], ...] = (
+    ("bay chu de con", "soi va bay chu de con"),
+    ("ba chu heo con", "ba chu heo con"),
+    ("bay chu lun", "bach tuyet"),
+    ("banh chung banh", "su tich banh chung banh giay"),
+    ("trau cau", "su tich trau cau"),
+    ("ho guom", "su tich ho guom"),
+)
+# Descriptive tails YouTube uploaders glue onto a title ("... câu chuyện cổ tích hoạt hình").
+_SERIES_TAIL_RE = re.compile(
+    r"\s+(?:cau chuyen|truyen co tich|chuyen co tich|phim hoat hinh|hoat hinh|truyen thuyet)\b.*$"
+)
 _GENERIC_SEGMENTS: set[str] = {
     "truyen co tich viet nam",
     "truyen co tich",
@@ -164,7 +179,107 @@ def extract_story_series_key(title: str, channel: str = "") -> str:
                     changed = True
                     break
 
+    if len(chosen_folded.split()) > 2:
+        tail_stripped = _SERIES_TAIL_RE.sub("", chosen_folded).strip()
+        if len(tail_stripped.split()) >= 2:
+            chosen_folded = tail_stripped
+    for phrase, canonical in _SERIES_CONTAINS:
+        if f" {phrase} " in f" {chosen_folded} ":
+            return canonical
     return _SERIES_ALIASES.get(chosen_folded, chosen_folded)
+
+
+_NON_WORD_EDGE_RE = re.compile(r"^[\W_]+|[\W_]+$", re.UNICODE)
+
+
+def spoken_story_title(title: str, channel: str = "", max_len: int = 48) -> str:
+    """Short title Bé Thỏ says aloud: first meaningful segment, no emoji/channel noise."""
+    segments = _extract_meaningful_segments(title, channel=channel)
+    first = _NON_WORD_EDGE_RE.sub("", segments[0]) if segments else ""
+    first = " ".join(first.split(",", 1)[0].split())
+    if not first:
+        return ""
+    # Drop uploader tails ("... câu chuyện cổ tích") by aligning folded and original words.
+    words = first.split()
+    folded_words = [fold_vietnamese(w) for w in words]
+    if len(words) > 2 and all(fw and " " not in fw for fw in folded_words):
+        tail = _SERIES_TAIL_RE.search(" " + " ".join(folded_words))
+        if tail:
+            keep = len(" ".join(folded_words)[: max(0, tail.start() - 1)].split())
+            if keep >= 2:
+                first = " ".join(words[:keep])
+    if first.isupper():
+        first = first.capitalize()
+    if len(first) > max_len:
+        first = first[:max_len].rsplit(" ", 1)[0]
+    return first
+
+
+_ONSET_RE = re.compile(r"^[^aeiouy]+")
+
+
+def _syllables_compatible(a: str, b: str) -> bool:
+    """Misheard Vietnamese syllables usually keep the rhyme and swap the initial
+    consonant ("bú"/"vú", "sám"/"xám"); a different rhyme ("ốc"/"cá") is another word."""
+    import difflib
+
+    if a == b:
+        return True
+    if difflib.SequenceMatcher(None, a, b).ratio() >= 0.6:
+        return True
+    rhyme_a, rhyme_b = _ONSET_RE.sub("", a), _ONSET_RE.sub("", b)
+    return bool(rhyme_a) and rhyme_a == rhyme_b
+
+
+def fuzzy_title_score(query: str, key: str) -> float:
+    """Score a folded spoken query against a folded title/series key (0..1).
+
+    Tolerates misheard command words around the title and misheard syllables inside it
+    ("bai chu de con" ~ "soi va bay chu de con"): compares equal-length word windows
+    of query and key, discounting partial windows by how much of the title they cover.
+    """
+    import difflib
+
+    if not query or not key:
+        return 0.0
+    if query == key:
+        return 1.0
+    q_words, k_words = query.split(), key.split()
+
+    def _compatible(a_words: list[str], b_words: list[str]) -> bool:
+        # Same-length phrases differing by a wholly different word are different titles
+        # ("nang tien oc" vs "nang tien ca"); misheard syllables ("bai"/"bay") still pass.
+        # Only short titles hinge on a single word; longer child phrases keep the
+        # looser match (one misheard word among 4+ still names the same story).
+        if len(a_words) != len(b_words) or len(a_words) > 3:
+            return True
+        return all(_syllables_compatible(a, b) for a, b in zip(a_words, b_words))
+
+    score = difflib.SequenceMatcher(None, query, key).ratio()
+    if not _compatible(q_words, k_words):
+        score = min(score, 0.7)
+    if len(q_words) >= 2 and f" {query} " in f" {key} ":
+        score = max(score, 0.94)
+    # Whole title heard inside a longer utterance.
+    if len(k_words) >= 3 and len(q_words) >= len(k_words):
+        for start in range(len(q_words) - len(k_words) + 1):
+            window = " ".join(q_words[start:start + len(k_words)])
+            ratio = difflib.SequenceMatcher(None, window, key).ratio()
+            if ratio >= 0.88 and _compatible(window.split(), k_words):
+                score = max(score, ratio)
+    # A distinctive part of a long title ("bảy chú dê con" of "Sói và bảy chú dê con").
+    if len(k_words) >= 4:
+        for n in range(min(len(q_words), len(k_words) - 1), 3, -1):
+            for qs in range(len(q_words) - n + 1):
+                q_win = " ".join(q_words[qs:qs + n])
+                if len(q_win) < 12:
+                    continue
+                for ks in range(len(k_words) - n + 1):
+                    k_win = " ".join(k_words[ks:ks + n])
+                    ratio = difflib.SequenceMatcher(None, q_win, k_win).ratio()
+                    if ratio >= 0.9 and _compatible(q_win.split(), k_win.split()):
+                        score = max(score, ratio * (0.8 + 0.2 * n / len(k_words)))
+    return score
 
 
 def format_announcement_title(title: str, max_len: int = 64, channel: str = "") -> str:

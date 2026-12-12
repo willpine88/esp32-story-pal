@@ -67,6 +67,7 @@ from .story_selector import (
     extract_story_series_key,
     plan_series_cap_pruning,
     select_next_story,
+    spoken_story_title,
 )
 from .streaming import (
     SAFE_ID_RE,
@@ -253,7 +254,13 @@ def create_app(
         _enforce_series_cap_impl()
         prewarm_task: Optional[asyncio.Task[Any]] = None
         if should_prewarm and hasattr(tts, "prewarm"):
-            phrases = build_prewarm_phrases(CURATED_FAIRY_TALES)
+            # Fixed replies + one announcement per cached story title, so cached plays
+            # and repeats never wait on a cold Edge TTS call.
+            story_titles = [
+                spoken_story_title(item.title, channel=item.channel)
+                for item in storage.list_stories()
+            ]
+            phrases = build_prewarm_phrases(CURATED_FAIRY_TALES, story_titles)
             prewarm_task = asyncio.create_task(
                 tts.prewarm(phrases, concurrency=2),
                 name="tts_prewarm",
@@ -474,6 +481,10 @@ def create_app(
             battery_capacity_mah=settings.battery_capacity_mah,
             low_battery_tts_url=low_bat_tts_url,
         )
+
+    def _real_story_id(story_id: Optional[str]) -> Optional[str]:
+        mapper = getattr(yt, "real_story_id", None)
+        return mapper(story_id) if mapper is not None else story_id
 
     async def _synthesize_best_effort(text: str) -> str:
         try:
@@ -744,6 +755,7 @@ def create_app(
     ) -> NextStoryResponse:
         started = time.perf_counter()
         excl = (payload.exclude_id if payload and payload.exclude_id else exclude_id or "").strip()
+        excl = _real_story_id(excl) or ""
         free_preview = bool(payload.free_preview) if payload else False
         settings = storage.get_settings()
 
@@ -987,7 +999,7 @@ def create_app(
     )
     async def device_listening_commit(req: ListeningCommitRequest) -> ListeningCommitResponse:
         return missions.commit_listening_turn(
-            story_id=req.story_id,
+            story_id=_real_story_id(req.story_id),
             story_title=req.story_title,
             reason=req.reason,
         )
@@ -999,7 +1011,7 @@ def create_app(
     )
     async def device_listening_complete(req: ListeningCompleteRequest) -> ListeningCompleteResponse:
         return missions.complete_story_listening(
-            story_id=req.story_id,
+            story_id=_real_story_id(req.story_id),
             story_title=req.story_title,
         )
 
@@ -1013,6 +1025,36 @@ def create_app(
     async def stream_story_audio(story_id: str, request: Request) -> Response:
         final_path, part_path = resolve_safe_media_paths(cfg.audio_cache_dir, story_id, ".mp3")
         active_job = yt.get_active_job(story_id) if hasattr(yt, "get_active_job") else None
+        return build_progressive_response(
+            request,
+            final_path,
+            part_path,
+            job=active_job,
+            media_type="audio/mpeg",
+        )
+
+    @app.get("/api/story/pending/{pending_id}.mp3")
+    async def stream_pending_story(pending_id: str, request: Request) -> Response:
+        """Story audio for a cache miss answered with a filler line: waits (bounded) for the
+        background resolve, then streams progressively; plays the not-found line if none."""
+        if not SAFE_ID_RE.match(pending_id) or not hasattr(yt, "get_pending"):
+            raise HTTPException(status_code=404, detail="Unknown pending story")
+        task = yt.get_pending(pending_id)
+        if task is None:
+            raise HTTPException(status_code=404, detail="Unknown pending story")
+        try:
+            story = await asyncio.wait_for(asyncio.shield(task), timeout=10.0)
+        except asyncio.TimeoutError:
+            # Device retries the range request; each retry waits again.
+            return Response(status_code=503, headers={"Retry-After": "1"})
+        if story is None:
+            try:
+                _, path = await tts.synthesize(STANDARD_ACTION_REPLIES["not_found"])
+            except Exception:  # noqa: BLE001
+                raise HTTPException(status_code=404, detail="Story not found")
+            return build_range_response(request, path, media_type="audio/mpeg")
+        final_path, part_path = resolve_safe_media_paths(cfg.audio_cache_dir, story.id, ".mp3")
+        active_job = yt.get_active_job(story.id) if hasattr(yt, "get_active_job") else None
         return build_progressive_response(
             request,
             final_path,

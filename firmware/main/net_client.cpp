@@ -2,6 +2,7 @@
  * Wi-Fi STA + mDNS (story-pal.local) + Backend HTTP Client with dev.local -> fallback IP. */
 #include "net_client.h"
 
+#include <atomic>
 #include <errno.h>
 #include <stdio.h>
 #include <string.h>
@@ -38,6 +39,21 @@ volatile bool s_suspended_for_sleep = false;
 bool s_ota_marked_valid = false;
 esp_netif_t *s_netif = nullptr;
 TaskHandle_t s_net_sync_task = nullptr;
+
+/* Last associated AP: lets a light-sleep wake reconnect on the known channel/BSSID
+ * without a full all-channel scan (saves ~1-2 s before the first voice upload). */
+uint8_t s_ap_bssid[6] = {};
+uint8_t s_ap_channel = 0;
+bool s_ap_known = false;
+volatile bool s_fast_reconnect_cfg = false;
+
+/* Warm keep-alive HTTP connection opened at listen start (while the child speaks)
+ * and reused by the voice POST, so the upload never pays ARP/TCP/AP-PS warm-up. */
+SemaphoreHandle_t s_voice_lock = nullptr;
+esp_http_client_handle_t s_voice_client = nullptr;
+int64_t s_voice_client_ready_us = 0;
+std::atomic<bool> s_voice_prep_running{false};
+int s_voice_prep_ms = -1;
 
 struct HttpBuf {
     char *data;
@@ -126,6 +142,38 @@ void maybe_mark_ota_valid(void)
     }
 }
 
+void restore_full_scan_config(void)
+{
+    wifi_config_t sta = {};
+    if (esp_wifi_get_config(WIFI_IF_STA, &sta) != ESP_OK) return;
+    sta.sta.bssid_set = false;
+    sta.sta.channel = 0;
+    sta.sta.scan_method = WIFI_FAST_SCAN;
+    esp_wifi_set_config(WIFI_IF_STA, &sta);
+    s_fast_reconnect_cfg = false;
+}
+
+void apply_fast_reconnect_config(void)
+{
+    if (!s_ap_known) return;
+    wifi_config_t sta = {};
+    if (esp_wifi_get_config(WIFI_IF_STA, &sta) != ESP_OK) return;
+    memcpy(sta.sta.bssid, s_ap_bssid, sizeof(s_ap_bssid));
+    sta.sta.bssid_set = true;
+    sta.sta.channel = s_ap_channel;
+    sta.sta.scan_method = WIFI_FAST_SCAN;
+    if (esp_wifi_set_config(WIFI_IF_STA, &sta) == ESP_OK) s_fast_reconnect_cfg = true;
+}
+
+void drop_voice_client_locked(void)
+{
+    if (s_voice_client) {
+        esp_http_client_cleanup(s_voice_client);
+        s_voice_client = nullptr;
+    }
+    s_voice_client_ready_us = 0;
+}
+
 void on_wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
 {
     if (base == WIFI_EVENT && id == WIFI_EVENT_STA_START) {
@@ -133,6 +181,10 @@ void on_wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
     } else if (base == WIFI_EVENT && id == WIFI_EVENT_STA_DISCONNECTED) {
         auto *ev = (wifi_event_sta_disconnected_t *)data;
         s_wifi_up = false;
+        if (s_fast_reconnect_cfg) {
+            /* Pinned BSSID/channel failed (AP moved/rebooted): fall back to a normal full scan. */
+            restore_full_scan_config();
+        }
         app_state_set_wifi(false, "", 0);
         app_state_set_backend(CONFIG_STORY_PAL_SERVER_HOST, false);
         if (!s_suspended_for_sleep) {
@@ -144,7 +196,13 @@ void on_wifi_event(void *, esp_event_base_t base, int32_t id, void *data)
         char ip_buf[20];
         snprintf(ip_buf, sizeof(ip_buf), IPSTR, IP2STR(&ev->ip_info.ip));
         wifi_ap_record_t ap = {};
-        int rssi = (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) ? ap.rssi : 0;
+        int rssi = 0;
+        if (esp_wifi_sta_get_ap_info(&ap) == ESP_OK) {
+            rssi = ap.rssi;
+            memcpy(s_ap_bssid, ap.bssid, sizeof(s_ap_bssid));
+            s_ap_channel = ap.primary;
+            s_ap_known = s_ap_channel != 0;
+        }
         s_wifi_up = true;
         app_state_set_wifi(true, ip_buf, rssi);
         if (s_net_sync_task) xTaskNotifyGive(s_net_sync_task);
@@ -233,6 +291,7 @@ bool http_get_json(const char *path, bool send_token, int timeout_ms, char *buf,
 void net_client_start(void)
 {
     s_host_lock = xSemaphoreCreateMutex();
+    s_voice_lock = xSemaphoreCreateMutex();
     ESP_ERROR_CHECK(esp_netif_init());
     esp_err_t err = esp_event_loop_create_default();
     if (err != ESP_OK && err != ESP_ERR_INVALID_STATE) ESP_ERROR_CHECK(err);
@@ -281,6 +340,10 @@ void net_client_suspend_for_sleep(void)
 {
     s_suspended_for_sleep = true;
     s_wifi_up = false;
+    if (s_voice_lock && xSemaphoreTake(s_voice_lock, pdMS_TO_TICKS(200)) == pdTRUE) {
+        drop_voice_client_locked();
+        xSemaphoreGive(s_voice_lock);
+    }
     debug_http_stop();
     app_state_set_wifi(false, "", 0);
     app_state_set_backend(s_resolved_label, false);
@@ -290,6 +353,10 @@ void net_client_suspend_for_sleep(void)
 void net_client_resume_from_sleep(void)
 {
     s_suspended_for_sleep = false;
+    /* Reconnect straight to the last AP and keep the radio fully awake (no DTIM listen
+     * gaps) so the first tap-to-talk after wake uploads at full speed. */
+    apply_fast_reconnect_config();
+    esp_wifi_set_ps(WIFI_PS_NONE);
     esp_err_t err = esp_wifi_start();
     if (err != ESP_OK) {
         ESP_LOGW(TAG, "esp_wifi_start on wake returned %s", esp_err_to_name(err));
@@ -577,6 +644,83 @@ bool net_client_fetch_config(void)
     return true;
 }
 
+bool net_client_wait_wifi_ready(int timeout_ms)
+{
+    int64_t deadline = esp_timer_get_time() + (int64_t)timeout_ms * 1000LL;
+    while (!net_client_is_wifi_ready()) {
+        if (s_suspended_for_sleep || esp_timer_get_time() >= deadline) return false;
+        vTaskDelay(pdMS_TO_TICKS(50));
+    }
+    return true;
+}
+
+namespace {
+
+HttpBuf s_voice_hb = {nullptr, 0, 0};
+constexpr int64_t kVoiceClientMaxAgeUs = 20000000LL; /* backend keep-alive is 30 s */
+
+void voice_prepare_task(void *)
+{
+    int64_t t0 = esp_timer_get_time();
+    if (!s_suspended_for_sleep) esp_wifi_set_ps(WIFI_PS_NONE);
+    bool up = net_client_wait_wifi_ready(10000);
+    int wifi_wait_ms = (int)((esp_timer_get_time() - t0) / 1000LL);
+    if (up && s_voice_lock && xSemaphoreTake(s_voice_lock, pdMS_TO_TICKS(1000)) == pdTRUE) {
+        drop_voice_client_locked();
+        char url[256];
+        net_client_build_url("/api/health", url, sizeof(url));
+        static char scratch[256];
+        s_voice_hb = {scratch, 0, sizeof(scratch)};
+        esp_http_client_config_t cfg = {};
+        cfg.url = url;
+        cfg.method = HTTP_METHOD_GET;
+        cfg.timeout_ms = 4000;
+        cfg.event_handler = http_buf_event_handler;
+        cfg.user_data = &s_voice_hb;
+        cfg.buffer_size = 2048;
+        cfg.buffer_size_tx = 4096;
+        cfg.keep_alive_enable = true;
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (client) {
+            int64_t h0 = esp_timer_get_time();
+            esp_err_t err = esp_http_client_perform(client);
+            int status = esp_http_client_get_status_code(client);
+            int health_ms = (int)((esp_timer_get_time() - h0) / 1000LL);
+            s_voice_prep_ms = health_ms;
+            if (err == ESP_OK && status == 200) {
+                s_voice_client = client;
+                s_voice_client_ready_us = esp_timer_get_time();
+                ESP_LOGI(TAG, "voice link warm: wifi_wait=%dms health=%dms (keep-alive)", wifi_wait_ms, health_ms);
+            } else {
+                ESP_LOGW(TAG, "voice link warm-up failed: err=%s status=%d after %dms",
+                         esp_err_to_name(err), status, health_ms);
+                esp_http_client_cleanup(client);
+            }
+        }
+        xSemaphoreGive(s_voice_lock);
+    } else if (!up) {
+        ESP_LOGW(TAG, "voice link warm-up: Wi-Fi not ready after %dms", wifi_wait_ms);
+    }
+    s_voice_prep_running.store(false);
+    vTaskDeleteWithCaps(nullptr);
+}
+
+} // namespace
+
+void net_client_voice_prepare(void)
+{
+    if (s_voice_prep_running.exchange(true)) return;
+    if (xTaskCreatePinnedToCoreWithCaps(voice_prepare_task, "voice_prep", 6144, nullptr, 5, nullptr, 1,
+                                        MALLOC_CAP_SPIRAM | MALLOC_CAP_8BIT) != pdPASS) {
+        s_voice_prep_running.store(false);
+    }
+}
+
+int net_client_last_voice_prep_ms(void)
+{
+    return s_voice_prep_ms;
+}
+
 bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, bool free_preview,
                                 voice_turn_result_t *out)
 {
@@ -586,8 +730,10 @@ bool net_client_post_voice_turn(const uint8_t *wav_buf, size_t wav_len, bool fre
 bool net_client_post_voice_turn_ex(const uint8_t *wav_buf, size_t wav_len, bool free_preview,
                                    const voice_capture_meta_t *meta, voice_turn_result_t *out)
 {
-    if (!wav_buf || wav_len < 44 || !out || !s_wifi_up) return false;
+    if (!wav_buf || wav_len < 44 || !out) return false;
     memset(out, 0, sizeof(*out));
+    /* Right after a wake the station may still be (re)associating: wait instead of failing. */
+    if (!net_client_wait_wifi_ready(8000)) return false;
 
     /* Hold HIGH_PERF (240 MHz + no auto light sleep) + WIFI_PS_NONE for the whole upload + response. */
     power_mgr_acquire_active();
@@ -606,49 +752,86 @@ bool net_client_post_voice_turn_ex(const uint8_t *wav_buf, size_t wav_len, bool 
     }
     resp_buf[0] = '\0';
 
-    HttpBuf hb = {resp_buf, 0, kRespCap};
-    esp_http_client_config_t cfg = {};
-    cfg.url = url;
-    cfg.method = HTTP_METHOD_POST;
-    cfg.timeout_ms = 20000; /* Bounded 20 s timeout; single buffered Content-Length POST */
-    cfg.event_handler = http_buf_event_handler;
-    cfg.user_data = &hb;
-    cfg.buffer_size = 2048;
-    cfg.buffer_size_tx = 4096;
-    cfg.keep_alive_enable = false;
-
-    esp_http_client_handle_t client = esp_http_client_init(&cfg);
-    if (!client) {
-        heap_caps_free(resp_buf);
-        power_mgr_release_active();
-        return false;
-    }
-
-    esp_http_client_set_header(client, "Content-Type", "audio/wav");
-    esp_http_client_set_header(client, "Connection", "close");
-    if (CONFIG_STORY_PAL_DEVICE_TOKEN[0]) {
-        esp_http_client_set_header(client, "X-Device-Token", CONFIG_STORY_PAL_DEVICE_TOKEN);
-    }
-    esp_http_client_set_header(client, "X-SP-Fw", STORY_PAL_APP_VERSION);
-    char hv[48];
+    char hv_cap[16] = "", hv_speech[16] = "", hv_vad[48] = "", hv_raw[16] = "";
     if (meta) {
-        snprintf(hv, sizeof(hv), "%lu", (unsigned long)meta->capture_ms);
-        esp_http_client_set_header(client, "X-SP-Cap-Ms", hv);
-        snprintf(hv, sizeof(hv), "%lu", (unsigned long)meta->speech_ms);
-        esp_http_client_set_header(client, "X-SP-Speech-Ms", hv);
-        esp_http_client_set_header(client, "X-SP-Stop", meta->stop_reason ? meta->stop_reason : "-");
-        snprintf(hv, sizeof(hv), "%.0f/%.0f/%.0f", meta->floor_rms, meta->thr, meta->max_rms);
-        esp_http_client_set_header(client, "X-SP-Vad", hv);
-        snprintf(hv, sizeof(hv), "%lu", (unsigned long)meta->raw_bytes);
-        esp_http_client_set_header(client, "X-SP-Raw-Bytes", hv);
+        snprintf(hv_cap, sizeof(hv_cap), "%lu", (unsigned long)meta->capture_ms);
+        snprintf(hv_speech, sizeof(hv_speech), "%lu", (unsigned long)meta->speech_ms);
+        snprintf(hv_vad, sizeof(hv_vad), "%.0f/%.0f/%.0f", meta->floor_rms, meta->thr, meta->max_rms);
+        snprintf(hv_raw, sizeof(hv_raw), "%lu", (unsigned long)meta->raw_bytes);
     }
-    esp_http_client_set_post_field(client, (const char *)wav_buf, (int)wav_len);
+    auto set_turn_headers = [&](esp_http_client_handle_t c) {
+        esp_http_client_set_header(c, "Content-Type", "audio/wav");
+        if (CONFIG_STORY_PAL_DEVICE_TOKEN[0]) {
+            esp_http_client_set_header(c, "X-Device-Token", CONFIG_STORY_PAL_DEVICE_TOKEN);
+        }
+        esp_http_client_set_header(c, "X-SP-Fw", STORY_PAL_APP_VERSION);
+        if (meta) {
+            esp_http_client_set_header(c, "X-SP-Cap-Ms", hv_cap);
+            esp_http_client_set_header(c, "X-SP-Speech-Ms", hv_speech);
+            esp_http_client_set_header(c, "X-SP-Stop", meta->stop_reason ? meta->stop_reason : "-");
+            esp_http_client_set_header(c, "X-SP-Vad", hv_vad);
+            esp_http_client_set_header(c, "X-SP-Raw-Bytes", hv_raw);
+        }
+        esp_http_client_set_post_field(c, (const char *)wav_buf, (int)wav_len);
+    };
 
-    ESP_LOGI(TAG, "POST %s (%u bytes WAV)", url, (unsigned)wav_len);
+    esp_err_t err = ESP_FAIL;
+    int status = 0;
     int64_t t_start_us = esp_timer_get_time();
-    esp_err_t err = esp_http_client_perform(client);
-    int status = esp_http_client_get_status_code(client);
-    esp_http_client_cleanup(client);
+    bool used_warm = false;
+
+    /* 1) Reuse the keep-alive connection warmed while the child was speaking. Waits for an
+     *    in-flight warm-up (it is the same link the upload needs anyway). */
+    if (s_voice_lock && xSemaphoreTake(s_voice_lock, pdMS_TO_TICKS(6000)) == pdTRUE) {
+        if (s_voice_client && esp_timer_get_time() - s_voice_client_ready_us < kVoiceClientMaxAgeUs) {
+            esp_http_client_handle_t c = s_voice_client;
+            s_voice_hb = {resp_buf, 0, kRespCap};
+            esp_http_client_set_url(c, url);
+            esp_http_client_set_method(c, HTTP_METHOD_POST);
+            esp_http_client_set_timeout_ms(c, 20000);
+            set_turn_headers(c);
+            ESP_LOGI(TAG, "POST %s (%u bytes WAV, warm keep-alive)", url, (unsigned)wav_len);
+            err = esp_http_client_perform(c);
+            status = esp_http_client_get_status_code(c);
+            used_warm = (err == ESP_OK && status == 200);
+            if (!used_warm) {
+                ESP_LOGW(TAG, "warm POST failed (err=%s status=%d after %ldms) -> fresh connection",
+                         esp_err_to_name(err), status, (long)((esp_timer_get_time() - t_start_us) / 1000));
+                resp_buf[0] = '\0';
+            }
+        }
+        drop_voice_client_locked(); /* one turn per warm connection */
+        xSemaphoreGive(s_voice_lock);
+    }
+
+    /* 2) Fresh connection fallback (no warm link, stale, or the server closed it). */
+    if (!used_warm) {
+        HttpBuf hb = {resp_buf, 0, kRespCap};
+        esp_http_client_config_t cfg = {};
+        cfg.url = url;
+        cfg.method = HTTP_METHOD_POST;
+        cfg.timeout_ms = 20000; /* Bounded 20 s timeout; single buffered Content-Length POST */
+        cfg.event_handler = http_buf_event_handler;
+        cfg.user_data = &hb;
+        cfg.buffer_size = 2048;
+        cfg.buffer_size_tx = 4096;
+        cfg.keep_alive_enable = false;
+
+        esp_http_client_handle_t client = esp_http_client_init(&cfg);
+        if (!client) {
+            heap_caps_free(resp_buf);
+            power_mgr_release_active();
+            return false;
+        }
+        set_turn_headers(client);
+        esp_http_client_set_header(client, "Connection", "close");
+        ESP_LOGI(TAG, "POST %s (%u bytes WAV)", url, (unsigned)wav_len);
+        err = esp_http_client_perform(client);
+        status = esp_http_client_get_status_code(client);
+        esp_http_client_cleanup(client);
+    }
+    ESP_LOGI(TAG, "voice POST done: %ldms warm=%d status=%d",
+             (long)((esp_timer_get_time() - t_start_us) / 1000), used_warm ? 1 : 0, status);
     power_mgr_release_active();
 
     if (err != ESP_OK || status != 200) {

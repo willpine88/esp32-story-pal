@@ -57,6 +57,13 @@ typedef enum {
 
 void net_client_start(void);
 bool net_client_is_wifi_ready(void);
+/* Block up to timeout_ms for Wi-Fi + IP (false at once while suspended for sleep). */
+bool net_client_wait_wifi_ready(int timeout_ms);
+/* Call at listen start: forces WIFI_PS_NONE, waits for the link and opens a keep-alive
+ * connection to the backend in the background so the voice POST starts on a warm link. */
+void net_client_voice_prepare(void);
+/* Duration of the last warm-up health request (ms), -1 if none yet. */
+int net_client_last_voice_prep_ms(void);
 void net_client_suspend_for_sleep(void);
 void net_client_resume_from_sleep(void);
 bool net_client_set_modem_sleep(bool enable);

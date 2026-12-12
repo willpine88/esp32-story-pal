@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import difflib
 import json
 import re
 from collections.abc import Sequence
@@ -11,7 +10,7 @@ from .models import CachedStoryItem
 from .skills.base import SkillDecision
 from .skills.fairy_tale import FairyTaleSkill, _violates_guardrail
 from .story_catalog import CURATED_FAIRY_TALES
-from .story_selector import extract_story_series_key, format_announcement_title
+from .story_selector import extract_story_series_key, format_announcement_title, fuzzy_title_score
 from .youtube import fold_vietnamese
 
 # Prompt's child-speech aliases plus common partial titles.
@@ -20,6 +19,8 @@ ALIASES = {
     "khan do": "Cô Bé Quàng Khăn Đỏ", "quang khan do": "Cô Bé Quàng Khăn Đỏ",
     "tre tram dot": "Cây Tre Trăm Đốt", "cay khe": "Ăn Khế Trả Vàng",
     "khe tra vang": "Ăn Khế Trả Vàng", "thuy tinh": "Sơn Tinh Thủy Tinh",
+    "bay chu de con": "Sói Và Bảy Chú Dê Con", "soi va bay chu de con": "Sói Và Bảy Chú Dê Con",
+    "ba chu heo con": "Ba Chú Heo Con",
 }
 
 
@@ -69,6 +70,8 @@ def _spoken_minutes(text: str) -> int | None:
 def _story_query(text: str) -> str:
     # Strip only command edges; title words such as 'Cô Bé' remain intact.
     text = re.sub(r"^(?:(?:be tho|tho|ban|oi|hay|lam on|cho em|cho be|cho con|em muon|be muon|con muon|toi muon)\s+)+", "", text)
+    # A misheard "kể" ("cửa chuyện", "cái chuyện") still precedes the chuyện/truyện keyword.
+    text = re.sub(r"^\S{1,4}\s+(?=(?:chuyen|truyen)\s+\S)", "", text)
     text = re.sub(r"^(?:(?:ke|mo|bat|nghe|doc|mot|cau|chuyen|truyen|co tich)(?:\s+|$))+", "", text)
     text = re.sub(r"(?:\s+(?:di|nha|nhe|nhe a|a|voi|cho be|cho em|cho con|cho be nghe|cho em nghe|cho con nghe|duoc khong))+$", "", " " + text)
     return text.strip()
@@ -89,18 +92,7 @@ def _match_title(query: str, stories: Sequence[CachedStoryItem]) -> str | None:
         if key == query:
             return title
         # Require most of the requested title; never match arbitrary one-word noise.
-        score = difflib.SequenceMatcher(None, query, key).ratio()
-        if len(query.split()) >= 2 and f" {query} " in f" {key} ":
-            score = max(score, 0.94)
-        key_words, query_words = key.split(), query.split()
-        # Child speech may add misheard words around an otherwise recognizable title.
-        # Only use windows for multiword titles; short/common fragments stay conservative.
-        if len(key_words) >= 3 and len(query_words) >= len(key_words):
-            for start in range(len(query_words) - len(key_words) + 1):
-                window = " ".join(query_words[start:start + len(key_words)])
-                window_score = difflib.SequenceMatcher(None, window, key).ratio()
-                if window_score >= 0.88:
-                    score = max(score, window_score)
+        score = fuzzy_title_score(query, key)
         if len(query.split()) >= 2 and score >= 0.82 and score > best_score:
             best_score, best_title = score, title
     return best_title

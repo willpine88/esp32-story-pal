@@ -11,6 +11,7 @@ import re
 import tempfile
 import time
 import unicodedata
+import uuid
 from pathlib import Path
 from typing import Any, Callable, Optional
 from urllib.parse import urlparse
@@ -291,6 +292,9 @@ class YouTubeSafeResolver:
         self._download_locks: dict[str, asyncio.Lock] = {}
         self._active_jobs: dict[str, ProgressiveMediaState] = {}
         self._bg_tasks: dict[str, asyncio.Task[Any]] = {}
+        # pending_id -> background resolve task for cache misses answered with a filler line.
+        self._pending: dict[str, asyncio.Task[Optional[StoryInfo]]] = {}
+        self._pending_story_ids: dict[str, str] = {}
 
     def _get_lock(self, key: str) -> asyncio.Lock:
         lock = self._download_locks.get(key)
@@ -358,6 +362,19 @@ class YouTubeSafeResolver:
                 matched.append(item)
         return matched
 
+    def _cache_eligible(self, item: CachedStoryItem, settings: ParentSettings) -> bool:
+        if not self._has_playable_audio(item.id):
+            return False
+        if settings.strict_allowlist_only and not matches_allowlist(
+            item.channel, "", settings.allowed_channels
+        ):
+            return False
+        # Check blocked keywords in case parent added new ones
+        title_lower = f"{item.title} {item.channel}".lower()
+        return not _contains_blocked_keyword(
+            title_lower, fold_vietnamese(title_lower), settings.blocked_keywords
+        )
+
     def find_in_cache(
         self,
         query: str,
@@ -373,19 +390,7 @@ class YouTubeSafeResolver:
         best_score = 0.0
 
         for item in self.storage.list_stories():
-            if not self._has_playable_audio(item.id):
-                continue
-
-            if settings.strict_allowlist_only and not matches_allowlist(
-                item.channel, "", settings.allowed_channels
-            ):
-                continue
-
-            # Check blocked keywords in case parent added new ones
-            title_lower = f"{item.title} {item.channel}".lower()
-            if _contains_blocked_keyword(
-                title_lower, fold_vietnamese(title_lower), settings.blocked_keywords
-            ):
+            if not self._cache_eligible(item, settings):
                 continue
 
             candidate_text = f"{item.title} {item.query_hint}"
@@ -405,6 +410,114 @@ class YouTubeSafeResolver:
                 best_item = item
 
         return best_item
+
+    def find_cached_story(
+        self,
+        query: str,
+        settings: ParentSettings,
+    ) -> Optional[CachedStoryItem]:
+        """Cache-first lookup: direct fuzzy hit or a fuzzy *series* match, then rotate
+        to the least-played cached episode of that series (never touches the network)."""
+        from .story_selector import extract_story_series_key, fuzzy_title_score
+
+        eligible = [it for it in self.storage.list_stories() if self._cache_eligible(it, settings)]
+        if not eligible:
+            return None
+        by_series: dict[str, list[CachedStoryItem]] = {}
+        for it in eligible:
+            key = extract_story_series_key(it.title, channel=it.channel) or it.id
+            by_series.setdefault(key, []).append(it)
+
+        series_key = ""
+        direct = self.find_in_cache(query, settings)
+        if direct is not None:
+            series_key = extract_story_series_key(direct.title, channel=direct.channel) or direct.id
+        else:
+            q_folded = fold_vietnamese(query)
+            q_key = extract_story_series_key(query)
+            if len(q_folded.split()) >= 2:
+                best = 0.0
+                for key in by_series:
+                    score = max(fuzzy_title_score(q_folded, key), fuzzy_title_score(q_key, key))
+                    if score >= 0.86 and score > best:
+                        best, series_key = score, key
+        if not series_key:
+            return None
+        episodes = by_series.get(series_key) or ([direct] if direct else [])
+        episodes = sorted(episodes, key=lambda s: (s.play_count, s.last_played_at or "", s.id))
+        return episodes[0] if episodes else direct
+
+    def _played_story_info(self, item: CachedStoryItem) -> StoryInfo:
+        updated = self.storage.mark_story_played(item.id) or item
+        return StoryInfo(
+            id=updated.id,
+            title=updated.title,
+            channel=updated.channel,
+            duration_sec=updated.duration_sec,
+            audio_url=updated.audio_url,
+            cached=True,
+            size_bytes=updated.size_bytes,
+        )
+
+    def resolve_cached_story(self, *, query: str, settings: ParentSettings) -> Optional[StoryInfo]:
+        """Instant (local-only) resolution; marks the chosen episode as played."""
+        clean_query = " ".join(query.strip().split())
+        if not clean_query:
+            return None
+        item = self.find_cached_story(clean_query, settings)
+        return self._played_story_info(item) if item else None
+
+    def start_pending_resolve(
+        self,
+        *,
+        query: str,
+        settings: ParentSettings,
+        on_resolved: Optional[Callable[[StoryInfo], Any]] = None,
+    ) -> str:
+        """Start a network resolve in the background; the device streams
+        ``/api/story/pending/<id>.mp3`` which waits for it (after a filler line)."""
+        pending_id = f"pq_{uuid.uuid4().hex[:16]}"
+
+        async def _run() -> Optional[StoryInfo]:
+            try:
+                story = await self.resolve_story(query=query, settings=settings)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("Pending resolve %s failed for %r: %s", pending_id, query[:60], exc)
+                return None
+            if story is not None:
+                self._pending_story_ids[pending_id] = story.id
+                if on_resolved is not None:
+                    # Fire-and-forget (e.g. title TTS warm-up): never delay the audio.
+                    try:
+                        maybe = on_resolved(story)
+                        if asyncio.iscoroutine(maybe):
+                            hook = asyncio.create_task(maybe)
+                            self._bg_tasks[f"hook_{pending_id}"] = hook
+                            hook.add_done_callback(
+                                lambda _t, k=f"hook_{pending_id}": self._bg_tasks.pop(k, None)
+                            )
+                    except Exception as exc:  # noqa: BLE001
+                        logger.debug("Pending on_resolved hook failed: %s", exc)
+            return story
+
+        self._pending[pending_id] = asyncio.create_task(_run(), name=f"pending_{pending_id}")
+        while len(self._pending) > 32:
+            oldest = next(iter(self._pending))
+            task = self._pending.pop(oldest)
+            if not task.done():
+                self._pending[oldest] = task  # never drop a live resolve
+                break
+            self._pending_story_ids.pop(oldest, None)
+        return pending_id
+
+    def get_pending(self, pending_id: str) -> Optional["asyncio.Task[Optional[StoryInfo]]"]:
+        return self._pending.get(pending_id)
+
+    def real_story_id(self, story_id: Optional[str]) -> Optional[str]:
+        """Map a pending id the device reports back onto the resolved story id."""
+        if story_id and story_id in self._pending_story_ids:
+            return self._pending_story_ids[story_id]
+        return story_id
 
     async def _search_youtube(self, query: str) -> list[dict[str, Any]]:
         search_expr = f"ytsearch5:{query.strip()} kể chuyện cổ tích cho bé"
@@ -943,19 +1056,10 @@ class YouTubeSafeResolver:
         if not clean_query:
             return None
 
-        # Tier 1: Local disk cache
-        cached = self.find_in_cache(clean_query, settings)
+        # Tier 1: Local disk cache (direct or series match, least-played episode first)
+        cached = self.find_cached_story(clean_query, settings)
         if cached:
-            updated = self.storage.mark_story_played(cached.id) or cached
-            return StoryInfo(
-                id=updated.id,
-                title=updated.title,
-                channel=updated.channel,
-                duration_sec=updated.duration_sec,
-                audio_url=updated.audio_url,
-                cached=True,
-                size_bytes=updated.size_bytes,
-            )
+            return self._played_story_info(cached)
 
         # Tier 2: Fast flat-playlist YouTube Search (ytsearch5)
         entries = await self._search_youtube(clean_query)

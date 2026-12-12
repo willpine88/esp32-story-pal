@@ -402,7 +402,8 @@ void vad_task(void *)
         if (s_debug_voice_test_req.exchange(false)) {
             voice_debug_test_result_t tr = {};
             tr.ran = true;
-            if (!net_client_is_wifi_ready() || !s_wav_buf) {
+            net_client_voice_prepare(); /* same warm-up as a real tap-to-talk */
+            if (!net_client_wait_wifi_ready(10000) || !s_wav_buf) {
                 utf8_copy(tr.err, sizeof(tr.err), !s_wav_buf ? "no_psram" : "wifi_down");
             } else {
                 audio_player_stop_sync();
@@ -447,6 +448,7 @@ void vad_task(void *)
                         bool ok = net_client_post_voice_turn_ex(s_wav_buf, wlen, false, &meta, &r);
                         int64_t t_resp = esp_timer_get_time();
                         tr.post_ms = (int)((t_resp - t0) / 1000LL);
+                        tr.prep_ms = net_client_last_voice_prep_ms();
                         tr.ok = ok;
                         utf8_copy(tr.action, sizeof(tr.action), r.action);
                         utf8_copy(tr.turn_id, sizeof(tr.turn_id), r.turn_id);
@@ -512,10 +514,12 @@ void vad_task(void *)
             continue;
         }
 
+        /* Warm the backend link while the child speaks (Wi-Fi PS off, wait for re-association
+         * after a wake, keep-alive TCP open) so the upload starts at full speed. */
+        net_client_voice_prepare();
         if (!net_client_is_wifi_ready()) {
-            app_state_set_notice("Đang kết nối Wi-Fi...", 2500);
-            s_busy.store(false);
-            continue;
+            /* Still re-associating after wake: listen anyway, the upload waits for the link. */
+            app_state_set_notice("Đang kết nối Wi-Fi...", 1500);
         }
 
         if (!s_wav_buf) {

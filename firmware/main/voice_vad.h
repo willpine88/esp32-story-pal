@@ -13,6 +13,7 @@ typedef struct {
     bool ok;
     int mic_samples;
     int post_ms;
+    int prep_ms; /* warm-up health request duration (-1 if none) */
     char action[24];
     char turn_id[16];
     char err[32];

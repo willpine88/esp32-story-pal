@@ -15,6 +15,7 @@ from ..tts import (
     format_play_story_reply,
     format_sleep_timer_reply,
 )
+from ..story_selector import spoken_story_title
 from ..youtube import DEFAULT_BLOCKED_EXACT_WORDS, DEFAULT_BLOCKED_PHRASES, fold_vietnamese
 from .base import Skill, SkillDecision, SkillDependencies
 
@@ -212,6 +213,51 @@ def _canonical_reply(
     return raw_reply or DEFAULT_SUGGEST_REPLY
 
 
+_BG_TASKS: set[asyncio.Task[Any]] = set()
+
+
+def _spawn_bg(coro: Any) -> None:
+    try:
+        task = asyncio.get_running_loop().create_task(coro)
+    except RuntimeError:
+        coro.close()
+        return
+    _BG_TASKS.add(task)
+    task.add_done_callback(_BG_TASKS.discard)
+
+
+def play_reply_for_story(story: StoryInfo) -> str:
+    """Title-specific announcement for a resolved story (pre-warmed per cached title)."""
+    title = spoken_story_title(story.title, channel=story.channel)
+    return format_play_story_reply(title) if title else STANDARD_ACTION_REPLIES["play_generic"]
+
+
+async def _safe_warm(tts: Any, text: str) -> None:
+    try:
+        await tts.synthesize(text)
+    except Exception as exc:  # noqa: BLE001
+        logger.debug("TTS warm skipped %r: %s", text[:40], exc)
+
+
+def _instant_play_reply(tts: Any, decision: SkillDecision, story: StoryInfo) -> str:
+    """Pick an announcement whose TTS is already on disk so the reply costs ~0 ms.
+
+    Preference: the resolved story's own title, then the child's matched title, then a
+    generic line (the title line is synthesized in the background for next time)."""
+    title_reply = play_reply_for_story(story)
+    is_cached = getattr(tts, "is_cached", None)
+    if is_cached is None:
+        return title_reply
+    options = [title_reply]
+    if decision.story_query and decision.story_query != decision.transcript:
+        options.append(format_play_story_reply(decision.story_query))
+    for option in options:
+        if is_cached(option):
+            return option
+    _spawn_bg(_safe_warm(tts, title_reply))
+    return STANDARD_ACTION_REPLIES["play_generic"]
+
+
 class FairyTaleSkill(Skill):
     """v1 Fairy-tale storytelling skill for children aged 5+."""
 
@@ -338,6 +384,7 @@ class FairyTaleSkill(Skill):
         volume_delta: Optional[int] = None
         tts_id: Optional[str] = None
         timings: dict[str, int] = {}
+        skip_tts = False
 
         async def _safe_tts(text: str) -> Optional[str]:
             # A TTS outage must never fail the turn: the device still shows reply_text
@@ -364,21 +411,66 @@ class FairyTaleSkill(Skill):
         elif action == "play_story" and decision.story_query:
             canonical_play_reply = format_play_story_reply(decision.story_query)
             reply_text = canonical_play_reply
-            # Run YouTube resolution and TTS synthesis concurrently to hide TTS latency
-            story, tts_id = await asyncio.gather(
-                _timed(
-                    "story",
-                    deps.youtube.resolve_story(
+            cached_resolver = getattr(deps.youtube, "resolve_cached_story", None)
+            if cached_resolver is not None:
+                # Tier 1 is local and instant: a cached title/series hit never waits on YouTube.
+                t0 = time.perf_counter()
+                story = cached_resolver(query=decision.story_query, settings=deps.settings)
+                timings["story"] = int((time.perf_counter() - t0) * 1000)
+                if story is not None:
+                    reply_text = _instant_play_reply(deps.tts, decision, story)
+                elif hasattr(deps.youtube, "start_pending_resolve"):
+                    # Real cache miss: answer now with a pre-warmed filler line while the
+                    # backend searches; the device streams the pending URL right after it,
+                    # which starts as soon as the first progressive chunk is ready.
+                    tts_service = deps.tts
+
+                    async def _warm_title(found: StoryInfo) -> None:
+                        await _safe_warm(tts_service, play_reply_for_story(found))
+
+                    pending_id = deps.youtube.start_pending_resolve(
                         query=decision.story_query,
                         settings=deps.settings,
+                        on_resolved=_warm_title,
+                    )
+                    story = StoryInfo(
+                        id=pending_id,
+                        title=decision.story_query[:120],
+                        audio_url=f"/api/story/pending/{pending_id}.mp3",
+                        cached=False,
+                    )
+                    reply_text = STANDARD_ACTION_REPLIES["searching"]
+                    is_cached = getattr(deps.tts, "is_cached", None)
+                    if is_cached is not None and not is_cached(reply_text):
+                        # Never block a miss on a cold TTS call: skip the filler this time.
+                        skip_tts = True
+                        _spawn_bg(_safe_warm(deps.tts, reply_text))
+                else:
+                    story = await _timed(
+                        "story",
+                        deps.youtube.resolve_story(query=decision.story_query, settings=deps.settings),
+                    )
+                    if story is not None:
+                        reply_text = _instant_play_reply(deps.tts, decision, story)
+                if story is None:
+                    action = "suggest"
+                    reply_text = DEFAULT_NOT_FOUND_REPLY
+            else:
+                # Run YouTube resolution and TTS synthesis concurrently to hide TTS latency
+                story, tts_id = await asyncio.gather(
+                    _timed(
+                        "story",
+                        deps.youtube.resolve_story(
+                            query=decision.story_query,
+                            settings=deps.settings,
+                        ),
                     ),
-                ),
-                _timed("tts", _safe_tts(canonical_play_reply)),
-            )
-            if story is None:
-                action = "suggest"
-                reply_text = DEFAULT_NOT_FOUND_REPLY
-                tts_id = None
+                    _timed("tts", _safe_tts(canonical_play_reply)),
+                )
+                if story is None:
+                    action = "suggest"
+                    reply_text = DEFAULT_NOT_FOUND_REPLY
+                    tts_id = None
         elif action == "volume_up":
             volume_delta = 15
             reply_text = STANDARD_ACTION_REPLIES["volume_up"]
@@ -391,7 +483,7 @@ class FairyTaleSkill(Skill):
         elif action in ("pause", "resume", "next", "retry"):
             reply_text = STANDARD_ACTION_REPLIES[action]
 
-        if tts_id is None:
+        if tts_id is None and not skip_tts:
             tts_id = await _timed("tts", _safe_tts(reply_text))
         tts_url = f"/api/tts/{tts_id}.mp3" if tts_id else ""
         mood = ACTION_TO_MOOD.get(action, "happy" if safe else "gentle")
