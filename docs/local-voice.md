@@ -39,9 +39,25 @@ existing Compose deployment. ASR is independent of backend container restarts.
 An unavailable ASR returns HTTP 502 and logs `stt_error`; it never falls back to
 the disabled external proxy. Unknown speech gets the existing friendly retry.
 
+### Cloud transcription: `gemini_transcribe`
+
+Set `STT_ENGINE=gemini_transcribe` (with `INTENT_ENGINE=rules`) and
+`GEMINI_API_KEY` in `backend/.env`, then recreate the backend. Each turn sends
+the silence-trimmed WAV inline (base64, no file upload) to the official Gemini
+Interactions API (`POST /v1beta/interactions`, model `gemini-transcribe-1`,
+`language_codes=["vi-VN"]`, verbatim mode). Cached story titles, query hints and
+command words go in as `custom_vocabulary`. If the call fails or takes longer
+than `GEMINI_STT_TIMEOUT_SEC` (6 s), the same audio goes to the local Cohere ASR.
+The same Vietnamese rules then pick the intent. Without a key the backend logs
+a warning and stays on Cohere. `/api/health` shows `stt_engine` (configured) and
+`stt_last_engine` (`cohere_local(fallback)` after a fallback). The turn log's
+`model=` field and the `turn id=… stt engine=… stt_ms=…` line record the engine
+and latency per turn. `scripts/compare_stt.py` runs both engines on the same
+clips.
+
 To restore Gemini later, set **both** `STT_ENGINE=gemini` and
 `INTENT_ENGINE=gemini`, configure the retained `AI_*` settings, and recreate
-the backend. Other engine combinations fail at startup.
+the backend. `STT_ENGINE=gemini_transcribe` with `INTENT_ENGINE=rules` is also allowed. Other engine combinations fail at startup.
 
 Rules cover named stories (accent-insensitive aliases, fuzzy title/series and
 query hints), random/new/other stories, pause/stop, resume, volume and sleep

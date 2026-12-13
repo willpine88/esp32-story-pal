@@ -17,6 +17,10 @@ class AppConfig:
     intent_engine: str = "rules"
     stt_base_url: str = "http://127.0.0.1:8421"
     stt_timeout_sec: float = 30.0
+    gemini_api_key: str = field(default="", repr=False)
+    gemini_stt_model: str = "gemini-transcribe-1"
+    gemini_stt_timeout_sec: float = 6.0
+    gemini_stt_languages: list[str] = field(default_factory=lambda: ["vi-VN"])
     ai_base_url: str = "http://127.0.0.1:8317/v1"
     ai_api_key: str = ""
     ai_model: str = "gemini-3.1-flash-lite"
@@ -31,7 +35,7 @@ class AppConfig:
     tts_voice: str = "vi-VN-HoaiMyNeural"
     max_voice_bytes: int = 10 * 1024 * 1024
     max_ota_bytes: int = 16 * 1024 * 1024
-    app_version: str = "1.4.4"
+    app_version: str = "1.4.5"
     tz_offset_hours: int = 7
     voice_debug_keep: int = 20
     silence_gate: bool = True
@@ -86,6 +90,10 @@ class AppConfig:
             intent_engine=os.getenv("INTENT_ENGINE", "rules").strip(),
             stt_base_url=os.getenv("STT_BASE_URL", "http://127.0.0.1:8421").rstrip("/"),
             stt_timeout_sec=float(os.getenv("STT_TIMEOUT_SEC", "30")),
+            gemini_api_key=os.getenv("GEMINI_API_KEY", "").strip(),
+            gemini_stt_model=os.getenv("GEMINI_STT_MODEL", "gemini-transcribe-1").strip(),
+            gemini_stt_timeout_sec=float(os.getenv("GEMINI_STT_TIMEOUT_SEC", "6")),
+            gemini_stt_languages=_parse_csv(os.getenv("GEMINI_STT_LANGUAGES", "vi-VN")),
             ai_base_url=os.getenv("AI_BASE_URL", "http://127.0.0.1:8317/v1").rstrip("/"),
             ai_api_key=os.getenv("AI_API_KEY", "").strip(),
             ai_model=os.getenv("AI_MODEL", "gemini-3.1-flash-lite").strip(),

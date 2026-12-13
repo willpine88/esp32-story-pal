@@ -358,6 +358,8 @@ class HealthResponse(BaseModel):
     status: str = "ok"
     version: str
     model: str
+    stt_engine: str = ""
+    stt_last_engine: str = ""
     active_skill: str
     cached_stories: int
     ota_version: str = ""

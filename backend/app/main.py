@@ -25,6 +25,7 @@ from .config import AppConfig
 from .intent_rules import parse_intent
 from .missions import MissionService
 from .stt_client import LocalSTTClient
+from .gemini_stt import FallbackSTT, GeminiTranscribeClient
 from .models import (
     BatteryTelemetry,
     CachedStoryItem,
@@ -66,6 +67,7 @@ from .story_selector import (
     count_series_episodes,
     extract_story_series_key,
     plan_series_cap_pruning,
+    format_announcement_title,
     select_next_story,
     spoken_story_title,
 )
@@ -129,6 +131,7 @@ def create_app(
     config: Optional[AppConfig] = None,
     ai_client: Optional[AIClient] = None,
     stt_client: Optional[LocalSTTClient] = None,
+    gemini_stt_client: Optional[Any] = None,
     youtube_resolver: Optional[YouTubeSafeResolver] = None,
     tts_service: Optional[TTSService] = None,
     mission_service: Optional[MissionService] = None,
@@ -136,13 +139,44 @@ def create_app(
 ) -> FastAPI:
     cfg = config or AppConfig.from_env()
     cfg.ensure_directories()
-    if (cfg.stt_engine, cfg.intent_engine) not in (("cohere_local", "rules"), ("gemini", "gemini")):
-        raise ValueError("Use STT_ENGINE=cohere_local / INTENT_ENGINE=rules or gemini / gemini")
-    # An explicitly supplied legacy client remains a supported injection point.
-    use_local = cfg.stt_engine == "cohere_local" and ai_client is None
-    stt = (stt_client or LocalSTTClient(cfg.stt_base_url, cfg.stt_timeout_sec)) if use_local else None
-
+    if (cfg.stt_engine, cfg.intent_engine) not in (
+        ("cohere_local", "rules"), ("gemini_transcribe", "rules"), ("gemini", "gemini")
+    ):
+        raise ValueError(
+            "Use STT_ENGINE=cohere_local|gemini_transcribe / INTENT_ENGINE=rules or gemini / gemini"
+        )
     storage = Storage(cfg.db_path)
+
+    def _stt_vocabulary() -> list[str]:
+        terms: list[str] = []
+        for item in storage.list_stories():
+            terms.append(format_announcement_title(item.title, channel=item.channel))
+            terms.extend(h.strip() for h in item.query_hint.split("|") if h.strip())
+        return terms
+
+    # An explicitly supplied legacy client remains a supported injection point.
+    use_local = cfg.stt_engine in ("cohere_local", "gemini_transcribe") and ai_client is None
+    stt: Optional[Any] = None
+    stt_engine_label = "gemini_audio_llm"
+    if use_local:
+        local_stt = stt_client or LocalSTTClient(cfg.stt_base_url, cfg.stt_timeout_sec)
+        stt, stt_engine_label = local_stt, "cohere_local"
+        if cfg.stt_engine == "gemini_transcribe":
+            if gemini_stt_client is None and not cfg.gemini_api_key:
+                logger.warning("STT_ENGINE=gemini_transcribe but GEMINI_API_KEY is missing; using cohere_local")
+                stt_engine_label = "cohere_local (gemini_transcribe: no key)"
+            else:
+                primary = gemini_stt_client or GeminiTranscribeClient(
+                    cfg.gemini_api_key,
+                    model=cfg.gemini_stt_model,
+                    language_codes=cfg.gemini_stt_languages,
+                    timeout_sec=cfg.gemini_stt_timeout_sec,
+                    vocabulary=_stt_vocabulary,
+                )
+                stt = FallbackSTT(primary, local_stt, primary_name="gemini_transcribe", fallback_name="cohere_local")
+                stt_engine_label = "gemini_transcribe"
+    logger.info("Voice STT engine: %s", stt_engine_label)
+
     missions = mission_service or MissionService(storage, tz_offset_hours=cfg.tz_offset_hours)
     ota_manager = OTAManager(cfg.ota_dir, max_bytes=cfg.max_ota_bytes)
     ai = ai_client or AIClient(
@@ -402,7 +436,13 @@ def create_app(
         return HealthResponse(
             status="ok",
             version=cfg.app_version,
-            model="CohereLabs/cohere-transcribe-2.0 + rules" if stt is not None else cfg.ai_model,
+            model=(
+                f"{cfg.gemini_stt_model} (fallback cohere-transcribe-2.0) + rules"
+                if isinstance(stt, FallbackSTT)
+                else "CohereLabs/cohere-transcribe-2.0 + rules" if stt is not None else cfg.ai_model
+            ),
+            stt_engine=stt_engine_label,
+            stt_last_engine=getattr(stt, "last_engine", stt_engine_label) if stt is not None else "",
             active_skill=settings.active_skill,
             cached_stories=storage.count_stories(),
             ota_version=ota_meta.version if ota_meta.available else "",
@@ -610,15 +650,19 @@ def create_app(
             timings["llm"] = 0
         elif stt is not None:
             try:
-                transcript = await stt.transcribe(wav_bytes)
+                if isinstance(stt, FallbackSTT):
+                    transcript, stt_used = await stt.transcribe_with_engine(wav_bytes)
+                else:
+                    transcript, stt_used = await stt.transcribe(wav_bytes), "cohere_local"
             except AIClientError as exc:
                 _mark("stt", t)
-                turn_log.error("turn id=%s FAILED stt_error upload=%d stt_ms=%d total=%d: %s", turn_id, timings["upload"], timings["stt"], int((time.perf_counter() - started) * 1000), exc)
+                turn_log.error("turn id=%s FAILED stt_error engine=%s upload=%d stt_ms=%d total=%d: %s", turn_id, stt_engine_label, timings["upload"], timings["stt"], int((time.perf_counter() - started) * 1000), exc)
                 raise HTTPException(status_code=502, detail="Local speech service temporarily unavailable") from exc
             t = _mark("stt", t)
             decision = parse_intent(transcript, stories=storage.list_stories(), blocked_keywords=settings.blocked_keywords)
             t = _mark("intent", t)
-            model_used = "cohere_local/rules"
+            model_used = f"{stt_used}/rules"
+            logger.info("turn id=%s stt engine=%s stt_ms=%d", turn_id, stt_used, timings["stt"])
         else:
             try:
                 raw_ai_output, model_used = await ai.infer_audio_turn(
