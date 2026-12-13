@@ -70,6 +70,8 @@ async def main() -> int:
     try:
         for rnd in range(args.rounds):
             for wav_path in args.wavs:
+                if not wav_path.exists():  # voice_debug rotates while live turns arrive
+                    continue
                 wav = wav_path.read_bytes()
                 c_text, c_ms = await timed(coh, wav)
                 g_text, g_ms = await timed(gem, wav)

@@ -69,6 +69,7 @@ def test_request_shape_and_parse():
         ({"output_text": "a"}, "a"),
         ({"outputs": [{"type": "text", "text": "b"}]}, "b"),
         ({"status": "completed", "steps": [{"type": "model_output", "content": [{"text": "c"}]}]}, "c"),
+        ({"status": "completed", "id": "x"}, ""),
     ],
 )
 def test_extract_text_shapes(payload, text):

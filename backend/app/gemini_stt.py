@@ -57,6 +57,8 @@ def _extract_text(payload: Any) -> str:
         if parts:
             break
     if not parts:
+        if status in ("completed", "COMPLETED"):
+            return ""  # completed with no steps: no speech in the clip
         raise ValueError("no transcript text in response")
     return " ".join(p.strip() for p in parts if p.strip())
 
