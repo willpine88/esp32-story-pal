@@ -1,4 +1,4 @@
-"""gemini_transcribe engine: request shape, response parsing and Cohere fallback."""
+"""gemini_transcribe engine: request shape, response parsing and retry on failure."""
 
 import asyncio
 import base64
@@ -10,21 +10,9 @@ from fastapi.testclient import TestClient
 
 from app.ai_client import AIClientError
 from app.config import AppConfig
-from app.gemini_stt import FallbackSTT, GeminiTranscribeClient, _extract_text
+from app.gemini_stt import GeminiTranscribeClient, _extract_text
 from app.main import create_app
 from test_api import StubTTS, StubYouTube, _make_dummy_wav
-
-
-class LocalSTT:
-    def __init__(self):
-        self.calls = 0
-
-    async def transcribe(self, wav_bytes):
-        self.calls += 1
-        return "kể chuyện Thạch Sanh"
-
-    async def aclose(self):
-        pass
 
 
 async def _client(handler, **kw):
@@ -100,57 +88,80 @@ def test_errors_raise(mode):
     asyncio.run(run())
 
 
-def test_fallback_to_cohere():
-    class Broken:
-        async def transcribe(self, wav_bytes):
-            raise AIClientError("timeout")
+class FakeGemini:
+    def __init__(self):
+        self.calls = 0
+        self.fail = False
 
-    local = LocalSTT()
-    fb = FallbackSTT(Broken(), local, primary_name="gemini_transcribe", fallback_name="cohere_local")
-    text, engine = asyncio.run(fb.transcribe_with_engine(b""))
-    assert text == "kể chuyện Thạch Sanh" and engine == "cohere_local(fallback)" and local.calls == 1
+    async def transcribe(self, wav_bytes):
+        self.calls += 1
+        if self.fail:
+            raise AIClientError("Gemini STT failed: TimeoutError")
+        return "Thỏ ơi kể chuyện Tấm Cám đi nha"
+
+    async def aclose(self):
+        pass
 
 
-def test_app_gemini_engine_and_fallback(tmp_path):
-    cfg = AppConfig(data_dir=tmp_path, stt_engine="gemini_transcribe")
+def test_app_gemini_pipeline_error_retry_and_silence_gate(tmp_path):
+    cfg = AppConfig(data_dir=tmp_path)
     cfg.ensure_directories()
+    gem = FakeGemini()
+    yt = StubYouTube(cfg.audio_cache_dir)
+    app = create_app(config=cfg, stt_client=gem, youtube_resolver=yt, tts_service=StubTTS(cfg.tts_cache_dir))
 
-    class Gemini:
-        fail = False
+    async def fail_proxy(**kwargs):
+        raise AssertionError("rules pipeline contacted the audio LLM")
 
-        async def transcribe(self, wav_bytes):
-            if self.fail:
-                raise AIClientError("down")
-            return "Thỏ ơi kể chuyện Tấm Cám đi nha"
-
-        async def aclose(self):
-            pass
-
-    gem, local = Gemini(), LocalSTT()
-    app = create_app(
-        config=cfg, stt_client=local, gemini_stt_client=gem,
-        youtube_resolver=StubYouTube(cfg.audio_cache_dir), tts_service=StubTTS(cfg.tts_cache_dir),
-    )
+    app.state.ai.infer_audio_turn = fail_proxy
     with TestClient(app) as client:
         health = client.get("/api/health").json()
         assert health["stt_engine"] == "gemini_transcribe"
-        assert health["model"].startswith("gemini-transcribe-1")
-        r = client.post("/api/voice/turn?dry_run=1", content=_make_dummy_wav()).json()
-        assert r["action"] == "play_story" and "Tấm Cám" in r["transcript"] and local.calls == 0
+        assert health["model"] == "gemini-transcribe-1 + rules"
+        r = client.post("/api/voice/turn?dry_run=1", content=_make_dummy_wav())
+        assert r.status_code == 200
+        body = r.json()
+        assert body["action"] == "play_story" and yt.calls == ["Tấm Cám"]
+        assert "stt" in body["timings"] and "intent" in body["timings"]
+        assert client.get("/api/health").json()["stt_last_status"] == "ok"
+        # Error or timeout: no fallback engine, the device gets the normal retry reply.
         gem.fail = True
-        r = client.post("/api/voice/turn?dry_run=1", content=_make_dummy_wav()).json()
-        assert "Thạch Sanh" in r["transcript"] and local.calls == 1
-        assert client.get("/api/health").json()["stt_last_engine"] == "cohere_local(fallback)"
+        r = client.post("/api/voice/turn?dry_run=1", content=_make_dummy_wav())
+        assert r.status_code == 200 and r.json()["action"] == "retry"
+        assert client.get("/api/health").json()["stt_last_status"].startswith("error")
+        # Silent clip never reaches Gemini.
+        calls = gem.calls
+        wav = _make_dummy_wav()
+        r = client.post("/api/voice/turn?dry_run=1", content=wav[:44] + bytes(len(wav) - 44))
+        assert r.json()["action"] == "retry" and gem.calls == calls
     app.state.storage.close()
 
 
-def test_app_gemini_without_key_uses_cohere(tmp_path):
-    cfg = AppConfig(data_dir=tmp_path, stt_engine="gemini_transcribe")
+def test_app_without_key_returns_retry(tmp_path):
+    cfg = AppConfig(data_dir=tmp_path)
     cfg.ensure_directories()
-    app = create_app(config=cfg, stt_client=LocalSTT(), tts_service=StubTTS(cfg.tts_cache_dir))
-    health = TestClient(app).get("/api/health").json()
-    assert health["stt_engine"].startswith("cohere_local")
+    app = create_app(config=cfg, tts_service=StubTTS(cfg.tts_cache_dir))
+    with TestClient(app) as client:
+        assert client.get("/api/health").json()["stt_engine"] == "gemini_transcribe (no key)"
+        r = client.post("/api/voice/turn?dry_run=1", content=_make_dummy_wav())
+        assert r.status_code == 200 and r.json()["action"] == "retry"
     app.state.storage.close()
+
+
+def test_invalid_provider_pair_fails_early(tmp_path):
+    with pytest.raises(ValueError, match="STT_ENGINE"):
+        create_app(config=AppConfig(data_dir=tmp_path, stt_engine="cohere_local"))
+    with pytest.raises(ValueError, match="STT_ENGINE"):
+        create_app(config=AppConfig(data_dir=tmp_path, intent_engine="gemini"))
+
+
+def test_engine_env(monkeypatch):
+    monkeypatch.delenv("STT_ENGINE", raising=False)
+    assert AppConfig.from_env().stt_engine == "gemini_transcribe"
+    monkeypatch.setenv("STT_ENGINE", "gemini")
+    monkeypatch.setenv("INTENT_ENGINE", "gemini")
+    cfg = AppConfig.from_env()
+    assert (cfg.stt_engine, cfg.intent_engine) == ("gemini", "gemini")
 
 
 def test_key_not_in_repr():

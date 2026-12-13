@@ -1,9 +1,9 @@
-"""Gemini Transcribe (``gemini-transcribe-1``) STT with automatic local fallback.
+"""Gemini Transcribe (``gemini-transcribe-1``) speech-to-text, the only voice STT.
 
 Calls the official Gemini Interactions API with inline base64 WAV (no file upload),
 Vietnamese language hint and a custom vocabulary built from cached story titles.
-Any error or timeout falls back to the local Cohere ASR so a turn never dies on the
-cloud path. The API key is read from the environment only and never logged.
+Any error or timeout raises ``AIClientError``; the voice turn then answers with the
+normal retry reply. The API key is read from the environment only and never logged.
 """
 
 from __future__ import annotations
@@ -11,7 +11,6 @@ from __future__ import annotations
 import asyncio
 import base64
 import logging
-import time
 from collections.abc import Callable, Sequence
 from typing import Any
 
@@ -118,6 +117,8 @@ class GeminiTranscribeClient:
         }
 
     async def transcribe(self, wav_bytes: bytes) -> str:
+        if not self._headers["x-goog-api-key"]:
+            raise AIClientError("Gemini STT failed: GEMINI_API_KEY missing")
         trimmed = trim_wav_silence(wav_bytes, pad_ms=150)
         try:
             # Hard wall-clock budget: httpx timeouts are per phase, not per request.
@@ -136,41 +137,3 @@ class GeminiTranscribeClient:
 
     async def aclose(self) -> None:
         await self._client.aclose()
-
-
-class FallbackSTT:
-    """Try ``primary``; on any error/timeout use ``fallback``. Records the engine used."""
-
-    def __init__(self, primary: Any, fallback: Any, *, primary_name: str, fallback_name: str) -> None:
-        self.primary = primary
-        self.fallback = fallback
-        self.primary_name = primary_name
-        self.fallback_name = fallback_name
-        self.last_engine = primary_name
-        self.last_error = ""
-
-    async def transcribe(self, wav_bytes: bytes) -> str:
-        text, _engine = await self.transcribe_with_engine(wav_bytes)
-        return text
-
-    async def transcribe_with_engine(self, wav_bytes: bytes) -> tuple[str, str]:
-        t0 = time.perf_counter()
-        try:
-            text = await self.primary.transcribe(wav_bytes)
-            self.last_engine, self.last_error = self.primary_name, ""
-            return text, self.primary_name
-        except AIClientError as exc:
-            self.last_error = str(exc)[:300]
-            logger.warning(
-                "STT %s failed after %dms, falling back to %s: %s",
-                self.primary_name, int((time.perf_counter() - t0) * 1000), self.fallback_name, exc,
-            )
-        text = await self.fallback.transcribe(wav_bytes)
-        self.last_engine = f"{self.fallback_name}(fallback)"
-        return text, self.last_engine
-
-    async def aclose(self) -> None:
-        for client in (self.primary, self.fallback):
-            close = getattr(client, "aclose", None)
-            if close is not None:
-                await close()
