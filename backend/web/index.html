@@ -1,0 +1,539 @@
+<!DOCTYPE html>
+<html lang="vi">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1.0">
+  <title>Bé Thỏ Story Pal — Bảng Điều Khiển Phụ Huynh</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header class="topbar">
+    <div class="topbar-inner">
+      <div class="brand">
+        <h1>Bé Thỏ Story Pal</h1>
+        <p class="subtitle">Nhiệm vụ của Bé Thỏ &amp; Bảng điều khiển phụ huynh</p>
+      </div>
+      <div class="status-pill" id="health-pill">Đang kết nối...</div>
+    </div>
+  </header>
+
+  <nav class="tabbar" role="tablist" aria-label="Điều hướng chính">
+    <div class="tabbar-inner">
+      <button type="button" class="tab-btn active" role="tab" id="tab-btn-overview" data-tab="overview" aria-selected="true" aria-controls="panel-overview">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M3 10.5 12 3l9 7.5"></path>
+          <path d="M5 9.5V20a1 1 0 0 0 1 1h12a1 1 0 0 0 1-1V9.5"></path>
+        </svg>
+        <span class="tab-label">Tổng quan</span>
+        <span class="tab-dot hidden" id="tab-badge-overview" aria-label="Nhiệm vụ chờ duyệt"></span>
+      </button>
+
+      <button type="button" class="tab-btn" role="tab" id="tab-btn-tasks" data-tab="tasks" aria-selected="false" aria-controls="panel-tasks">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M9 11l3 3L22 4"></path>
+          <path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"></path>
+        </svg>
+        <span class="tab-label">Nhiệm vụ</span>
+        <span class="tab-count hidden" id="tab-badge-tasks">0</span>
+      </button>
+
+      <button type="button" class="tab-btn" role="tab" id="tab-btn-stories" data-tab="stories" aria-selected="false" aria-controls="panel-stories">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <path d="M4 19.5A2.5 2.5 0 0 1 6.5 17H20"></path>
+          <path d="M6.5 2H20v20H6.5A2.5 2.5 0 0 1 4 19.5v-15A2.5 2.5 0 0 1 6.5 2z"></path>
+        </svg>
+        <span class="tab-label">Truyện</span>
+      </button>
+
+      <button type="button" class="tab-btn" role="tab" id="tab-btn-history" data-tab="history" aria-selected="false" aria-controls="panel-history">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="9"></circle>
+          <polyline points="12 7 12 12 15.5 14"></polyline>
+        </svg>
+        <span class="tab-label">Lịch sử</span>
+      </button>
+
+      <button type="button" class="tab-btn" role="tab" id="tab-btn-settings" data-tab="settings" aria-selected="false" aria-controls="panel-settings">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <circle cx="12" cy="12" r="3"></circle>
+          <path d="M19.4 15a1.65 1.65 0 0 0 .33 1.82l.06.06a2 2 0 1 1-2.83 2.83l-.06-.06a1.65 1.65 0 0 0-1.82-.33 1.65 1.65 0 0 0-1 1.51V21a2 2 0 0 1-4 0v-.09a1.65 1.65 0 0 0-1-1.51 1.65 1.65 0 0 0-1.82.33l-.06.06a2 2 0 1 1-2.83-2.83l.06-.06a1.65 1.65 0 0 0 .33-1.82 1.65 1.65 0 0 0-1.51-1H3a2 2 0 0 1 0-4h.09a1.65 1.65 0 0 0 1.51-1 1.65 1.65 0 0 0-.33-1.82l-.06-.06a2 2 0 1 1 2.83-2.83l.06.06a1.65 1.65 0 0 0 1.82.33h.01a1.65 1.65 0 0 0 1-1.51V3a2 2 0 0 1 4 0v.09a1.65 1.65 0 0 0 1 1.51h.01a1.65 1.65 0 0 0 1.82-.33l.06-.06a2 2 0 1 1 2.83 2.83l-.06.06a1.65 1.65 0 0 0-.33 1.82v.01a1.65 1.65 0 0 0 1.51 1H21a2 2 0 0 1 0 4h-.09a1.65 1.65 0 0 0-1.51 1z"></path>
+        </svg>
+        <span class="tab-label">Cài đặt</span>
+      </button>
+
+      <button type="button" class="tab-btn" role="tab" id="tab-btn-firmware" data-tab="firmware" aria-selected="false" aria-controls="panel-firmware">
+        <svg class="tab-icon" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true">
+          <rect x="4" y="4" width="16" height="16" rx="2"></rect>
+          <rect x="9" y="9" width="6" height="6"></rect>
+          <path d="M9 1v3M15 1v3M9 20v3M15 20v3M20 9h3M20 14h3M1 9h3M1 14h3"></path>
+        </svg>
+        <span class="tab-label">Firmware</span>
+      </button>
+    </div>
+  </nav>
+
+  <main class="container">
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <!-- ==================== TAB 1: TỔNG QUAN ==================== -->
+    <div class="tab-panel" id="panel-overview" role="tabpanel" aria-labelledby="tab-btn-overview" data-panel="overview">
+      <section class="stats-grid" aria-label="Trạng thái thiết bị và hệ thống">
+        <article class="stat-card">
+          <span class="stat-label">Trạng thái máy chủ</span>
+          <strong class="stat-value" id="stat-status">Đang kiểm tra...</strong>
+          <span class="stat-sub" id="stat-model">—</span>
+        </article>
+        <article class="stat-card">
+          <span class="stat-label">Firmware OTA</span>
+          <strong class="stat-value" id="stat-ota">Chưa có</strong>
+          <span class="stat-sub" id="stat-stories-sub">0 truyện lưu máy</span>
+        </article>
+        <article class="stat-card">
+          <span class="stat-label">Chế độ / Kỹ năng</span>
+          <strong class="stat-value" id="stat-skill">—</strong>
+          <span class="stat-sub" id="stat-mode-sub">Đang tải...</span>
+        </article>
+        <article class="stat-card">
+          <span class="stat-label">Khung giờ hiện tại</span>
+          <strong class="stat-value" id="stat-timeslot">—</strong>
+          <span class="stat-sub" id="stat-timeslot-range">—</span>
+        </article>
+      </section>
+
+      <section class="card battery-card" id="battery-card" aria-label="Trạng thái pin Bé Thỏ">
+        <div class="card-header">
+          <div class="title-with-badge">
+            <h2>Pin Bé Thỏ</h2>
+            <span class="badge badge-neutral" id="bat-state-badge">Chưa có dữ liệu</span>
+          </div>
+          <span class="item-meta" id="bat-updated-at">Chưa nhận từ thiết bị</span>
+        </div>
+
+        <div class="battery-main">
+          <div class="battery-summary">
+            <div class="battery-percent-row">
+              <strong class="battery-percent" id="bat-percent">—</strong>
+              <span class="battery-submeta" id="bat-details">Đang chờ thiết bị báo pin...</span>
+            </div>
+            <progress class="bat-meter bat-usb" id="bat-meter" max="100" value="0"></progress>
+            <p class="item-meta bat-power-meta" id="bat-power-meta"></p>
+          </div>
+          <div class="battery-history-wrap" id="bat-history-wrap">
+            <div class="battery-history-hdr">
+              <span class="item-meta">Lịch sử pin gần đây</span>
+              <span class="item-meta" id="bat-history-range">—</span>
+            </div>
+            <div class="battery-sparkline" id="bat-sparkline" aria-label="Biểu đồ lịch sử pin"></div>
+          </div>
+        </div>
+      </section>
+
+      <section class="card wallet-hero" aria-label="Ví cà rốt của bé">
+        <div class="card-header">
+          <div>
+            <h2>Ví Cà Rốt của Bé</h2>
+            <p class="item-meta" id="onboarding-banner">Đang tải trạng thái...</p>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="refresh-overview-btn">Làm mới</button>
+        </div>
+
+        <div class="wallet-grid">
+          <article class="wallet-stat highlight">
+            <span class="stat-label">Cà rốt hiện có</span>
+            <strong class="wallet-big" id="wallet-carrots">0</strong>
+          </article>
+          <article class="wallet-stat">
+            <span class="stat-label">Ngôi sao tích lũy</span>
+            <strong class="wallet-big" id="wallet-stars">0 / 5</strong>
+          </article>
+          <article class="wallet-stat">
+            <span class="stat-label">Lượt nghe hôm nay</span>
+            <strong class="wallet-big" id="wallet-turns">0 / 6</strong>
+          </article>
+          <article class="wallet-stat">
+            <span class="stat-label">Đã trừ hôm nay</span>
+            <strong class="wallet-big" id="wallet-deducted">0 / 2</strong>
+          </article>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Nhiệm vụ đang chạy và chờ duyệt">
+        <div class="card-header">
+          <h2>Đang chạy &amp; Chờ bố mẹ duyệt</h2>
+          <span class="badge badge-warn hidden" id="pending-count-badge">0 chờ duyệt</span>
+        </div>
+        <div id="overview-active-run-box" class="list-stack"></div>
+        <div id="overview-pending-runs-list" class="list-stack"></div>
+        <div id="overview-idle-box" class="empty-state hidden">
+          <p class="empty-note">Hiện chưa có nhiệm vụ nào đang chạy hoặc chờ duyệt.</p>
+          <button type="button" class="btn btn-secondary btn-sm" id="goto-tasks-btn">Mở tab Nhiệm vụ</button>
+        </div>
+      </section>
+    </div>
+
+    <!-- ==================== TAB 2: NHIỆM VỤ ==================== -->
+    <div class="tab-panel hidden" id="panel-tasks" role="tabpanel" aria-labelledby="tab-btn-tasks" data-panel="tasks">
+      <section class="card" id="tasks-live-card" aria-label="Nhiệm vụ đang chạy và chờ duyệt">
+        <div class="card-header">
+          <div class="title-with-badge">
+            <h2>Đang chạy &amp; Chờ duyệt</h2>
+            <span class="badge badge-warn hidden" id="tasks-pending-badge">0 chờ duyệt</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="refresh-tasks-btn">Làm mới</button>
+        </div>
+        <div id="tasks-active-run-box" class="list-stack"></div>
+        <div id="tasks-pending-runs-list" class="list-stack"></div>
+        <p id="tasks-idle-note" class="empty-note hidden">Chưa có nhiệm vụ nào đang chạy — chọn một nhiệm vụ bên dưới để bắt đầu.</p>
+      </section>
+
+      <section class="card" aria-label="Bắt đầu nhiệm vụ mới">
+        <div class="card-header">
+          <h2>Bắt đầu nhiệm vụ mới</h2>
+          <span class="item-meta" id="tasks-wallet-mini">Ví: —</span>
+        </div>
+        <div id="task-launch-grid" class="task-launch-grid">
+          <p class="empty-note">Đang tải danh sách nhiệm vụ...</p>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Điều chỉnh cà rốt thủ công">
+        <div class="card-header">
+          <h2>Thưởng / Trừ cà rốt thủ công</h2>
+        </div>
+        <form id="wallet-adjust-form" class="adjust-bar">
+          <input type="text" id="wallet-adjust-note" maxlength="200" placeholder="Ghi chú (VD: Tự xúc ăn ngoan, nhắc nhẹ đi ngủ)">
+          <div class="adjust-buttons">
+            <button type="button" class="btn btn-safe" id="btn-adjust-plus">+1 Cà rốt</button>
+            <button type="button" class="btn btn-danger" id="btn-adjust-minus">-1 Cà rốt</button>
+          </div>
+        </form>
+      </section>
+
+      <details class="card collapsible-card" id="task-config-details">
+        <summary class="collapsible-summary">
+          <div>
+            <h2>Chỉnh sửa định nghĩa nhiệm vụ</h2>
+            <p class="item-meta">Tùy chỉnh tên, thời gian đếm ngược, số cà rốt thưởng/phạt và gợi ý.</p>
+          </div>
+          <span class="chevron" aria-hidden="true">▾</span>
+        </summary>
+        <div id="task-config-list" class="list-stack collapsible-body">
+          <p class="empty-note">Đang tải cấu hình nhiệm vụ...</p>
+        </div>
+      </details>
+    </div>
+
+    <!-- ==================== TAB 3: TRUYỆN ==================== -->
+    <div class="tab-panel hidden" id="panel-stories" role="tabpanel" aria-labelledby="tab-btn-stories" data-panel="stories">
+      <section class="card" aria-label="Kho truyện đã lưu trên máy">
+        <div class="card-header">
+          <div class="title-with-badge">
+            <h2>Kho truyện đã lưu</h2>
+            <span class="badge badge-neutral" id="stories-summary-badge">0 truyện</span>
+          </div>
+          <button type="button" class="btn btn-secondary btn-sm" id="refresh-stories-btn">Làm mới</button>
+        </div>
+
+        <div class="toolbar">
+          <div class="search-wrap">
+            <input type="search" id="story-search-input" placeholder="Tìm theo tên truyện hoặc kênh..." aria-label="Tìm truyện">
+          </div>
+          <select id="story-sort-select" class="compact-select" aria-label="Sắp xếp truyện">
+            <option value="recent">Mới tải nhất</option>
+            <option value="plays_desc">Nghe nhiều nhất</option>
+            <option value="plays_asc">Ít nghe nhất</option>
+            <option value="title_asc">Tên A → Z</option>
+          </select>
+        </div>
+
+        <div id="stories-list" class="list-stack">
+          <p class="empty-note">Đang tải danh sách truyện...</p>
+        </div>
+
+        <div id="stories-pagination" class="pagination hidden">
+          <button type="button" class="btn btn-secondary btn-sm" id="stories-prev-btn">‹ Trước</button>
+          <span class="item-meta" id="stories-page-info">Trang 1 / 1</span>
+          <button type="button" class="btn btn-secondary btn-sm" id="stories-next-btn">Sau ›</button>
+        </div>
+      </section>
+
+      <section class="card" aria-label="Nguồn truyện và giới hạn bộ truyện">
+        <div class="card-header">
+          <h2>Kênh ưu tiên, Từ khóa chặn &amp; Giới hạn bộ truyện</h2>
+        </div>
+        <form id="stories-settings-form" class="form-grid form-grid-2">
+          <label class="field">
+            <span>Số tập tối đa mỗi bộ truyện (0 = không giới hạn)</span>
+            <input type="number" id="max-episodes-per-series" min="0" max="50" step="1" value="3">
+          </label>
+
+          <label class="field checkbox-field">
+            <input type="checkbox" id="strict-allowlist">
+            <span>Chỉ phát truyện từ các kênh ưu tiên (chế độ khóa chặt)</span>
+          </label>
+
+          <label class="field full-width">
+            <span>Kênh cổ tích ưu tiên (mỗi dòng 1 tên kênh)</span>
+            <textarea id="allowed-channels" rows="4" placeholder="Quà Tặng Cuộc Sống&#10;Kể Chuyện Cổ Tích"></textarea>
+          </label>
+
+          <label class="field full-width">
+            <span>Từ khóa chặn thêm (mỗi dòng 1 từ/cụm từ)</span>
+            <textarea id="blocked-keywords" rows="3" placeholder="kinh dị&#10;remix&#10;ma quỷ"></textarea>
+          </label>
+
+          <div class="actions full-width">
+            <button type="button" class="btn btn-secondary" id="enforce-series-cap-btn">Dọn tập vượt giới hạn</button>
+            <button type="submit" class="btn btn-primary" id="save-stories-settings-btn">Lưu cài đặt truyện</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <!-- ==================== TAB 4: LỊCH SỬ ==================== -->
+    <div class="tab-panel hidden" id="panel-history" role="tabpanel" aria-labelledby="tab-btn-history" data-panel="history">
+      <section class="card" aria-label="Bộ lọc lịch sử">
+        <div class="card-header">
+          <h2>Lịch sử hoạt động của Bé</h2>
+          <button type="button" class="btn btn-secondary btn-sm" id="refresh-history-all-btn">Làm mới</button>
+        </div>
+
+        <div class="history-controls">
+          <div class="pill-group" role="group" aria-label="Chọn mục lịch sử">
+            <button type="button" class="pill-btn active" data-history-view="daily">Theo ngày &amp; tuần</button>
+            <button type="button" class="pill-btn" data-history-view="ledger">Sổ cà rốt</button>
+            <button type="button" class="pill-btn" data-history-view="chat">Bé trò chuyện</button>
+          </div>
+
+          <div class="pill-group" id="history-days-group" role="group" aria-label="Khoảng thời gian">
+            <button type="button" class="pill-btn active" data-days="7">7 ngày</button>
+            <button type="button" class="pill-btn" data-days="14">14 ngày</button>
+            <button type="button" class="pill-btn" data-days="30">30 ngày</button>
+          </div>
+        </div>
+
+        <div class="period-summary" id="history-period-summary">
+          <div class="period-stat">
+            <span class="stat-label">Nhiệm vụ tốt</span>
+            <strong id="hist-sum-good">0</strong>
+          </div>
+          <div class="period-stat">
+            <span class="stat-label">Chưa tốt</span>
+            <strong id="hist-sum-bad">0</strong>
+          </div>
+          <div class="period-stat">
+            <span class="stat-label">Lượt nghe (trọn)</span>
+            <strong id="hist-sum-turns">0</strong>
+          </div>
+          <div class="period-stat">
+            <span class="stat-label">Cà rốt +/-</span>
+            <strong id="hist-sum-carrots">+0 / -0</strong>
+          </div>
+        </div>
+
+        <div id="history-view-daily" class="history-subview">
+          <div id="daily-summary-list" class="daily-grid">
+            <p class="empty-note">Đang tải thống kê...</p>
+          </div>
+        </div>
+
+        <div id="history-view-ledger" class="history-subview hidden">
+          <div id="ledger-list" class="list-stack">
+            <p class="empty-note">Chưa có biến động nào.</p>
+          </div>
+        </div>
+
+        <div id="history-view-chat" class="history-subview hidden">
+          <div id="history-list" class="list-stack">
+            <p class="empty-note">Đang tải lịch sử trò chuyện...</p>
+          </div>
+        </div>
+      </section>
+    </div>
+
+    <!-- ==================== TAB 5: CÀI ĐẶT ==================== -->
+    <div class="tab-panel hidden" id="panel-settings" role="tabpanel" aria-labelledby="tab-btn-settings" data-panel="settings">
+      <section class="card" aria-label="Quy tắc nghe truyện và cà rốt">
+        <h2>Quy tắc nghe truyện &amp; Cà rốt</h2>
+        <form id="form-settings-listening" class="form-grid">
+          <label class="field">
+            <span>Giới hạn lượt nghe mỗi ngày</span>
+            <input type="number" id="daily-listening-cap" min="1" max="30" step="1" value="6">
+          </label>
+          <label class="field">
+            <span>Nghe thử miễn phí (giây)</span>
+            <input type="number" id="preview-free-sec" min="5" max="300" step="5" value="30">
+          </label>
+          <label class="field">
+            <span>Số lần nghe thử tối đa / lượt</span>
+            <input type="number" id="max-previews-turn" min="0" max="10" step="1" value="3">
+          </label>
+          <label class="field">
+            <span>Số ngôi sao đổi 1 cà rốt</span>
+            <input type="number" id="stars-per-carrot" min="1" max="20" step="1" value="5">
+          </label>
+          <label class="field">
+            <span>Trừ tối đa mỗi ngày (cà rốt)</span>
+            <input type="number" id="max-daily-deduction" min="0" max="10" step="1" value="2">
+          </label>
+          <div class="actions full-width">
+            <button type="submit" class="btn btn-primary">Lưu quy tắc nghe</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card" aria-label="Tuần làm quen và thưởng chuỗi">
+        <h2>Tuần làm quen &amp; Thưởng chuỗi</h2>
+        <form id="form-settings-onboarding" class="form-grid">
+          <label class="field">
+            <span>Tuần làm quen (số ngày, 0 = tắt)</span>
+            <input type="number" id="onboarding-days" min="0" max="30" step="1" value="7">
+          </label>
+          <label class="field">
+            <span>Cà rốt tặng tuần làm quen</span>
+            <input type="number" id="onboarding-start-carrots" min="0" max="20" step="1" value="5">
+          </label>
+          <label class="field">
+            <span>Chuỗi ngày nhận thưởng (ngày liền)</span>
+            <input type="number" id="streak-bonus-days" min="2" max="14" step="1" value="3">
+          </label>
+          <label class="field">
+            <span>Thưởng hoàn thành chuỗi (cà rốt)</span>
+            <input type="number" id="streak-bonus-carrots" min="0" max="5" step="1" value="1">
+          </label>
+          <div class="actions full-width">
+            <button type="button" class="btn btn-secondary" id="reset-onboarding-btn">Đặt lại tuần làm quen</button>
+            <button type="submit" class="btn btn-primary">Lưu tuần làm quen</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card" aria-label="Khung giờ Bé Thỏ">
+        <h2>Khung giờ Bé Thỏ trong ngày</h2>
+        <form id="form-settings-slots" class="form-grid">
+          <label class="field">
+            <span>Bắt đầu buổi sáng (HH:MM)</span>
+            <input type="time" id="slot-morning" value="05:00" required>
+          </label>
+          <label class="field">
+            <span>Bắt đầu buổi trưa (HH:MM)</span>
+            <input type="time" id="slot-noon" value="11:00" required>
+          </label>
+          <label class="field">
+            <span>Bắt đầu buổi chiều (HH:MM)</span>
+            <input type="time" id="slot-afternoon" value="14:00" required>
+          </label>
+          <label class="field">
+            <span>Bắt đầu buổi tối (HH:MM)</span>
+            <input type="time" id="slot-evening" value="18:00" required>
+          </label>
+          <label class="field">
+            <span>Bắt đầu giờ ngủ đêm (HH:MM)</span>
+            <input type="time" id="slot-night" value="20:30" required>
+          </label>
+          <div class="actions full-width">
+            <button type="submit" class="btn btn-primary">Lưu khung giờ</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card" aria-label="Thiết bị và màn hình">
+        <h2>Thiết bị, Màn hình &amp; Âm thanh</h2>
+        <form id="form-settings-device" class="form-grid">
+          <label class="field">
+            <span>Xoay màn hình Bé Thỏ (độ theo chiều kim đồng hồ)</span>
+            <select id="screen-rotation">
+              <option value="0">0° (mặc định gốc bo mạch)</option>
+              <option value="90" selected>90° (xoay phải — mặc định vỏ Thỏ)</option>
+              <option value="180">180° (lộn ngược)</option>
+              <option value="270">270° (xoay trái 90°)</option>
+            </select>
+          </label>
+          <label class="field">
+            <span>Âm lượng tối đa (<strong id="max-volume-val">95</strong>%)</span>
+            <input type="range" id="max-volume" min="10" max="100" step="1" value="95">
+          </label>
+          <label class="field">
+            <span>Hẹn giờ ngủ mặc định (phút, 0 = tắt)</span>
+            <input type="number" id="sleep-timer" min="0" max="180" step="5" value="20">
+          </label>
+          <label class="field">
+            <span>Tự mờ màn hình khi dùng pin (phút, 0 = tắt)</span>
+            <input type="number" id="battery-dim-minutes" min="0" max="60" step="1" value="1">
+          </label>
+          <label class="field">
+            <span>Tự ngủ tiết kiệm pin khi không dùng (phút, 0 = tắt)</span>
+            <input type="number" id="battery-sleep-minutes" min="0" max="180" step="1" value="3">
+          </label>
+          <label class="field">
+            <span>Dung lượng pin (mAh, mặc định 1100 mAh)</span>
+            <input type="number" id="battery-capacity-mah" min="200" max="10000" step="50" value="1100">
+          </label>
+          <label class="field">
+            <span>Giữ xác nhận duyệt trên máy (ms, 0 = tắt)</span>
+            <input type="number" id="parent-confirm-hold-ms" min="0" max="5000" step="100" value="1500">
+          </label>
+          <label class="field">
+            <span>Kỹ năng đang hoạt động</span>
+            <select id="active-skill"></select>
+          </label>
+          <div class="actions full-width">
+            <button type="submit" class="btn btn-primary">Lưu thiết bị</button>
+          </div>
+        </form>
+      </section>
+
+      <section class="card" aria-label="Cài đặt giọng nói Auto-VAD">
+        <h2>Nhận diện giọng nói (Auto-VAD)</h2>
+        <form id="form-settings-vad" class="form-grid form-grid-2">
+          <label class="field">
+            <span>Auto-VAD im lặng kết thúc (ms)</span>
+            <input type="number" id="vad-silence" min="300" max="5000" step="50" value="950">
+          </label>
+          <label class="field">
+            <span>Auto-VAD ngưỡng nhạy (0.001 – 1.0)</span>
+            <input type="number" id="vad-threshold" min="0.001" max="1.0" step="0.005" value="0.025">
+          </label>
+          <div class="actions full-width">
+            <button type="submit" class="btn btn-primary">Lưu giọng nói</button>
+          </div>
+        </form>
+      </section>
+    </div>
+
+    <!-- ==================== TAB 6: FIRMWARE ==================== -->
+    <div class="tab-panel hidden" id="panel-firmware" role="tabpanel" aria-labelledby="tab-btn-firmware" data-panel="firmware">
+      <section class="card" aria-label="Thông tin firmware OTA">
+        <div class="card-header">
+          <h2>Phiên bản Firmware OTA hiện tại</h2>
+          <button type="button" class="btn btn-secondary btn-sm" id="refresh-ota-btn">Làm mới</button>
+        </div>
+        <div id="ota-info" class="ota-box">Đang tải thông tin firmware...</div>
+      </section>
+
+      <section class="card" aria-label="Tải lên firmware OTA mới">
+        <h2>Tải lên bản cập nhật Wi-Fi OTA</h2>
+        <form id="ota-form" class="form-grid form-grid-2">
+          <label class="field">
+            <span>Phiên bản firmware (VD: 0.5.2)</span>
+            <input type="text" id="ota-version" required maxlength="48" placeholder="0.5.2">
+          </label>
+          <label class="field">
+            <span>File firmware (.bin)</span>
+            <input type="file" id="ota-file" accept=".bin" required>
+          </label>
+          <label class="field full-width">
+            <span>Ghi chú phát hành</span>
+            <input type="text" id="ota-notes" maxlength="500" placeholder="Mô tả thay đổi của bản firmware">
+          </label>
+          <div class="actions full-width">
+            <button type="submit" class="btn btn-primary" id="upload-ota-btn">Đẩy Firmware OTA</button>
+          </div>
+        </form>
+      </section>
+    </div>
+  </main>
+
+  <script src="/static/app.js" defer></script>
+</body>
+</html>

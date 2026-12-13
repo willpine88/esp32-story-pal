@@ -1,0 +1,88 @@
+menu "ESP32 Story Pal"
+    config STORY_PAL_WIFI_SSID
+        string "Wi-Fi SSID (2.4 GHz)"
+        default ""
+        help
+            2.4 GHz Wi-Fi network name. Set in sdkconfig.secrets (git-ignored).
+
+    config STORY_PAL_WIFI_PASSWORD
+        string "Wi-Fi password"
+        default ""
+
+    config STORY_PAL_DEVICE_TOKEN
+        string "Backend X-Device-Token"
+        default ""
+        help
+            Shared device token sent in X-Device-Token header to Story Backend.
+
+    config STORY_PAL_SERVER_HOST
+        string "Story Backend hostname (mDNS or DNS)"
+        default "dev.local"
+
+    config STORY_PAL_SERVER_FALLBACK_IP
+        string "Story Backend fallback IP"
+        default "192.168.88.237"
+
+    config STORY_PAL_SERVER_PORT
+        int "Story Backend port"
+        range 1 65535
+        default 8420
+
+    config STORY_PAL_HOSTNAME
+        string "Device mDNS / DHCP hostname"
+        default "story-pal"
+        help
+            Board hostname on LAN (story-pal.local).
+
+    config STORY_PAL_TZ
+        string "POSIX timezone string"
+        default "ICT-7"
+        help
+            POSIX TZ string for local time (Asia/Ho_Chi_Minh = ICT-7).
+
+    config STORY_PAL_NTP_SERVER
+        string "Primary SNTP server"
+        default "pool.ntp.org"
+
+    config STORY_PAL_NTP_SERVER_2
+        string "Secondary SNTP server"
+        default "time.google.com"
+
+    config STORY_PAL_SLOT_MORNING_START
+        string "Morning slot start (HH:MM)"
+        default "05:00"
+        help
+            Start time for morning greeting & sunrise scene (default 05:00-10:59).
+
+    config STORY_PAL_SLOT_NOON_START
+        string "Noon slot start (HH:MM)"
+        default "11:00"
+        help
+            Start time for midday nap/sun scene (default 11:00-13:59).
+
+    config STORY_PAL_SLOT_AFTERNOON_START
+        string "Afternoon slot start (HH:MM)"
+        default "14:00"
+        help
+            Start time for afternoon sun scene (default 14:00-17:59).
+
+    config STORY_PAL_SLOT_EVENING_START
+        string "Evening slot start (HH:MM)"
+        default "18:00"
+        help
+            Start time for evening sunset/lamp scene (default 18:00-20:29).
+
+    config STORY_PAL_SLOT_NIGHT_START
+        string "Night slot start (HH:MM)"
+        default "20:30"
+        help
+            Start time for nighttime sleeping Bé Thỏ & moon/stars scene (default 20:30-04:59).
+
+    config STORY_PAL_FACE_SAFE_RADIUS
+        int "Safe visible radius inside 3D-printed bunny shell (px)"
+        range 110 175
+        default 150
+        help
+            Visible radius inside the 3D-printed bunny face bezel (default 150 px = 300 px diameter).
+            All eyes, cheeks, mouth, rim arc, and captions stay inside this safe radius.
+endmenu

@@ -1,9 +1,13 @@
 ﻿.env
 *.secrets
 firmware/sdkconfig.secrets
+firmware/sdkconfig
+firmware/sdkconfig.old
+firmware/managed_components/
 firmware/build/
 backend/data/
 __pycache__/
 *.pyc
+.pytest_cache/
 .venv/
 
